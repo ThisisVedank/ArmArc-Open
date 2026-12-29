@@ -1,0 +1,45 @@
+namespace engine
+
+// These mutators exist only in the test package. They are used only on an
+// unregistered snapshot created here, never on a connected controller.
+priv extern service XiFixtureKit {
+    @objc("controllerWithExtendedGamepad") fn create(cls: XiObject) -> Option<XiObject>
+    @objc("isSnapshot") fn detached(device: XiObject) -> bool
+    @objc("setValue:") fn set(button: XiObject, value: f32)
+    @objc("setValueForXAxis:yAxis:") fn axes(stick: XiObject, x: f32, y: f32)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { ControllerKit, XiFixtureKit } {
+        let pool = ControllerKit.push()
+        defer ControllerKit.pop(pool)
+        let .Some(cls) = ControllerKit.class_named(c"GCController") else { return 1 }
+        let .Some(obj) = XiFixtureKit.create(cls) else { return 2 }
+        if !XiFixtureKit.detached(obj) { return 3 }
+        let .Some(p) = ControllerKit.profile(obj) else { return 4 }
+        let device = XiDevice { token: obj.raw, profile: p }
+        let pad = XInput {}
+        xi_read(mut pad, 0, device)
+        if xi_changed(pad.slots[0].frame, XiFrame {}) { return 5 }
+        XiFixtureKit.set(ControllerKit.a(p), 1.0)
+        XiFixtureKit.set(ControllerKit.x(p), 1.0)
+        XiFixtureKit.set(ControllerKit.menu(p), 1.0)
+        XiFixtureKit.set(ControllerKit.lb(p), 1.0)
+        XiFixtureKit.set(ControllerKit.lt(p), 0.25)
+        XiFixtureKit.set(ControllerKit.rt(p), 0.75)
+        XiFixtureKit.axes(ControllerKit.dpad(p), 1.0, -1.0)
+        XiFixtureKit.axes(ControllerKit.left_stick(p), -0.5, 0.25)
+        XiFixtureKit.axes(ControllerKit.right_stick(p), 0.75, -0.25)
+        xi_read(mut pad, 0, device)
+        xi_read(mut pad, 0, device)
+        let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+        regs[XBASE] = 0x1000
+        regs[2] = 0x1000
+        let memory: Vec<u8> = Vec.filled(16, 0)
+        if xinput_call(mut pad, "XInputGetState", mut regs, mut memory, [3]).is_err() || regs[0] != 0 { return 6 }
+        let bytes = std.enc.hex_str(memory)
+        std.sys.Stdio.write_out("GameController detached snapshot, XINPUT_STATE=$bytes\n")?
+        if bytes != "020000001a5140bf00c00020ff5f00e0" { return 7 }
+        0
+    }
+}

@@ -1,0 +1,135 @@
+namespace library
+
+test "Mac export needs a native check, independent of the selected play route" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("ARMARC_WINE", "/bin/wine")
+        std.sys.Env.Test.set("ARMARC_SPATIAL", "1")
+        std.sys.Env.Test.set("ARMARC_NATIVE_CACHE", "/scratch/cache")
+        std.sys.Fs.make_dir_all("/Exported Games")?
+        let path = "/Games/It's $$HOME ; (demo).EXE"
+        let target = "/Exported Games/Play 'now' $$HOME ; (demo).app"
+        let state = catalogue("/App Root", [path.clone()])
+        select_game(mut state, 2)
+        assert prepare_export(state, target).is_err()
+        checked(mut state, Check {}, Check { ok: true })
+        assert prepare_export(state, target).is_err()
+        checked(mut state, Check { ok: true }, Check { detail: "engine_state=missing" })
+        assert ready(state) && state.route == .Native && launch_command(state).is_some()
+        assert prepare_export(state, target).is_ok()
+        state.route = .Wine
+        assert !ready(state) && launch_command(state).is_none()
+        assert prepare_export(state, target).is_ok()
+        checked(mut state, Check { ok: true }, Check { ok: true })
+        state.route = .Wine
+        state.inspected = std.enc.hex_32(std.crypto.sha256("verified executable"))
+        let .Ok(cmd) = prepare_export(state, target) else {
+            assert false
+            return
+        }
+        assert cmd.program == "/App Root/bin/armarc-engine" && cmd.cwd == "/App Root"
+        assert cmd.args.len() == 3 && cmd.args[0] == "export" && cmd.args[1] == path && cmd.args[2] == target
+        assert !std.sys.Fs.exists(target)?
+        if cmd.env is .Some(env) {
+            assert !has_env(env, "ARMARC_WINE=/bin/wine") && !has_env(env, "ARMARC_SPATIAL=1")
+            assert has_env(env, "ARMARC_NATIVE_CACHE=/scratch/cache")
+            assert has_env(env, "ARMARC_EXPECTED_SHA256=${state.inspected}")
+        } else { assert false }
+        state.phase = .Playing
+        assert prepare_export(state, target).is_err()
+        state.phase = .Exporting
+        assert prepare_export(state, target).is_err()
+    }
+}
+
+test "save panel suggests a visible name and rejects unsafe paths" {
+    assert suggested_name("Prism Run") == "Prism Run.app"
+    assert suggested_name(".hidden") == "Game.app" && suggested_name(" .. ") == "Game.app"
+    assert suggested_name("Aster.app") == "Aster.app" && suggested_name("A/B") == "Game.app"
+    provide { std.sys.MemFs } {
+        for path in ["", "relative.app", "/.app", "/.hidden.app", "/missing", "/foo/../Aster.app",
+                "/foo/./bad.app", "/foo//bad.app", "/bad\nname.app", "/spoof\u{202e}.app", "/run.app/"] {
+            assert destination_issue(path).is_some()
+        }
+    }
+}
+
+test "export refuses existing files, folders and dangling symlinks without modifying them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Games/Aster.app")?
+        std.sys.Fs.write_atomic("/Games/Prism.app", "existing")?
+        std.sys.Fs.symlink("/missing", "/Games/Dangling.app")?
+        assert destination_issue("/Games/New.app").is_none()
+        assert destination_issue("/Games/Aster.app").is_some()
+        assert destination_issue("/Games/Prism.app").is_some()
+        assert destination_issue("/Games/Dangling.app").is_some()
+        let bytes = std.sys.Fs.read_regular_bounded("/Games/Prism.app", 16)?
+        assert bytes.to_str()? == "existing"
+        assert std.sys.Fs.lstat("/Games/Dangling.app")?.kind == .Symlink
+        assert !exported_bundle("/Games/Aster.app")
+        std.sys.Fs.make_dir_all("/Games/Aster.app/Contents/MacOS")?
+        std.sys.Fs.write_atomic("/Games/Aster.app/Contents/Info.plist", "<plist/>")?
+        assert !exported_bundle("/Games/Aster.app")
+        std.sys.Fs.write_atomic("/Games/Aster.app/Contents/MacOS/ArmArcGame", "launcher")?
+        assert exported_bundle("/Games/Aster.app")
+    }
+}
+
+// scripts/library.sh --test-export prepares an isolated copy of the engine,
+// sets a private HOME and copies one original sample under an imported name.
+test "export integration imports an EXE and creates a new local app without Wine" {
+    let fixture = "/Imported Demo ; (Trial).exe"
+    let expected_name = suggested_name(imported(fixture).title)
+    assert expected_name == "Imported Demo ; (Trial).app"
+    provide { Kit, std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("ARMARC_LIBRARY_EXPORT_ROOT") else {
+            std.r#test.skip("Use scripts/library.sh --test-export to supply a private engine and library.")
+            return
+        }
+        assert root.starts_with("/") && root.contains("/build/library-export-") && !root.contains("/../")
+        assert (std.sys.Env.var("HOME") ?? "") == "$root/home"
+        assert (std.sys.Env.var("ARMARC_NATIVE_CACHE") ?? "") == "$root/cache"
+        let file = "$root$fixture"
+        let destination = "$root/Local Game's (Trial) ; Æ.app"
+        let store = Store { path: storage_path() }
+        let model = restore(mut store, root)
+        assert model.games.len() == 2 && store.warning.is_empty()
+        assert record_import(mut store, mut model, file).is_none()
+        assert model.index == 2 && model.games[model.index].path == file
+        let folder = "$root/Game data"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic("$folder/keep-local.txt", "asset data")?
+        let settings = GameOptions { controller: "keyboard", muted: true, assets: folder.clone() }
+        assert save_options(mut store, mut model, settings).is_none()
+        let restored = restore(mut store, root)
+        assert restored.games.len() == 3 && find_game(restored, file) == .Some(2)
+        assert restored.games[2].options.assets == folder && restored.games[2].options.muted
+        let pool = Kit.push()
+        defer Kit.pop(pool)
+        let app = Kit.application(Kit.named(c"NSApplication"))
+        let _ = Kit.policy(app, 1)
+        Kit.launch(app)
+        let window = create_window()
+        defer Kit.release(window)
+        let session = Session { app, window, mode: ns("kCFRunLoopDefaultMode"), hidden: true }
+        assert check_game(session, mut model)
+        assert ready(model) && model.route == .Native && !model.wine.ok
+        let screen = draw_window(window, model)
+        assert clicked(screen, .Details)
+        let details = report_dialog(model.games[2].title, report(model, ""), model.native.ok)
+        defer Kit.release(details)
+        assert Kit.count(Kit.buttons(details)) == 4
+        let panel = save_panel(model.games[2].title)
+        assert native_text(Kit.proposed_name(panel)) == expected_name
+        let .Ok(command) = prepare_export(model, destination) else {
+            assert false
+            return
+        }
+        let result = dispatch_export(session, mut model, mut screen, command)
+        if !result.check.ok { std.sys.Stdio.eprintln(result.check.detail) }
+        assert result.check.ok && !result.quit && ready(model)
+        assert exported_bundle(destination)
+        assert !std.sys.Fs.exists("$destination/Contents/Resources/keep-local.txt")?
+        assert prepare_export(model, destination).is_err()
+        assert !Kit.visible(window)
+    }
+}

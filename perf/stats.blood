@@ -1,0 +1,160 @@
+namespace perf
+
+priv const BASIC: str = "setup_ns instructions host_events stdout_bytes frames width height run_ns first_frame_ns dispatch_ns sleep_ns draw_ns present_ns guest_status"
+priv const COMPILER: str = "load_ns emit_ns cache_ns asm_bytes instructions_static"
+priv const METAL: str = "gpu_samples gpu_ns encode_ns submit_ns wait_ns readback_ns"
+
+priv struct Work {
+    name: str
+    guest: str
+    flag: str
+    expected: str
+    frames: u64
+    metal: bool
+}
+
+priv struct Stat {
+    name: str
+    value: u64
+}
+
+priv struct Sample {
+    name: str
+    mode: str
+    phase: str
+    trial: u64
+    order: u64
+    exit_code: u8
+    cache: str
+    stdout_sha256: str
+    stats: Vec<Stat>
+}
+
+priv fn get(stats: [Stat], key: str) -> Option<u64> {
+    for item in stats {
+        if item.name == key { return .Some(item.value) }
+    }
+    .None
+}
+
+priv fn complete(stats: [Stat], keys: str, required: bool) -> bool {
+    for key in std.text.split_whitespace(keys) {
+        if get(stats, key).is_some() != required { return false }
+    }
+    true
+}
+
+priv fn expected_cache(phase: str) -> str {
+    match phase {
+        "cold" => "miss",
+        "control" => "none",
+        _ => "hit"
+    }
+}
+
+// Require an unambiguous completion record. The shell status alone loses the
+// top 24 bits of the guest's exit code.
+priv fn parse_stats(text: str, phase: str, work: Work, wall_ns: u64, asm_size: u64) -> Option<Vec<Stat>> {
+    let native = phase != "control"
+    let entries: Vec<Stat> = [Stat { name: "wall_ns", value: wall_ns }]
+    let cache = ""
+    for token in std.text.split_whitespace(text) {
+        let pair = token.split("=")
+        if pair.len() != 2 || pair[0].is_empty() { return .None }
+        if pair[0] == "cache" {
+            if !native || !cache.is_empty() || pair[1] != expected_cache(phase) { return .None }
+            cache = pair[1].clone()
+        } else {
+            let number: Option<u64> = try std.num.parse_u64(pair[1])
+            let .Some(n) = number else { return .None }
+            if get(entries, pair[0]).is_some() { return .None }
+            entries.push(Stat { name: pair[0].clone(), value: n })
+        }
+    }
+    if (native && cache.is_empty()) || !complete(entries, BASIC, true) ||
+        !complete(entries, COMPILER, native) || !complete(entries, METAL, work.metal) { return .None }
+    if wall_ns == 0 || get(entries, "guest_status") != .Some(0) ||
+        get(entries, "stdout_bytes") != .Some(work.expected.len()) ||
+        get(entries, "frames") != .Some(work.frames) ||
+        get(entries, "sleep_ns") != .Some(0) { return .None }
+    for key in ["run_ns", "dispatch_ns", "instructions", "host_events"] {
+        if get(entries, key) == .Some(0) { return .None }
+    }
+    if native && (asm_size == 0 || get(entries, "asm_bytes") != .Some(asm_size)) { return .None }
+    if (get(entries, "gpu_samples") ?? 0) > work.frames { return .None }
+    .Some(move entries)
+}
+
+priv fn comparable(a: Sample, b: Sample) -> bool {
+    if a.stdout_sha256 != b.stdout_sha256 { return false }
+    for key in ["instructions", "host_events", "frames", "width", "height", "guest_status", "stdout_bytes"] {
+        if get(a.stats, key) != get(b.stats, key) { return false }
+    }
+    if a.phase != "control" && b.phase != "control" &&
+        get(a.stats, "instructions_static") != get(b.stats, "instructions_static") { return false }
+    true
+}
+
+priv fn quantiles(mut ns: Vec<u64>) -> (u64, u64) {
+    ns.sort()
+    let n = ns.len()
+    let lower = ns[(n - 1) / 2]
+    let median = lower + (ns[n / 2] - lower) / 2
+    (median, ns[(95 * n + 99) / 100 - 1])
+}
+
+priv fn raw_tsv(rows: [Sample]) -> str {
+    let columns = std.text.split_whitespace("wall_ns $BASIC $COMPILER $METAL")
+    let text = "workload\tmode\tphase\ttrial\torder\texit_code\tcache\tstdout_sha256\t${std.text.join(columns, "\t")}\n"
+    for row in rows {
+        text.push("${row.name}\t${row.mode}\t${row.phase}\t${row.trial}\t${row.order}\t${row.exit_code}\t${row.cache}\t${row.stdout_sha256}")
+        for key in columns {
+            text.push("\t")
+            if get(row.stats, key) is .Some(value) { text.push("$value") }
+        }
+        text.push("\n")
+    }
+    text
+}
+
+priv fn summary_tsv(rows: [Sample], works: [Work], control: bool) -> str {
+    let metrics = std.text.split_whitespace("wall_ns run_ns dispatch_ns setup_ns cache_ns draw_ns present_ns $METAL")
+    let text = "workload\tmode\tn\tguest_status\tinstructions\tframes\tcold_wall_ns"
+    for key in metrics { text.push("\tmedian_$key\tp95_$key") }
+    text.push("\n")
+    for work in works {
+        for mode in ["opt0", "opt1", "interpret"] {
+            if mode == "interpret" && !control { continue }
+            let cold = ""
+            let count: u64 = 0
+            let instructions: u64 = 0
+            let status: u64 = 0
+            let series: Vec<Vec<u64>> = []
+            for _ in metrics { series.push([]) }
+            for row in rows {
+                if row.name != work.name || row.mode != mode || row.phase == "warmup" { continue }
+                if row.phase == "cold" {
+                    cold = "${get(row.stats, "wall_ns") ?? 0}"
+                    continue
+                }
+                count += 1
+                instructions = get(row.stats, "instructions") ?? 0
+                status = get(row.stats, "guest_status") ?? 0
+                for i in 0..metrics.len() {
+                    if get(row.stats, metrics[i]) is .Some(n) { series[i].push(n) }
+                }
+            }
+            text.push("${work.name}\t$mode\t$count\t$status\t$instructions\t${work.frames}\t$cold")
+            for i in 0..metrics.len() {
+                if series[i].is_empty() {
+                    text.push("\t\t")
+                } else {
+                    let (median, p95) = quantiles(mut series[i])
+                    text.push("\t$median\t$p95")
+                }
+            }
+            text.push("\n")
+        }
+    }
+    text
+}

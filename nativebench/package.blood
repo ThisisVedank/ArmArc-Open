@@ -1,0 +1,10 @@
+Package {
+    name: "nativebench"
+    version: "0.1.0"
+    entry: "nativebench.main"
+    caps: [.Stdio]
+    ffi: Ffi {
+        symbols: ["armarc_linked", "armarc_reference"]
+        macos: Link { lib_dirs: ["generated"], libs: ["armarc_native"] }
+    }
+}

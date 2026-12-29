@@ -1,0 +1,245 @@
+namespace engine
+
+// Guest COM pointers use the first read-only page. The next 256 pages
+// contain a staging copy. Guest code never receives a Metal pointer.
+pub const XD11_GATE: u64 = 0x7fff02000000
+priv const D11_STAGING: u64 = 4096
+priv const D11_SIZE: u64 = D11_STAGING + 1048576
+priv const D11_MASK: u64 = 0xffffffff
+
+// Each range has one vtable, including all three ID3D11Texture2D objects.
+// These are object slot indices within one device, never game identifiers.
+priv const D11_DEVICE: u64 = 0
+priv const D11_CONTEXT: u64 = 1
+priv const D11_CHAIN: u64 = 2
+priv const D11_TARGET: u64 = 3
+priv const D11_READ: u64 = 4
+priv const D11_TEX: u64 = 5
+priv const D11_RTV: u64 = 6
+priv const D11_VB: u64 = 7
+priv const D11_LAYOUT: u64 = 11
+priv const D11_VS: u64 = 15
+priv const D11_PS: u64 = 23
+priv const D11_SRV: u64 = 31
+priv const D11_SAMPLER: u64 = 32
+priv const D11_END: u64 = 36
+
+pub struct D11Batch {
+    pub first: u64
+    pub count: u64
+    pub msl: str
+    // 0 is untextured, 1 is point/clamp and 2 is point/wrap.
+    pub sample: u64 = 0
+    priv program: u64 = 0
+}
+
+priv struct D11Buffer {
+    data: Vec<u8> = []
+    usage: u32 = 0
+    step: u32 = 0
+}
+
+priv struct D11Image {
+    width: u64 = 0
+    height: u64 = 0
+    data: Vec<u8> = []
+}
+
+@derive(Copy)
+priv struct D11Layout {
+    position: u64 = 0
+    color: u64 = 0
+    uv: u64 = 0
+    end: u64 = 0
+    // DXBC signatures restrict all registers to 0..31.
+    pos_reg: u8 = 0
+    color_reg: u8 = 0
+    uv_reg: u8 = 0
+    has_uv: bool = false
+}
+
+// The public fields are the complete frame, kept alive until the next
+// ClearRenderTargetView. They do not borrow the caller's vertex buffer.
+pub struct D11State {
+    // Retain the checked DXBC only when the host opts into native DXMT.
+    pub dxmt: bool = false
+    priv programs: Vec<DxmtProgram> = []
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub clear: Vec<f32> = []
+    pub vertices: Vec<u8> = []
+    pub batches: Vec<D11Batch> = []
+    pub stride: u64 = 32
+    pub texture: Vec<u8> = []
+    pub tex_width: u64 = 0
+    pub tex_height: u64 = 0
+    priv base: u64 = 0
+    priv heap: u64 = 0
+    priv refs: Vec<u64> = []
+    priv flags: u64 = 0
+    priv format: u32 = 0
+    priv desc: Vec<u8> = []
+    priv buffers: Vec<D11Buffer> = []
+    priv layouts: Vec<D11Layout> = []
+    priv shaders: Vec<Option<D11Shader>> = []
+    priv image: D11Image = D11Image {}
+    priv samplers: Vec<Vec<u8>> = []
+    priv srv: bool = false
+    priv sampler: u64 = 0
+    priv vb: u64 = 0
+    priv source_stride: u64 = 0
+    priv offset: u64 = 0
+    priv layout: u64 = 0
+    priv vs: u64 = 0
+    priv ps: u64 = 0
+    priv linked: str = ""
+    priv viewport: bool = false
+    priv triangles: bool = false
+    priv target: bool = false
+    priv cleared: bool = false
+    priv pending: bool = false
+    priv captured: bool = false
+    priv mapped: bool = false
+}
+
+priv fn d11_kind(id: u64) -> u64 {
+    if id < D11_TARGET { return id }
+    if id < D11_RTV { return D11_TARGET }
+    if id == D11_RTV { return D11_RTV }
+    if id < D11_LAYOUT { return D11_VB }
+    if id < D11_VS { return D11_LAYOUT }
+    if id < D11_PS { return D11_VS }
+    if id < D11_SRV { return D11_PS }
+    if id == D11_SRV { return D11_SRV }
+    D11_SAMPLER
+}
+
+priv fn d11_slots(kind: u64) -> u64 {
+    match kind {
+        D11_DEVICE => 43,
+        D11_CONTEXT => 115,
+        D11_CHAIN => 18,
+        D11_TARGET | D11_VB => 11,
+        D11_RTV | D11_SRV => 9,
+        D11_SAMPLER => 8,
+        _ => 7
+    }
+}
+
+priv fn d11_token(kind: u64) -> u64 {
+    XD11_GATE + 1024 * (1 + kind)
+}
+
+/// Reserve a page-aligned 257-page read-only region in the guest address
+/// space before the VM starts. D11State {} alone leaves the API disabled.
+pub fn d11_init(mut memory: [u8], base: u64, heap: u64) -> Result<D11State, str> {
+    if base % 4096 != 0 || base > XD11_GATE || memory.len() > XD11_GATE - base || memory.len() < D11_SIZE ||
+       heap == 0 || heap < base || (heap - base) % 4096 != 0 || heap - base > memory.len() - D11_SIZE {
+        return .Err("D3D11 needs a page-aligned reserve of 257 guest pages")
+    }
+    let start = heap - base
+    let next = start + D11_END * 16
+    let table = next
+    for id in 0..D11_END {
+        let kind = d11_kind(id)
+        if kind == id {
+            table = next
+            let first = d11_token(kind)
+            for n in 0..d11_slots(kind) {
+                std.bytes.store_u64_le_slice(mut memory, next, first + 8 * n)
+                next += 8
+            }
+        }
+        std.bytes.store_u64_le_slice(mut memory, start + id * 16, base + table)
+    }
+    .Ok(D11State {
+        base, heap, refs: Vec.filled(D11_END, 0),
+        buffers: Vec.filled(D11_LAYOUT - D11_VB, D11Buffer {}),
+        layouts: Vec.filled(D11_VS - D11_LAYOUT, D11Layout {}),
+        shaders: Vec.filled(D11_SRV - D11_VS, .None),
+        samplers: Vec.filled(D11_END - D11_SAMPLER, [])
+    })
+}
+
+priv fn d11_span(s: D11State, memory: [u8], perms: [u8], va: u64, bytes: u64, mode: u8) -> Option<u64> {
+    if va == 0 || va < s.base || bytes == 0 || bytes > memory.len() { return .None }
+    let at = va - s.base
+    if at > memory.len() - bytes { return .None }
+    if mode & 2 != 0 && va < s.heap + D11_SIZE && va + bytes > s.heap { return .None }
+    let last = (at + bytes - 1) / 4096
+    if last >= perms.len() { return .None }
+    for i in at / 4096..last + 1 {
+        if perms[i] & mode != mode { return .None }
+    }
+    .Some(at)
+}
+
+priv fn d11_stack(s: D11State, memory: [u8], perms: [u8], rsp: u64, extra: u64) -> Option<u64> {
+    // CALL has already pushed RIP. Arguments five and later follow the
+    // caller's 32 bytes of writable home space.
+    if rsp % 16 != 8 { return .None }
+    let .Some(sp) = d11_span(s, memory, perms, rsp, 40 + extra * 8, 1) else { return .None }
+    if d11_span(s, memory, perms, rsp + 8, 32, 2).is_none() { return .None }
+    .Some(sp)
+}
+
+priv fn d11_result(mut regs: [u64], value: u64) -> Result<u64, str> {
+    regs[0] = value
+    .Ok(0)
+}
+
+priv fn d11_uint(m: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(m, at).to_u64()
+}
+
+priv fn d11_u64(m: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(m, at)
+}
+
+priv fn d11_extra(kind: u64, slot: u64) -> u64 {
+    if kind == D11_DEVICE {
+        return match slot { 11 => 2, 12 | 15 => 1, _ => 0 }
+    }
+    if kind == D11_CONTEXT && (slot == 14 || slot == 18) { return 2 }
+    0
+}
+
+/// Event 1 submits a frame. Event 2 copies the current GPU output with
+/// d11_readback before execution resumes. Event 0 returns immediately.
+pub fn d11_call(mut state: D11State, target: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    if state.pending { return .Err("D3D11 readback must finish before the next guest call") }
+    if state.heap == 0 || regs.len() <= XBASE || regs[XBASE] != state.base ||
+       memory.len() > XD11_GATE - state.base || memory.len() < state.heap - state.base + D11_SIZE {
+        return .Err("D3D11 is disabled or its guest address space is invalid")
+    }
+    let objects = (state.heap - state.base) / 4096
+    if objects >= perms.len() || perms[objects] != 1 {
+        return .Err("D3D11 COM objects require a read-only guest page")
+    }
+    if target == XD11_GATE {
+        let .Some(sp) = d11_stack(state, memory, perms, regs[4], 8) else {
+            return .Err("Invalid D3D11CreateDeviceAndSwapChain stack")
+        }
+        return d11_create(mut state, mut regs, mut memory, perms, sp)
+    }
+    let .Some(id) = d11_id(state, regs[1]) else { return .Err("Invalid or released D3D11 interface") }
+    let kind = d11_kind(id)
+    let first = d11_token(kind)
+    if target < first || target % 8 != 0 || target - first >= 8 * d11_slots(kind) {
+        return .Err("D3D11 method token does not match its interface")
+    }
+    let slot = (target - first) / 8
+    let .Some(sp) = d11_stack(state, memory, perms, regs[4], d11_extra(kind, slot)) else {
+        return .Err("Invalid D3D11 call stack for slot $slot")
+    }
+    if slot < 3 { return d11_unknown(mut state, id, slot, mut regs, mut memory, perms) }
+    if slot == 3 && kind != D11_DEVICE && kind != D11_CHAIN {
+        return d11_acquire(mut state, D11_DEVICE, mut regs, mut memory, perms, regs[2])
+    }
+    match kind {
+        D11_DEVICE => d11_device(mut state, slot, mut regs, mut memory, perms, sp),
+        D11_CONTEXT => d11_context(mut state, slot, mut regs, mut memory, perms, sp),
+        D11_CHAIN => d11_swap(mut state, slot, mut regs, mut memory, perms),
+        _ => d11_resource(mut state, id, slot, mut regs, mut memory, perms)
+    }
+}

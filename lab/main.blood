@@ -1,0 +1,149 @@
+namespace lab
+
+// Leaf functions only. EAX maps to W0. No flags live at the return.
+// Accept 83 C0 ib and 83 E8 ib with nonnegative signed immediates, then C3.
+priv fn translate(code: [u8], mut words: Vec<u32>, fold: bool) -> bool {
+    words.clear()
+    let i: u64 = 0
+    let delta: i64 = 0
+    while i < code.len() {
+        if code[i] == 195 && i + 1 == code.len() {
+            flush(delta, mut words)
+            words.push(0xd65f03c0)
+            return true
+        }
+        if code.len() - i < 3 || code[i] != 131 || code[i + 2] > 127 {
+            words.clear()
+            return false
+        }
+        let amount = code[i + 2].to_i64()
+        if code[i + 1] == 192 {
+            delta += amount
+        } else if code[i + 1] == 232 {
+            delta -= amount
+        } else {
+            words.clear()
+            return false
+        }
+        if !fold || delta > 3968 || delta < -3968 {
+            flush(delta, mut words)
+            delta = 0
+        }
+        i += 3
+    }
+    words.clear()
+    false
+}
+
+priv fn flush(delta: i64, mut words: Vec<u32>) {
+    if delta > 0 {
+        words.push(0x11000000 + delta.to_u32() * 1024)
+    } else if delta < 0 {
+        words.push(0x51000000 + (0 - delta).to_u32() * 1024)
+    }
+}
+
+priv fn fixture() -> Vec<u8> {
+    let code: Vec<u8> = []
+    for i in 0..4096 {
+        code.push(131)
+        code.push(if i % 3 == 0 { 232 } else { 192 })
+        code.push((i % 127 + 1).to_u8())
+    }
+    code.push(195)
+    code
+}
+
+priv fn measure(mut b: std.perf.Bencher, fold: bool) -> u64 {
+    let code = fixture()
+    let words: Vec<u32> = Vec.with_capacity(4097)
+    let total: u64 = 0
+    while b.step() {
+        assert translate(code, mut words, fold)
+        total += words.len().black_box() + words[0].black_box().to_u64()
+    }
+    total
+}
+
+pub fn bench_direct(mut b: std.perf.Bencher) -> u64 {
+    measure(mut b, false)
+}
+
+pub fn bench_fold(mut b: std.perf.Bencher) -> u64 {
+    measure(mut b, true)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let code = fixture()
+    let words: Vec<u32> = []
+    assert translate(code, mut words, false)
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "emit" {
+        std.sys.Stdio.write_out(assembly(code))?
+        return
+    }
+    let before = words.len()
+    assert translate(code, mut words, true)
+    std.sys.Stdio.write_out("4096 arithmetic instructions + RET. ARM64 words: $before direct, ${words.len()} folded.\n")?
+}
+
+test "known encodings" {
+    let code: Vec<u8> = [131, 192, 7, 131, 232, 9, 195]
+    let words: Vec<u32> = []
+    assert translate(code, mut words, false)
+    assert words.len() == 3 && words[0] == 0x11001c00 && words[1] == 0x51002400 && words[2] == 0xd65f03c0
+    assert translate(code, mut words, true)
+    assert words.len() == 2 && words[0] == 0x51000800
+}
+
+test "reject partial or unsupported input" {
+    let words: Vec<u32> = []
+    let bad: Vec<u8> = [131, 192, 3, 131]
+    assert !translate(bad, mut words, false) && words.is_empty()
+    let neg: Vec<u8> = [131, 192, 255, 195]
+    assert !translate(neg, mut words, true)
+}
+
+// Calculate the expected result from the fixture formula without decoding bytes.
+priv fn expected() -> u32 {
+    let result: u32 = 0
+    for i in 0..4096 {
+        let v = (i % 127 + 1).to_u32()
+        if i % 3 == 0 {
+            result = result.wrapping_sub(v)
+        } else {
+            result = result.wrapping_add(v)
+        }
+    }
+    result
+}
+
+priv fn assembly(code: [u8]) -> str {
+    let target = expected()
+    let s = ".text\n.globl _main\n_main:\n stp x29, x30, [sp, #-16]!\n"
+    for label in ["direct", "folded"] {
+        s.push(" mov w0, #0\n bl $label\n movz w1, #${target % 65536}\n movk w1, #${target / 65536}, lsl #16\n cmp w0, w1\n b.ne bad\n")
+    }
+    s.push(" mov w0, #0\n b done\nbad:\n mov w0, #1\ndone:\n ldp x29, x30, [sp], #16\n ret\n")
+    for label in ["direct", "folded"] {
+        s.push("$label:\n")
+        let words: Vec<u32> = []
+        assert translate(code, mut words, label == "folded")
+        for word in words {
+            s.push(" .long $word\n")
+        }
+    }
+    s
+}
+
+test "cancellation and immediate limit" {
+    let words: Vec<u32> = []
+    let code: Vec<u8> = [131, 192, 127, 131, 232, 127, 195]
+    assert translate(code, mut words, true) && words.len() == 1
+    let long = fixture()
+    assert translate(long, mut words, true)
+    for i in 0..(words.len() - 1) {
+        let base = words[i] / 4194304
+        assert base == 68 || base == 324
+    }
+}

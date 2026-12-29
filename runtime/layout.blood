@@ -1,0 +1,107 @@
+namespace runtime
+
+priv fn pe64(data: [u8], at: u64) -> u64 {
+    pe32(data, at) + pe32(data, at + 4) * 0x100000000
+}
+
+priv fn pe_function(data: [u8], items: [PeSection], name_rva: u64) -> Option<str> {
+    // Only name thunks. The high bit represents ordinal imports in PE32+.
+    if name_rva > 0xffffffff { return .None }
+    let .Some(span) = pe_span(items, name_rva, false) else { return .None }
+    let start = span.start + 2
+    if start >= span.end { return .None }
+    let end = std.num.min(start + 32, span.end)
+    let stop = data.find_byte(start, end, 0)
+    if stop == end { return .None }
+    let name = std.text.from_utf8_lossy(data[start..stop])
+    if name == "GetStdHandle" || name == "WriteFile" || name == "ExitProcess" {
+        return .Some(name)
+    }
+    .None
+}
+
+priv fn pe_thunks(data: [u8], h: PeHeaders, at: u64, mut imports: Map<u64, str>) -> bool {
+    let original = pe32(data, at)
+    let first = pe32(data, at + 16)
+    if first % 8 != 0 || original % 8 != 0 { return false }
+    // Static bindings cannot model guest updates to the IAT.
+    for section in h.items {
+        if first >= section.rva && first < section.rva + section.size {
+            if section.executable || !section.readable || section.writable { return false }
+        }
+    }
+    let lookup = if original == 0 { first } else { original }
+    let .Some(ilt) = pe_span(h.items, lookup, false) else { return false }
+    let .Some(iat) = pe_span(h.items, first, false) else { return false }
+    // A declared IAT directory must cover all slots and their terminator.
+    let limit = iat.end
+    if h.count > 12 && pe64(data, h.opt + 208) != 0 {
+        let rva = pe32(data, h.opt + 208)
+        let size = pe32(data, h.opt + 212)
+        if rva % 8 != 0 || size % 8 != 0 || first < rva || first >= rva + size { return false }
+        let .Some(span) = pe_span(h.items, rva, false) else { return false }
+        if span.start + size > span.end { return false }
+        limit = span.start + size
+    }
+    let offset: u64 = 0
+    while ilt.start + offset + 8 <= ilt.end && iat.start + offset + 8 <= limit {
+        let name = pe64(data, ilt.start + offset)
+        // Reject bound or mismatched tables and require both terminators.
+        if pe64(data, iat.start + offset) != name { return false }
+        if name == 0 { return offset > 0 }
+        let slot = h.base + first + offset
+        if imports.len() >= 256 || imports.contains(slot) { return false }
+        let .Some(function) = pe_function(data, h.items, name) else { return false }
+        imports.insert(slot, move function)
+        offset += 8
+    }
+    false
+}
+
+priv fn pe_bindings(data: [u8], h: PeHeaders) -> Option<Map<u64, str>> {
+    let imports: Map<u64, str> = Map.new()
+    if h.count < 2 { return .Some(imports) }
+    let directory = pe32(data, h.opt + 120)
+    let size = pe32(data, h.opt + 124)
+    if directory == 0 && size == 0 { return .Some(imports) }
+    if directory == 0 || size == 0 { return .None }
+    let .Some(table) = pe_span(h.items, directory, false) else { return .None }
+    let .Some(names) = pe_imports(data, h.items, directory, size) else { return .None }
+    for i in 0..names.len() {
+        if std.text.ascii_lower_str(names[i]) != "kernel32.dll" { return .None }
+        let at = table.start + 20 * i
+        if pe32(data, at + 4) != 0 || !pe_thunks(data, h, at, mut imports) { return .None }
+    }
+    .Some(imports)
+}
+
+/// Construct bounded data mappings for a previously inspected PE file.
+/// Omit file-alignment padding and zero-fill virtual tails including BSS.
+/// The caller owns the separate stack mapping.
+pub fn load_layout(data: [u8], image: PeImage) -> Option<Layout> {
+    let .Some(h) = pe_headers(data) else { return .None }
+    if h.base != image.base || h.entry != image.entry || h.items.len() != image.sections || h.items.len() > 16 {
+        return .None
+    }
+    // TLS startup, bound imports and delay imports have no loader here.
+    for index in [9u64, 11, 13] {
+        if h.count > index && pe64(data, h.opt + 112 + 8 * index) != 0 { return .None }
+    }
+    let regions: Vec<Region> = []
+    let total: u64 = 0
+    for section in h.items {
+        if section.size == 0 { continue }
+        let start = h.base + section.rva
+        if start < STACK_BASE + STACK_SIZE && start + section.size > STACK_BASE { return .None }
+        if section.executable || !section.readable { continue }
+        total += section.size
+        if total > 1048576 { return .None }
+        let length = std.num.min(section.size, section.bytes)
+        let bytes = std.bytes.Bytes.with_capacity(section.size)
+        if length > 0 { bytes.push_bytes(data[section.raw..section.raw + length]) }
+        bytes.resize(section.size, 0)
+        regions.push(Region { start, writable: section.writable, bytes: bytes.into_vec() })
+    }
+    let .Some(imports) = pe_bindings(data, h) else { return .None }
+    .Some(Layout { regions, imports })
+}

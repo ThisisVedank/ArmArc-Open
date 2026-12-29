@@ -1,0 +1,72 @@
+namespace runtime
+
+pub struct WideGraph {
+    pub steps: Vec<WideStep>
+    pub reason: str
+}
+
+priv fn invalid_wide(pc: u64, reason: str) -> WideGraph {
+    WideGraph { steps: [], reason: "guest address $pc: $reason" }
+}
+
+/// Follow reachable paths from the PE entry. Keep absolute guest addresses
+/// for RIP-relative data access, import slots and branch destinations.
+pub fn lift_wide(image: PeImage, layout: Layout) -> WideGraph {
+    if image.base > std.u64.MAX - image.entry {
+        return invalid_wide(image.base, "entry address overflow")
+    }
+    let entry = image.base + image.entry
+    if image.code.len() > std.u64.MAX - entry {
+        return invalid_wide(entry, "entry section address overflow")
+    }
+    let limit = entry + image.code.len()
+    let work: Vec<u64> = [entry]
+    let seen: Set<u64> = Set.new()
+    let targets: Set<u64> = Set.new()
+    let steps: Vec<WideStep> = []
+    while !work.is_empty() {
+        let pc = work.pop() ?? 0
+        if !seen.insert(pc) { continue }
+        if steps.len() >= 1024 { return invalid_wide(pc, "instruction limit exceeded") }
+        if pc < entry || pc >= limit { return invalid_wide(pc, "outside entry section") }
+        let .Some(op) = decode_wide(image.code, pc - entry) else {
+            return invalid_wide(pc, "unsupported or incomplete x64 instruction")
+        }
+        let next = pc + op.size
+        let target: u64 = 0
+        if op.kind == "iat" {
+            target = next.wrapping_add(op.imm)
+            let .Some(name) = layout.imports.get_cloned(target) else {
+                return invalid_wide(pc, "unresolved import slot")
+            }
+            if name != "GetStdHandle" && name != "WriteFile" && name != "ExitProcess" {
+                return invalid_wide(pc, "unsupported imported function")
+            }
+            op.kind = move name
+        } else if op.kind == "je" || op.kind == "jne" || op.kind == "jmp" {
+            target = next.wrapping_add(op.imm)
+            work.push(target)
+            let _ = targets.insert(target)
+        }
+        if op.kind != "jmp" && op.kind != "ret" && op.kind != "ExitProcess" {
+            work.push(next)
+        }
+        steps.push(WideStep { pc, target, op: move op })
+    }
+    steps.sort_by { a, b => a.pc.cmp(b.pc) }
+    let end = entry
+    let flags = false
+    for step in steps {
+        if step.pc < end { return invalid_wide(step.pc, "overlapping instructions") }
+        // Only an adjacent comparison may enter a conditional jump. Reject
+        // any direct edge to the jump itself, even from another comparison.
+        if step.op.kind == "je" || step.op.kind == "jne" {
+            if !flags || end != step.pc || targets.contains(step.pc) {
+                return invalid_wide(step.pc, "conditional jump needs an adjacent CMP or TEST on every path")
+            }
+        }
+        flags = step.op.kind == "cmp" || step.op.kind == "test"
+        end = step.pc + step.op.size
+    }
+    WideGraph { steps: move steps, reason: "" }
+}

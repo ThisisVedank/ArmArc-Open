@@ -1,0 +1,200 @@
+namespace library
+
+priv struct Job {
+    check: Check
+    quit: bool = false
+    incompatible: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum JobKind { Inspect, Play, Export }
+
+// Only preserve a bounded tail for diagnostics even when a game writes to
+// stdout continuously. Continue draining the pipe after the cap is reached.
+priv fn remember(mut data: std.bytes.Bytes, chunk: [u8]) {
+    if chunk.len() >= MAX_OUTPUT {
+        data.clear()
+        data.push_bytes(chunk[chunk.len() - MAX_OUTPUT..])
+        return
+    }
+    let next = data.len() + chunk.len()
+    if next > MAX_OUTPUT {
+        let start = next - MAX_OUTPUT
+        let trimmed = std.bytes.Bytes.with_capacity(MAX_OUTPUT)
+        trimmed.push_bytes(data.view_of()[start..])
+        data = move trimmed
+    }
+    data.push_bytes(chunk)
+}
+
+priv fn drain(mut child: std.sys.IoChild, mut output: std.bytes.Bytes,
+              mut buf: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    let total: u64 = 0
+    for _ in 0..16 {
+        buf.clear()
+        let n = child.read_stdout_within(mut buf, 0) catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return total
+            _ => ?
+        }
+        if n == 0 { break }
+        remember(mut output, buf.view_of())
+        total += n
+    }
+    total
+}
+
+priv fn failed(reason: str) -> Job {
+    Job { check: Check { detail: reason.clone() } }
+}
+
+// try_wait already reaped the child. Release its parent-side pipes now,
+// even if a helper process inherited a copy of stdout.
+priv fn release_reaped(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let report = std.sys.IoChild.detach(move child)
+    match move report {
+        .Ok(_) => {}
+        .Err(error) => {
+            let std.sys.IoDetachError { child: pending, error: _ } = move error
+            let _ = std.sys.IoChild.wait(move pending) ?? .Unknown
+        }
+    }
+}
+
+priv fn outcome(status: std.sys.Exit, output: [u8]) -> Job {
+    let body = display_text(std.text.from_utf8_lossy(output))
+    let header = match status {
+        .Code(0) => ""
+        .Code(code) => "Process exited with status $code."
+        .Signal(signal) => "Process stopped by signal $signal."
+        .Unknown => "The process ended without a status."
+    }
+    let detail = if header.is_empty() { body.clone() } else if body.is_empty() { header.clone() } else { "$header\n$body" }
+    Job { check: Check { ok: status == .Code(0), detail: move detail } }
+}
+
+// Spawning is explicit. The native event loop keeps the AppKit window
+// responsive while the compiler, compatibility engine or game is running.
+priv fn run_job(session: Session, command: std.sys.Command, kind: JobKind) -> Job needs { Kit, std.sys.Process } {
+    run_child(session, command, kind, "")
+}
+
+// Only the native engine can opt into this protocol. Compare the final
+// bytes before sanitizing output. A guest can print text and exit with 124.
+priv fn launch_outcome(status: std.sys.Exit, output: [u8], token: str) -> Job {
+    if token.len() == 32 && status == .Code(124) {
+        let suffix = "\nARMARC_COMPAT_V1=$token\n"
+        if std.bytes.ends_with(output, suffix) {
+            let result = outcome(status, output[0..output.len() - suffix.len()])
+            result.incompatible = true
+            return move result
+        }
+    }
+    outcome(status, output)
+}
+
+priv fn run_child(session: Session, command: std.sys.Command, kind: JobKind, token: str) -> Job needs { Kit, std.sys.Process } {
+    let settings = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+    }
+    let started = std.perf.now_ns()
+    let child = std.sys.spawn_io(command, settings) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return failed("Missing engine at ${command.program}.")
+        std.sys.IoError { .. } => return failed("Could not start ${command.program}. Check its file permissions.")
+    }
+    let output = std.bytes.Bytes.with_capacity(MAX_OUTPUT)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let quit_after_export = false
+    loop {
+        let exit = child.try_wait() catch {
+            std.sys.IoError { .. } => {
+                std.sys.IoChild.abort(move child)
+                return failed("ArmArc lost contact with ${command.program}.")
+            }
+        }
+        let n = drain(mut child, mut output, mut buf) catch {
+            std.sys.IoError { .. } => {
+                std.sys.IoChild.abort(move child)
+                return failed("ArmArc could not read the engine output.")
+            }
+        }
+        if exit is .Some(status) {
+            release_reaped(move child)
+            let finished = launch_outcome(status, output.view_of(), token)
+            finished.quit = quit_after_export
+            return move finished
+        }
+        if command.timeout_ns > 0 && std.perf.now_ns() - started >= command.timeout_ns {
+            std.sys.IoChild.abort(move child)
+            return failed(match kind {
+                .Play => "The launch test timed out."
+                .Export => "The export timed out."
+                .Inspect => "The compatibility check timed out."
+            })
+        }
+        let delay = if n > 0 { 0.0 } else if kind == .Inspect { 0.008 } else { 0.033 }
+        if poll(session, delay) == .Quit {
+            if kind == .Export {
+                // Let the engine finish staging and publishing the bundle.
+                // Closing the window never interrupts its filesystem update.
+                if !quit_after_export && Kit.visible(session.window) { Kit.close(session.window) }
+                quit_after_export = true
+            } else if kind == .Inspect || confirm_quit(session) {
+                std.sys.IoChild.abort(move child)
+                return Job { quit: true, check: Check {} }
+            }
+        }
+    }
+}
+
+// Resolve from the actual executable, never the caller's working directory.
+priv fn installation_root() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let .Ok(self_path) = try std.sys.Process.self_path() else { return .None }
+    let .Ok(path) = try std.path.resolve(self_path) else { return .None }
+    resource_directory(path)
+}
+
+priv fn resource_directory(path: str) -> Option<str> {
+    let folder = std.path.parent(path) ?? ""
+    let root = std.path.parent(folder) ?? ""
+    if !root.starts_with("/") || root == "/" { return .None }
+    if path.ends_with("/Contents/MacOS/ArmArc") {
+        return .Some(std.path.join(root, "Resources"))
+    }
+    if path.ends_with("/bin/armarc-library") { return .Some(move root) }
+    .None
+}
+
+priv fn child_env(route: Route, playing: bool, spatial: bool) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    for key in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    if route == .Wine {
+        for key in ["ARMARC_WINE", "ARMARC_PREFIX_ROOT"] {
+            if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+        }
+    } else if playing {
+        for key in ["ARMARC_NATIVE_CACHE", "ARMARC_OPT", "ARMARC_FRAME_LIMIT", "ARMARC_STATS", "ARMARC_VSYNC",
+                "ARMARC_BUDGET", "ARMARC_TRACE", "ARMARC_INPUT"] {
+            if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+        }
+        if spatial { env.push("ARMARC_SPATIAL=1") }
+    }
+    env
+}
+
+priv fn play_env(state: Library) -> Vec<str> needs { std.sys.Env } {
+    let game = state.games[state.index]
+    let env = child_env(state.route, true, game.spatial)
+    if !state.inspected.is_empty() { env.push("ARMARC_EXPECTED_SHA256=${state.inspected}") }
+    if state.route == .Native {
+        for key in ["ARMARC_PRESENT_QUEUE", "ARMARC_DXMT"] {
+            if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+        }
+        let options = game.options
+        env.push("ARMARC_CONTROLLER=${options.controller}")
+        env.push(if options.muted { "ARMARC_MUTE=1" } else { "ARMARC_MUTE=0" })
+        if !options.assets.is_empty() { env.push("ARMARC_ASSETS=${options.assets}") }
+    }
+    env
+}

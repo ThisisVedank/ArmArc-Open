@@ -1,0 +1,270 @@
+namespace engine
+
+priv fn dg11_uv(mut data: Vec<u8>, x: f32, y: f32, u: f32, v: f32) {
+    dg11_vertex(mut data, x, y, 1.0, 0xffffffff)
+    data.push_u32_le(std.f32.to_bits(u))
+    data.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn dg11_sprite(w: u64, h: u64, left: f32, top: f32, right: f32, bottom: f32) -> D11State needs { std.sys.Fs } fails { std.sys.IoError, Gpu9Error } {
+    let frame = dg11_frame(w, h)
+    frame.stride = 40
+    frame.tex_width = 2
+    frame.tex_height = 2
+    for texel in [0x44332211u32, 0x88776655, 0xc8b8a898, 0xf0ffeedd] {
+        frame.texture.push_u32_le(texel)
+    }
+    dg11_uv(mut frame.vertices, -1.0, 1.0, left, top)
+    dg11_uv(mut frame.vertices, 1.0, 1.0, right, top)
+    dg11_uv(mut frame.vertices, 1.0, -1.0, right, bottom)
+    dg11_uv(mut frame.vertices, -1.0, 1.0, left, top)
+    dg11_uv(mut frame.vertices, 1.0, -1.0, right, bottom)
+    dg11_uv(mut frame.vertices, -1.0, -1.0, left, bottom)
+    let program = dg11_link_fixture("d11sprite/vertex", "d11sprite/pixel")?
+    frame.batches.push(D11Batch { first: 0, count: 3, msl: program.clone(), sample: 1 })
+    frame.batches.push(D11Batch { first: 3, count: 3, msl: move program, sample: 2 })
+    move frame
+}
+
+priv fn dg11_image_id(gpu: D11Gpu) -> u64 {
+    if gpu.sampling.image is .Some(image) { return image.texture.raw }
+    0
+}
+
+test "D3D11 Metal samples RGBA with two point samplers and multiplies all color lanes" {
+    provide { std.sys.Host, GpuKit } {
+        let .Ok(gpu) = d11gpu_create(8, 8) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        // Clamp selects bottom left. Repeat wraps both axes to top right.
+        let frame = dg11_sprite(8, 8, -0.25, 1.25, -0.25, 1.25)?
+        let pixels: Vec<u8> = Vec.filled(8 * 8 * 4, 0)
+        assert d11gpu_draw(mut gpu, frame, mut pixels)
+        for i in 0..64 {
+            let expected = if i % 8 >= i / 8 { 0xc898a8b8u32 } else { 0x88556677 }
+            assert std.bytes.load_u32_le(pixels, 4 * i) == expected
+        }
+        let id = dg11_image_id(gpu)
+        assert id != 0 && gpu.programs.len() == 1
+        for i in 0..3 {
+            frame.vertices.put_u32_le(i * 40 + 16, std.f32.to_bits(0.5))
+            frame.vertices.put_u32_le(i * 40 + 24, std.f32.to_bits(0.25))
+            frame.vertices.put_u32_le(i * 40 + 28, std.f32.to_bits(0.5))
+        }
+        assert d11gpu_draw(mut gpu, frame, mut pixels)
+        assert dg11_image_id(gpu) == id
+        assert std.bytes.load_u32_le(pixels, 4 * 7) == 0x644ca82e
+        assert std.bytes.load_u32_le(pixels, 4 * 56) == 0x88556677
+        assert gpu.sampling.samplers[0].is_some() && gpu.sampling.samplers[1].is_some()
+    }
+}
+
+test "D3D11 Metal interpolates point samples on a non-square odd-width texture" {
+    provide { std.sys.Host, GpuKit } {
+        let .Ok(gpu) = d11gpu_create(21, 10) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let frame = dg11_sprite(21, 10, 0.0, 0.0, 1.0, 1.0)?
+        frame.tex_width = 3
+        frame.texture.clear()
+        for i in 0..6 { frame.texture.push_u32_le(0x4000ffff + (i.to_u32() << 16)) }
+        let pixels: Vec<u8> = Vec.filled(21 * 10 * 4, 0)
+        assert d11gpu_draw(mut gpu, frame, mut pixels)
+        for y in 0..10 {
+            for x in 0..21 {
+                let texel = x / 7 + 3 * (y / 5)
+                assert std.bytes.load_u32_le(pixels, (21 * y + x) * 4) == 0x40ffff00 + texel.to_u32()
+            }
+        }
+    }
+}
+
+test "D3D11 Metal replaces a changed texture without editing a queued upload" {
+    provide { std.sys.Host, GpuKit } {
+        let .Ok(gpu) = d11gpu_create(4, 4) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let frame = dg11_sprite(4, 4, -0.25, 1.25, -0.25, 1.25)?
+        let pixels: Vec<u8> = Vec.filled(4 * 4 * 4, 0)
+        // Blit the first frame, but do not wait for it before replacing the image.
+        assert d11gpu_commit(mut gpu, frame, true) && gpu.surface.staged
+        let first = dg11_image_id(gpu)
+        assert d11gpu_submit(mut gpu, frame) && dg11_image_id(gpu) == first
+        frame.texture[8] = 0x49
+        assert d11gpu_submit(mut gpu, frame)
+        assert gpu9_drain(mut gpu.surface)
+        let .Some(staging) = gpu.surface.staging else {
+            assert false
+            return
+        }
+        let .Some(source) = GpuKit.contents(staging) else {
+            assert false
+            return
+        }
+        let _ = GpuKit.download(mut pixels, source, 4 * 4 * 4)
+        assert std.bytes.load_u32_le(pixels, 4 * 3) == 0xc898a8b8
+        assert !gpu.surface.staged && gpu9_readback(mut gpu.surface, mut pixels)
+        let next = dg11_image_id(gpu)
+        assert next != first && std.bytes.load_u32_le(pixels, 4 * 3) == 0xc849a8b8
+        frame.tex_width = 4
+        frame.tex_height = 1
+        assert d11gpu_draw(mut gpu, frame, mut pixels)
+        assert dg11_image_id(gpu) != next
+        assert std.bytes.load_u32_le(pixels, 4 * 3) == 0x44112233
+        assert std.bytes.load_u32_le(pixels, 4 * 12) == 0xf0ddeeff
+        assert d11gpu_draw(mut gpu, dg11_quad(4, 4)?, mut pixels)
+        assert std.bytes.load_u32_le(pixels, 4 * 3) == 0x7fc86432
+    }
+}
+
+test "D3D11 Metal binds a texture by pixel shader independently of the vertex stride" {
+    provide { std.sys.Host, GpuKit } {
+        let .Ok(gpu) = d11gpu_create(8, 8) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let frame = dg11_sprite(8, 8, -0.25, 1.25, -0.25, 1.25)?
+        let pixels: Vec<u8> = Vec.filled(8 * 8 * 4, 0)
+        let sample = frame.batches[1].msl.clone()
+        let flat = dg11_link_fixture("d11sprite/vertex", "d11/pixel")?
+        frame.batches[1].sample = 0
+        frame.batches[1].msl = flat.clone()
+        assert d11gpu_draw(mut gpu, frame, mut pixels)
+        assert std.bytes.load_u32_le(pixels, 4 * 7) == 0xc898a8b8
+        assert std.bytes.load_u32_le(pixels, 4 * 56) == 0xffffffff
+        frame.batches[0].sample = 0
+        frame.batches[0].msl = move flat
+        frame.batches[1].sample = 2
+        frame.batches[1].msl = move sample
+        assert d11gpu_draw(mut gpu, frame, mut pixels)
+        assert std.bytes.load_u32_le(pixels, 4 * 7) == 0xffffffff
+        assert std.bytes.load_u32_le(pixels, 4 * 56) == 0x88556677
+    }
+}
+
+test "D3D11 Metal rejects missing or malformed image and sampler state before upload" {
+    provide { std.sys.Host, GpuKit } {
+        let .Ok(gpu) = d11gpu_create(4, 4) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let frame = dg11_sprite(4, 4, 0.0, 0.0, 1.0, 1.0)?
+        let pixels: Vec<u8> = Vec.filled(4 * 4 * 4, 0xa5)
+        for stride in [0u64, 16, 32, 39, 41, std.u64.MAX] {
+            frame.stride = stride
+            assert !d11gpu_draw(mut gpu, frame, mut pixels)
+        }
+        frame.stride = 40
+        for sampler in [3u64, 4, std.u64.MAX] {
+            frame.batches[1].sample = sampler
+            assert !d11gpu_submit(mut gpu, frame)
+        }
+        frame.batches[0].sample = 0
+        frame.batches[1].sample = 0
+        assert !d11gpu_submit(mut gpu, frame)
+        frame.batches[0].sample = 1
+        frame.batches[1].sample = 2
+        for bits in [0x7fc00000u32, 0xff800000, 0x47800001] {
+            frame.vertices.put_u32_le(236, bits)
+            assert !d11gpu_submit(mut gpu, frame)
+        }
+        frame.vertices.put_u32_le(236, std.f32.to_bits(1.0))
+        for side in [0u64, 3, 2049, std.u64.MAX] {
+            frame.tex_width = side
+            assert !d11gpu_submit(mut gpu, frame)
+            frame.tex_width = 2
+            frame.tex_height = side
+            assert !d11gpu_submit(mut gpu, frame)
+            frame.tex_height = 2
+        }
+        for size in [0u64, 15, 17] {
+            frame.texture.resize_u8(size, 0)
+            assert !d11gpu_draw(mut gpu, frame, mut pixels)
+        }
+        frame.tex_width = 2048
+        frame.tex_height = 513
+        frame.texture.resize_u8(2048 * 513 * 4, 0)
+        assert !d11gpu_draw(mut gpu, frame, mut pixels)
+        frame.tex_width = 2049
+        frame.tex_height = 1
+        frame.texture.resize_u8(2049 * 4, 0)
+        assert !d11gpu_submit(mut gpu, frame)
+        assert gpu.surface.frames == 0 && !gpu.surface.last_error.is_empty()
+        assert gpu.programs.is_empty() && gpu.sampling.image.is_none()
+        for value in pixels { assert value == 0xa5 }
+    }
+}
+
+test "D3D11 Metal rejects inconsistent shader bindings on a cache miss or hit" {
+    provide { std.sys.Host, GpuKit } {
+        let .Ok(gpu) = d11gpu_create(8, 8) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let frame = dg11_sprite(8, 8, 0.0, 0.0, 1.0, 1.0)?
+        // An image is present, but one sampled draw lacks its sampler.
+        frame.batches[0].sample = 0
+        assert !d11gpu_submit(mut gpu, frame)
+        assert gpu.programs.is_empty() && gpu.surface.frames == 0
+        frame.batches[0].sample = 1
+        frame.batches[1].sample = 0
+        assert !d11gpu_submit(mut gpu, frame)
+        assert gpu.programs.is_empty() && gpu.sampling.image.is_none()
+        frame.batches[1].sample = 2
+        assert d11gpu_submit(mut gpu, frame)
+        let id = dg11_image_id(gpu)
+        frame.batches[1].sample = 0
+        assert !d11gpu_submit(mut gpu, frame)
+        frame.batches[1].sample = 2
+        frame.vertices = dg11_quad_vertices()
+        frame.stride = 32
+        assert !d11gpu_submit(mut gpu, frame)
+        assert gpu.programs.len() == 1 && gpu.surface.frames == 1
+        assert dg11_image_id(gpu) == id
+        let plain = dg11_quad(8, 8)?
+        plain.batches[1].msl = dg11_link_fixture("d11sprite/vertex", "d11/pixel")?
+        assert !d11gpu_submit(mut gpu, plain)
+        assert gpu.programs.len() == 1 && gpu.surface.frames == 1
+    }
+}
+
+test "D3D11 Metal samples the final texel and triangle of maximum-size streams" {
+    provide { std.sys.Host, GpuKit } {
+        let .Ok(gpu) = d11gpu_create(4, 4) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let frame = dg11_sprite(4, 4, 1.0, 1.0, 1.0, 1.0)?
+        frame.tex_width = 2048
+        frame.tex_height = 512
+        let texels = frame.tex_width * frame.tex_height
+        frame.texture.resize_u8(texels * 4, 0)
+        frame.texture.put_u32_le((texels - 1) * 4, 0xcc3355ff)
+        let prefix = D11GPU_VERTICES - 6
+        let vertices: Vec<u8> = Vec.filled(prefix * 40, 0)
+        for i in 0..prefix { vertices.put_u32_le(i * 40 + 12, std.f32.to_bits(1.0)) }
+        vertices.push_bytes(frame.vertices)
+        frame.vertices = move vertices
+        frame.batches[0].count += prefix
+        frame.batches[1].first += prefix
+        let pixels: Vec<u8> = Vec.filled(4 * 4 * 4, 0)
+        assert d11gpu_draw(mut gpu, frame, mut pixels)
+        // Exactly 1.0 clamps to the last texel and wraps to the first one.
+        assert std.bytes.load_u32_le(pixels, 4 * 3) == 0xccff5533
+        assert std.bytes.load_u32_le(pixels, 4 * 12) == 0x44112233
+        frame.vertices.resize_u8((D11GPU_VERTICES + 3) * 40, 0)
+        frame.batches[1].count += 3
+        assert !d11gpu_submit(mut gpu, frame)
+        assert gpu.surface.frames == 1
+    }
+}

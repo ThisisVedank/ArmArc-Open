@@ -1,0 +1,70 @@
+namespace engine
+
+// Source operands return complete float4 expressions. A write mask selects
+// the corresponding components after evaluation. Dot products always read
+// their first N post-swizzle lanes and replicate the result.
+priv fn d11_expression(bytes: [u8], mut c: D11Cursor, state: D11Registers, opcode: u64, mask: u64) -> str fails { D11Reject } {
+    let arity: u64 = match opcode {
+        25 | 26 | 47 | 54 | 64 | 65 | 66 | 67 | 68 | 75 => 1,
+        0 | 14 | 15 | 16 | 17 | 51 | 52 | 56 => 2,
+        50 => 3,
+        _ => fail D11Reject { why: "Unsupported opcode $opcode at word ${c.pos - 3}" }
+    }
+    let lanes = match opcode { 15 => 3, 16 => 7, 17 => 15, _ => mask }
+    let a = d11_source(bytes, mut c, state, lanes)?
+    let b = if arity > 1 { d11_source(bytes, mut c, state, lanes)? } else { "" }
+    match opcode {
+        0 => "$a + $b",
+        14 => "$a / $b",
+        15 => "float4(dot(($a).xy, ($b).xy))",
+        16 => "float4(dot(($a).xyz, ($b).xyz))",
+        17 => "float4(dot($a, $b))",
+        25 => "exp2($a)",
+        26 => "fract($a)",
+        47 => "log2($a)",
+        50 => {
+            let addend = d11_source(bytes, mut c, state, lanes)?
+            "fma($a, $b, $addend)"
+        },
+        51 => "fmin($a, $b)",
+        52 => "fmax($a, $b)",
+        54 => move a,
+        56 => "$a * $b",
+        64 => "rint($a)",
+        65 => "floor($a)",
+        66 => "ceil($a)",
+        67 => "trunc($a)",
+        68 => "rsqrt($a)",
+        75 => "sqrt($a)",
+        _ => fail D11Reject { why: "Unsupported expression $opcode" }
+    }
+}
+
+priv fn d11_execute(bytes: [u8], mut c: D11Cursor, mut state: D11Registers, opcode: u64, control: u64) fails { D11Reject } {
+    if control != 0 && control != 0x2000 { fail D11Reject { why: "Unsupported instruction controls" } }
+    let dst = d11_dest(bytes, mut c)?
+    let target = if dst.kind == 0 && dst.reg < state.temps.len() {
+        "r${dst.reg}"
+    } else if dst.kind == 2 && (dst.mask & state.outputs[dst.reg]) == dst.mask {
+        "o${dst.reg}"
+    } else {
+        fail D11Reject { why: "Write to an undeclared or read-only register" }
+    }
+    let expr = if opcode == 69 {
+        if control != 0 { fail D11Reject { why: "Unsupported sample instruction controls" } }
+        let sample = d11_sample(bytes, mut c, state)?
+        state.sampled = true
+        move sample
+    } else {
+        d11_expression(bytes, mut c, state, opcode, dst.mask)?
+    }
+    let value = if control == 0 { move expr } else { "fmin(fmax($expr, float4(0.0f)), float4(1.0f))" }
+    if dst.mask == 15 {
+        state.body.push("    $target = $value;\n")
+    } else {
+        let fields = d11_fields(dst.mask)
+        state.body.push("    $target.$fields = ($value).$fields;\n")
+    }
+    if dst.kind == 0 { state.temps[dst.reg] |= dst.mask }
+    else { state.written[dst.reg] |= dst.mask }
+}

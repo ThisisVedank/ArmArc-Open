@@ -1,0 +1,194 @@
+namespace engine
+
+// Legacy SSE/SSE2 have a mandatory prefix that selects the operation.
+// 66 no longer means "16-bit operand". Explicit 4- and 8-byte widths
+// describe the low lane or transfer size. Packed operands use 16 bytes.
+priv struct XdSimd {
+    kind: str
+    reg_width: u64 = 16
+    rm_width: u64 = 16
+    reg_is_gp: bool = false
+    rm_is_gp: bool = false
+    register_only: bool = false
+    reverse: bool = false
+    control: bool = false
+}
+
+priv fn xd_simd_arith(op: u64, prefix: u64) -> Option<XdSimd> {
+    let kind = match op {
+        0x10 | 0x11 => "mov",
+        0x51 => "sqrt",
+        0x58 => "add",
+        0x59 => "mul",
+        0x5c => "sub",
+        0x5d => "min",
+        0x5e => "div",
+        0x5f => "max",
+        _ => return .None
+    }
+    let width: u64 = match prefix {
+        0xf2 => 8,
+        0xf3 => 4,
+        _ => 16
+    }
+    kind.push(match prefix {
+        0xf2 => "sd",
+        0xf3 => "ss",
+        0x66 => if op < 0x20 { "upd" } else { "pd" },
+        _ => if op < 0x20 { "ups" } else { "ps" }
+    })
+    .Some(XdSimd { kind: move kind, reg_width: width, rm_width: width, reverse: op == 0x11 })
+}
+
+priv fn xd_simd_logic(op: u64, prefix: u64) -> Option<XdSimd> {
+    if prefix != 0 && prefix != 0x66 { return .None }
+    if op == 0x2e || op == 0x2f {
+        let width: u64 = if prefix == 0x66 { 8 } else { 4 }
+        let kind = if op == 0x2e { "ucomi" } else { "comi" }
+        kind.push(if width == 8 { "sd" } else { "ss" })
+        return .Some(XdSimd { kind: move kind, reg_width: width, rm_width: width })
+    }
+    let kind = match op {
+        0x28 | 0x29 => "mova",
+        0x54 => "and",
+        0x55 => "andn",
+        0x56 => "or",
+        0x57 => "xor",
+        _ => return .None
+    }
+    kind.push(if prefix == 0x66 { "pd" } else { "ps" })
+    .Some(XdSimd { kind: move kind, reverse: op == 0x29 })
+}
+
+priv fn xd_simd_packed(op: u64, prefix: u64) -> Option<XdSimd> {
+    if (op == 0x6f || op == 0x7f) && (prefix == 0x66 || prefix == 0xf3) {
+        let kind = if prefix == 0x66 { "movdqa" } else { "movdqu" }
+        return .Some(XdSimd { kind: move kind, reverse: op == 0x7f })
+    }
+    if op == 0xc6 && prefix == 0 { return .Some(XdSimd { kind: "shufps", control: true }) }
+    if op == 0x70 && (prefix == 0xf2 || prefix == 0xf3) {
+        let kind = if prefix == 0xf2 { "pshuflw" } else { "pshufhw" }
+        return .Some(XdSimd { kind: move kind, control: true })
+    }
+    if prefix != 0x66 { return .None }
+    if op == 0xc5 {
+        // The SSE2 PEXTRW encoding selects an XMM register in r/m.
+        // Its GPR destination is always 32 bits, even with REX.W.
+        return .Some(XdSimd {
+            kind: "pextrw", reg_width: 4, reg_is_gp: true, register_only: true, control: true
+        })
+    }
+    let kind = match op {
+        0x60 => "punpcklbw",
+        0x62 => "punpckldq",
+        0x63 => "packsswb",
+        0x66 => "pcmpgtd",
+        0x6b => "packssdw",
+        0x6c => "punpcklqdq",
+        0x70 => "pshufd",
+        0x76 => "pcmpeqd",
+        0xd4 => "paddq",
+        0xdb => "pand",
+        0xdf => "pandn",
+        0xe2 => "psrad",
+        0xeb => "por",
+        0xef => "pxor",
+        0xfa => "psubd",
+        0xfe => "paddd",
+        _ => return .None
+    }
+    .Some(XdSimd { kind: move kind, control: op == 0x70 })
+}
+
+priv fn xd_simd_move(op: u64, prefix: u64, gp: u64) -> Option<XdSimd> {
+    if (op == 0x6e || op == 0x7e) && prefix == 0x66 {
+        let kind = if gp == 8 { "movq" } else { "movd" }
+        return .Some(XdSimd {
+            kind: move kind, reg_width: gp, rm_width: gp,
+            rm_is_gp: true, reverse: op == 0x7e
+        })
+    }
+    // Apple LLVM interprets F3 REX.W 0F 7E as an MMX transfer. Accept
+    // the unambiguous F3 XMM load only without the redundant W bit.
+    if (op == 0xd6 && prefix == 0x66) || (op == 0x7e && prefix == 0xf3 && gp == 4) {
+        return .Some(XdSimd { kind: "movq", reg_width: 8, rm_width: 8, reverse: op == 0xd6 })
+    }
+    .None
+}
+
+priv fn xd_simd_convert(op: u64, prefix: u64, gp: u64) -> Option<XdSimd> {
+    if op == 0x5b {
+        return match prefix {
+            0 => .Some(XdSimd { kind: "cvtdq2ps" }),
+            0xf3 => .Some(XdSimd { kind: "cvttps2dq" }),
+            _ => .None
+        }
+    }
+    if prefix != 0xf2 && prefix != 0xf3 { return .None }
+    let lane: u64 = if prefix == 0xf3 { 4 } else { 8 }
+    match op {
+        0x2a => .Some(XdSimd {
+            kind: if lane == 4 { "cvtsi2ss" } else { "cvtsi2sd" },
+            reg_width: lane, rm_width: gp, rm_is_gp: true
+        }),
+        0x2c => .Some(XdSimd {
+            kind: if lane == 4 { "cvttss2si" } else { "cvttsd2si" },
+            reg_width: gp, rm_width: lane, reg_is_gp: true
+        }),
+        0x5a => .Some(XdSimd {
+            kind: if lane == 4 { "cvtss2sd" } else { "cvtsd2ss" },
+            reg_width: 12 - lane, rm_width: lane
+        }),
+        _ => .None
+    }
+}
+
+priv fn xd_simd_shape(op: u64, prefix: u64, rex: u64) -> Option<XdSimd> {
+    let gp: u64 = if (rex & 8) == 0 { 4 } else { 8 }
+    match op {
+        0x10 | 0x11 | 0x51 | 0x58 | 0x59 | 0x5c | 0x5d | 0x5e | 0x5f => xd_simd_arith(op, prefix),
+        0x28 | 0x29 | 0x2e | 0x2f | 0x54 | 0x55 | 0x56 | 0x57 => xd_simd_logic(op, prefix),
+        0x2a | 0x2c | 0x5a | 0x5b => xd_simd_convert(op, prefix, gp),
+        0x6e | 0x7e | 0xd6 => xd_simd_move(op, prefix, gp),
+        _ => xd_simd_packed(op, prefix)
+    }
+}
+
+// The normal ModR/M parser supplies the GPR address components. Only
+// convert register operands to XMM. A memory operand always keeps its
+// GPR base, GPR index, scale and signed displacement.
+priv fn xd_simd(data: [u8], h: XdHead, at: u64, prefix: u64) -> Option<XIns> {
+    if at >= data.len() { return .None }
+    if prefix == 0x66 && data[at] == 0x72 {
+        // Immediate PSRAD uses /4 as an opcode extension. The r/m field
+        // names the destination and the source is the trailing byte.
+        let .Some(p) = xd_pair(data, h, at + 1, 16, 16) else { return .None }
+        if p.digit != 4 || p.rm.tag != 1 { return .None }
+        let .Some(count) = xd_field(data, p.next, 1, false) else { return .None }
+        let dst = XArg { tag: 5, reg: p.rm.reg, width: 16 }
+        return xd_two(h, p.next + 1, "psrad", dst, xd_imm(count, 1))
+    }
+    let .Some(shape) = xd_simd_shape(data[at].to_u64(), prefix, h.rex) else { return .None }
+    let .Some(p) = xd_pair(data, h, at + 1, shape.reg_width, shape.rm_width) else { return .None }
+    let reg = p.named
+    let rm = p.rm
+    if shape.register_only && rm.tag != 1 { return .None }
+    if !shape.reg_is_gp { reg.tag = 5 }
+    if rm.tag == 1 && !shape.rm_is_gp { rm.tag = 5 }
+    let size = p.next
+    let aux = XArg {}
+    if shape.control {
+        let .Some(control) = xd_field(data, p.next, 1, false) else { return .None }
+        aux = xd_imm(control, 1)
+        size += 1
+    }
+    let dst = if shape.reverse { rm } else { reg }
+    let src = if shape.reverse { reg } else { rm }
+    .Some(XIns { pc: h.pc, size, kind: shape.kind.clone(), dst, src, aux })
+}
+
+/// Scalar FP-to-integer conversions can read memory directly into a GPR,
+/// so a register-tag check alone misses those forms.
+pub fn xsimd_operation(op: XIns) -> bool {
+    op.dst.tag == 5 || op.src.tag == 5 || op.kind == "cvttss2si" || op.kind == "cvttsd2si"
+}

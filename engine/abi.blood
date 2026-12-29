@@ -1,0 +1,22 @@
+namespace engine
+
+// Host-owned machine state passed to the native dispatcher. GPR slots
+// 0..15 follow the x86 ModR/M order. No host pointers are visible to x64.
+pub const XRIP: u64 = 16
+pub const XFLAGS: u64 = 17
+pub const XBASE: u64 = 18
+pub const XLEFT: u64 = 19
+pub const XLIMIT: u64 = 20
+pub const XFAULT_ADDR: u64 = 21
+pub const XFAULT_PC: u64 = 22
+pub const XSTATE: u64 = 64
+pub const XGATE: u64 = 0x7fff00000000
+pub const XRETURN: u64 = 0x7fff00000008
+pub const XIMPORT: u64 = 0x7fff00000100
+pub const XUNMAPPED: u64 = 1
+pub const XBUDGET: u64 = 2
+pub const XFAULT: u64 = 3
+pub const XUNSUPPORTED: u64 = 4
+pub const XDEFER: u64 = 5
+pub const XRANDOM: u64 = 6
+pub const XCPUID: u64 = 7

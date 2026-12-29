@@ -1,0 +1,78 @@
+namespace runtime
+
+priv fn verify_wide(bytes: Vec<u8>, kind: str, dst: u64, src: u64, width: u64, imm: u64) {
+    let stream: Vec<u8> = [195]
+    for byte in bytes {
+        assert decode_wide(stream, 1).is_none()
+        stream.push(byte)
+    }
+    stream.push(195)
+    let .Some(op) = decode_wide(stream, 1) else {
+        assert false
+        return
+    }
+    assert op.kind == kind && op.dst == dst && op.src == src
+    assert op.width == width && op.imm == imm && op.size == bytes.len()
+}
+
+test "REX extends register data and immediates according to operand width" {
+    verify_wide([0x49,0xbf,1,2,3,4,5,6,7,8], "mov", 15,16,8,0x0807060504030201)
+    verify_wide([0x41,0xb8,1,2,3,0x84], "mov", 8,16,4,0x84030201)
+    verify_wide([0x49,0xc7,0xc5,0,0,0,128], "mov", 13,16,8,0xffffffff80000000)
+    verify_wide([0x48,0x83,0xec,40], "sub", 4,16,8,40)
+    verify_wide([0x48,0x83,0xc4,40], "add", 4,16,8,40)
+    verify_wide([0x49,0x81,0xf8,255,255,255,255], "cmp", 8,16,8,std.u64.MAX)
+    verify_wide([0x83,0xf8,128], "cmp", 0,16,4,0xffffffffffffff80)
+    verify_wide([0x48,0x3d,255,255,255,255], "cmp", 0,16,8,std.u64.MAX)
+    verify_wide([0x4c,0x89,0xc1], "mov", 1,8,8,0)
+    verify_wide([0x45,0x8b,0xc1], "mov", 8,9,4,0)
+    verify_wide([0x49,0x03,0xc6], "add", 0,14,8,0)
+    verify_wide([0x4d,0x29,0xe3], "sub", 11,12,8,0)
+    verify_wide([0x45,0x31,0xc9], "xor", 9,9,4,0)
+    verify_wide([0x48,0x85,0xc0], "test", 0,0,8,0)
+}
+
+test "memory addressing keeps base, register, and displacement separate" {
+    verify_wide([0x48,0x89,0x44,0x24,0x20], "store", 4,0,8,32)
+    verify_wide([0x4d,0x8b,0x44,0x24,0xf8], "load", 8,12,8,0xfffffffffffffff8)
+    verify_wide([0x4c,0x8d,0x4c,0x24,0x28], "lea", 9,4,8,40)
+    verify_wide([0x48,0x8d,0x15,0xff,0xff,0xff,0xff], "lea", 2,17,8,std.u64.MAX)
+    verify_wide([0x8b,0x84,0x24,0xfd,0x0f,0,0], "load", 0,4,4,4093)
+    verify_wide([0x48,0x89,0x05,0,0x10,0,0], "store", 17,0,8,4096)
+    verify_wide([0x49,0x8b,0x04,0x24], "load", 0,12,8,0)
+    verify_wide([0x49,0x8b,0x45,0], "load", 0,13,8,0)
+}
+
+test "IAT and direct control flow carry offsets relative to the instruction end" {
+    verify_wide([0xff,0x15,0x78,0x56,0x34,0x12], "iat", 16,16,8,0x12345678)
+    verify_wide([0x0f,0x84,0,0,0,128], "je", 16,16,8,0xffffffff80000000)
+    verify_wide([0x75,0xfe], "jne", 16,16,8,0xfffffffffffffffe)
+    verify_wide([0xeb,0], "jmp", 16,16,8,0)
+    verify_wide([0xe9,255,255,255,255], "jmp", 16,16,8,std.u64.MAX)
+    verify_wide([0x90], "nop", 16,16,8,0)
+    verify_wide([0xc3], "ret", 16,16,8,0)
+}
+
+test "reject unsupported encodings rather than guessing register or addressing semantics" {
+    let invalid: Vec<Vec<u8>> = [
+        [], [0x49,0x90], [0x8d,0xc0], [0x66,0x8b,0xc8], [0x48,0x48,0x89,0xc0],
+        [0x48,0x8b,0x04,0x85,0,0,0,0], [0x4a,0x8b,0x04,0x24],
+        [0x48,0x89,0x04,0x25,0,0,0,0], [0xff,0xd2], [0xc7,0xc8,0,0,0,0],
+        [0x83,0x00,0], [0x83,0xd0,0], [0xf7,0xe0,0,0,0,0]
+    ]
+    for code in invalid {
+        assert decode_wide(code, 0).is_none()
+        assert decode_wide(code, std.u64.MAX).is_none()
+    }
+}
+
+test "all sixteen register indices preserve direction for both MOV opcodes" {
+    for dst in 0..16 {
+        for src in 0..16 {
+            let rex = (0x48 + dst / 8 * 4 + src / 8).to_u8()
+            let modrm = (0xc0 + dst % 8 * 8 + src % 8).to_u8()
+            verify_wide([rex,0x8b,modrm], "mov", dst,src,8,0)
+            verify_wide([rex,0x89,modrm], "mov", src,dst,8,0)
+        }
+    }
+}

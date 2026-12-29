@@ -1,0 +1,106 @@
+namespace engine
+
+@derive(Copy)
+priv struct WinBrush {
+    handle: u64
+    color: u64
+}
+
+priv fn win_brush_index(win: WinState, handle: u64) -> Option<u64> {
+    for i in 0..win.brushes.len() {
+        if win.brushes[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn win_new_brush(mut win: WinState, mut regs: [u64]) -> Result<u64,str> {
+    if win.brushes.len() >= 256 || win.next_handle >= WIN_MASK { return win_gdi_status(mut regs, 0) }
+    let handle = win.next_handle
+    win.next_handle += 1
+    // COLORREF is 0x00BBGGRR. Store a little-endian BGRX word.
+    let rgb = regs[1]
+    let color = (rgb & 255) * 65536 + (rgb & 0xff00) + (rgb & 0xff0000) / 65536
+    win.brushes.push(WinBrush { handle, color })
+    win_gdi_status(mut regs, handle)
+}
+
+priv fn win_fill_row(mut memory: [u8], at: u64, n: u64, channels: u64, color: u64) {
+    if channels == 4 {
+        let word = color.to_u32()
+        for i in 0..n { std.bytes.store_u32_le_slice(mut memory, at + i * 4, word) }
+    } else {
+        let blue = (color & 255).to_u8()
+        let green = ((color >> 8u64) & 255).to_u8()
+        let red = ((color >> 16u64) & 255).to_u8()
+        for i in 0..n {
+            let o = at + i * 3
+            memory[o] = blue
+            memory[o + 1] = green
+            memory[o + 2] = red
+        }
+    }
+}
+
+// Keep the original edges when clipping an outline. A partly visible
+// frame must not gain an edge along the boundary of the bitmap.
+priv fn win_raster_rect(mut memory: [u8], start: u64, dest: WinBitmap, rect: WinRect, outline: bool, color: u64) {
+    let area = win_clip(rect, dest.width, dest.height)
+    if !win_rect_valid(area) { return }
+    let stride = dest.stride
+    let width = (area.right - area.left).to_u64()
+    let channels = dest.channels
+    for y in area.top.to_u64()..area.bottom.to_u64() {
+        let row = if dest.top_down { y } else { dest.height - y - 1 }
+        let at = start + row * stride + area.left.to_u64() * channels
+        if !outline || y.to_i64() == rect.top || y.to_i64() == rect.bottom - 1 {
+            win_fill_row(mut memory, at, width, channels, color)
+        } else {
+            if area.left == rect.left { win_fill_row(mut memory, at, 1, channels, color) }
+            if area.right == rect.right { win_fill_row(mut memory, at + (width - 1) * channels, 1, channels, color) }
+        }
+    }
+}
+
+priv fn win_scale_edge(value: i64, logical: u64, physical: u64) -> i64 {
+    let numerator = value * physical.to_i64()
+    if numerator > 0 { (numerator + logical.to_i64() - 1) / logical.to_i64() } else { numerator / logical.to_i64() }
+}
+
+priv fn win_draw_rect(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let .Some(i) = win_brush_index(win, regs[8]) else { return win_gdi_status(mut regs, 0) }
+    if !win_active_dc(win, regs[1]) { return win_gdi_status(mut regs, 0) }
+    let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[2], 16, 1) else { return .Err("Invalid $name RECT") }
+    let rect = win_read_rect(memory, at)
+    let color = win.brushes[i].color
+    let outline = name == "FrameRect"
+    if !win_rect_valid(rect) { return win_gdi_status(mut regs, 0) }
+    if regs[1] == WIN_DC {
+        if win.width == 0 {
+            win.width = win.client_width
+            win.height = win.client_height
+            win.pixels.resize_u8(win.width * win.height * 4, 0)
+            win_opaque(mut win.pixels)
+        }
+        let dest = WinBitmap { width: win.width, height: win.height, stride: win.width * 4, channels: 4, top_down: true }
+        let display = WinRect {
+            left: win_scale_edge(rect.left, win.client_width, win.width),
+            top: win_scale_edge(rect.top, win.client_height, win.height),
+            right: win_scale_edge(rect.right, win.client_width, win.width),
+            bottom: win_scale_edge(rect.bottom, win.client_height, win.height)
+        }
+        win_raster_rect(mut win.pixels, 0, dest, display, outline, color | 0xff000000)
+        regs[0] = 1
+        if win.paint.active {
+            win.paint.drawn = true
+            return .Ok(0)
+        }
+        win.frames = win.frames.wrapping_add(1)
+        return .Ok(1)
+    }
+    let .Some(dest) = win_selected(win, regs[1]) else { return win_gdi_status(mut regs, 0) }
+    let .Some(start) = win_span(regs[XBASE], memory.len(), perms, dest.bits, dest.stride * dest.height, 2) else {
+        return .Err("Invalid output bitmap for $name")
+    }
+    win_raster_rect(mut memory, start, dest, rect, outline, color)
+    win_gdi_status(mut regs, 1)
+}

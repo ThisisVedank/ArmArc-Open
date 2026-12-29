@@ -1,0 +1,139 @@
+namespace engine
+
+priv const WIN_STDOUT: u64 = 1
+priv const WIN_STDIN: u64 = 2
+priv const WIN_LINE: u64 = 1
+priv const WIN_KEYS: u64 = 2
+priv const WIN_INPUT: u64 = 7
+priv const WIN_INPUT_LIMIT: u64 = 1048576
+
+@derive(Copy)
+priv struct WinKey {
+    vk: u64
+    scan: u64 = 0
+    unit: u64 = 0
+    flags: u64 = 0
+}
+
+priv struct WinConsole {
+    bytes: Vec<u8> = []
+    pos: u64 = 0
+    after_cr: bool = false
+    eof: bool = false
+    eof_seen: bool = false
+    target: u64 = 0
+    limit: u64 = 0
+    count: u64 = 0
+    release: Option<WinKey> = .None
+    low: u64 = 0
+}
+
+// The host supplies UTF-8 and terminal escape sequences. Retain unread
+// bytes even if a read ends between CR and LF or halfway through a line.
+priv fn win_console_feed(mut c: WinConsole, input: [u8], eof: bool) -> bool {
+    if c.eof && !input.is_empty() { return false }
+    let left = c.bytes.len() - c.pos
+    if input.len() > WIN_INPUT_LIMIT || left + 2 * input.len() > 2 * WIN_INPUT_LIMIT { return false }
+    if c.pos != 0 {
+        c.bytes.copy_within(0, c.pos, left)
+        c.bytes.resize_u8(left, 0)
+        c.pos = 0
+    }
+    for b in input {
+        let skip = c.after_cr && b == 10
+        c.after_cr = b == 13
+        if skip { continue }
+        if b == 10 || b == 13 {
+            c.bytes.push(13)
+            c.bytes.push(10)
+        } else {
+            c.bytes.push(b)
+        }
+    }
+    c.eof = c.eof || eof
+    true
+}
+
+priv fn win_console_complete(mut win: WinState, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let kind = win.console_kind
+    let limit = win.console.limit
+    let stride: u64 = if kind == WIN_KEYS { 20 } else { 1 }
+    let base = regs[XBASE]
+    let .Some(count) = win_span(base, memory.len(), perms, win.console.count, 4, 2) else {
+        return .Err("Invalid console input count pointer")
+    }
+    let .Some(at) = win_span(base, memory.len(), perms, win.console.target, limit * stride, 2) else {
+        return .Err("Invalid console input buffer")
+    }
+    let n: u64 = 0
+    if kind == WIN_LINE {
+        let pos = win.console.pos
+        let avail = std.num.min(limit, win.console.bytes.len() - pos)
+        while n < avail {
+            n += 1
+            if win.console.bytes[pos + n - 1] == 10 { break }
+        }
+        if n < limit && !win.console.eof && (n == 0 || win.console.bytes[pos + n - 1] != 10) {
+            return .Ok(WIN_INPUT)
+        }
+        for i in 0..n { memory[at + i] = win.console.bytes[pos + i] }
+        win.console.pos += n
+    } else {
+        while n < limit {
+            if win.console.release is .Some(key) {
+                win_key_record(mut memory, at + n * 20, key, false)
+                win.console.release = .None
+            } else {
+                let .Some(key) = win_next_key(mut win.console) else { break }
+                win_key_record(mut memory, at + n * 20, key, true)
+                win.console.release = .Some(key)
+            }
+            n += 1
+        }
+    }
+    if n == 0 {
+        if !win.console.eof { return .Ok(WIN_INPUT) }
+        if win.console.eof_seen { return .Err("Console input exhausted") }
+        win.console.eof_seen = true
+    }
+    win_put32(mut memory, count, n)
+    win.console_kind = 0
+    if kind == WIN_KEYS && n == 0 {
+        win.last_error = 38
+        regs[0] = 0
+    } else {
+        regs[0] = 1
+    }
+    .Ok(0)
+}
+
+priv fn win_console_begin(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let line = name == "ReadFile"
+    if regs[1] != WIN_STDIN { return .Err("$name supports only standard input") }
+    if line && win_arg(regs, memory, 4) != 0 { return .Err("ReadFile requires synchronous input") }
+    let limit = regs[8] & WIN_MASK
+    if (line && limit > WIN_INPUT_LIMIT) || (!line && (limit == 0 || limit > 4096)) {
+        return .Err("Unsupported $name input length")
+    }
+    if limit == 0 {
+        let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[9], 4, 2) else { return .Err("Invalid ReadFile byte count pointer") }
+        win_put32(mut memory, at, 0)
+        regs[0] = 1
+        return .Ok(0)
+    }
+    win.console_kind = if line { WIN_LINE } else { WIN_KEYS }
+    win.console.target = regs[2]
+    win.console.limit = limit
+    win.console.count = regs[9]
+    let result = win_console_complete(mut win, mut regs, mut memory, perms)
+    if result.is_err() { win.console_kind = 0 }
+    result
+}
+
+// The caller has already popped the guest return address. Resume with
+// event 0 or request more bytes with 7. No host descriptors enter the guest.
+pub fn win_console_resume(mut win: WinState, mut regs: [u64], mut memory: [u8], perms: [u8], input: [u8], eof: bool) -> Result<u64,str> {
+    if regs.len() < XSTATE || win.console_kind == 0 { return .Err("No pending console request") }
+    if !win_console_feed(mut win.console, input, eof) { return .Err("Console input exceeds the buffer limit or follows EOF") }
+    win_console_complete(mut win, mut regs, mut memory, perms)
+}

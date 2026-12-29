@@ -1,0 +1,289 @@
+namespace engine
+
+// Darwin ABI entry (u64 *state, u8 *memory, const u8 *permissions).
+// x19=state, x20=memory, x21=permissions, x22=base, x23=length,
+// x24=remaining budget, x25=flags, x26=target, x27=current PC.
+// x6 carries the tentative stack pointer across the page checks.
+priv fn ax_prologue(mut s: str, simd: u64, afp: bool, live: bool) {
+    s.push(r#".text
+.p2align 4
+.globl _arc_tick
+_arc_tick:
+    stp x29, x30, [sp, #-112]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    mrs x9, fpcr
+    mrs x10, fpsr
+    stp x9, x10, [sp, #96]
+"#)
+    if afp && simd != 0 { s.push("    mov x9, #6\n    msr fpcr, x9\n") }
+    else { s.push("    msr fpcr, xzr\n") }
+    s.push(r#"    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    ldp x26, x25, [x19, #128]
+    ldp x22, x24, [x19, #144]
+    ldr x23, [x19, #160]
+    sub x23, x23, x22
+"#)
+    if live { ax_pins(mut s, false) }
+    arm_simd_state(mut s, simd, false)
+    s.push(r#"    b Ldispatch
+Lbadmem:
+    str x8, [x19, #168]
+    b Lfaultpc
+Lfault:
+    str xzr, [x19, #168]
+Lfaultpc:
+    str x27, [x19, #176]
+    mov x26, x27
+    mov x0, #3
+    b Ldone
+Lbudget:
+    mov x26, x27
+    mov x0, #2
+    b Ldone
+Loutside:
+    mov x0, #1
+Ldone:
+"#)
+    if live { ax_pins(mut s, true) }
+    arm_simd_state(mut s, simd, true)
+    s.push(r#"    stp x26, x25, [x19, #128]
+    str x24, [x19, #152]
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x23, x24, [sp, #48]
+    ldp x25, x26, [sp, #64]
+    ldp x27, x28, [sp, #80]
+    ldp x9, x10, [sp, #96]
+    msr fpcr, x9
+    msr fpsr, x10
+    ldp x29, x30, [sp], #112
+    ret
+"#)
+    ax_resolvers(mut s)
+}
+
+// The only indirect host branch indexes a read-only table of validated
+// blocks. A guest jump to any other address returns to the host dispatcher.
+// Unit labels are relative to Lmap, so ASLR never changes an entry.
+priv fn ax_dispatch(mut s: str, graph: XGraph, base: u64) {
+    s.push("Ldispatch:\n    sub x9, x26, x22\n    mov x10, xzr\n")
+    ax_const(mut s, 0, graph.blocks.len())
+    s.push(r#"    adrp x2, Lmap@PAGE
+    add x2, x2, Lmap@PAGEOFF
+Lsearch:
+    cmp x10, x0
+    b.hs Loutside
+    add x1, x10, x0
+    lsr x1, x1, #1
+    add x3, x2, x1, lsl #3
+    ldp w4, w5, [x3]
+    cmp x9, x4
+    b.eq Lfound
+    b.lo Lbefore
+    add x10, x1, #1
+    b Lsearch
+Lbefore:
+    mov x0, x1
+    b Lsearch
+Lfound:
+    add x6, x2, w5, sxtw
+    br x6
+.p2align 3
+Lmap:
+"#)
+    for op in graph.ops {
+        if graph.blocks.contains(op.pc) { s.push("    .long ${op.pc - base}, Lb${op.pc} - Lmap\n") }
+    }
+}
+
+priv fn ax_push(mut s: str, width: u64, live: bool) {
+    ax_get(mut s, 6, 8, 32, live)
+    s.push("    sub x6, x6, #$width\n    mov x8, x6\n    bl Lcheck2_$width\n")
+    ax_store(mut s, 0, width, 8, 0)
+    ax_put(mut s, 6, 8, 32, live)
+}
+
+priv fn ax_pop(mut s: str, op: XIns, live: bool) {
+    let leave = op.kind == "leave"
+    let ret = op.kind == "ret"
+    let w: u64 = if ret || leave { 8 } else { op.dst.width }
+    let loc: u64 = if leave { 40 } else { 32 }
+    ax_get(mut s, 6, 8, loc, live)
+    s.push("    mov x8, x6\n    bl Lcheck1_$w\n")
+    ax_load(mut s, 0, w, 8, 0)
+    let extra = if ret { op.dst.value & 65535 } else { 0 }
+    ax_offset(mut s, 6, w + extra)
+    if op.dst.tag == 3 {
+        ax_address(mut s, op.dst, op.pc + op.size, w, live)
+        s.push("    bl Lcheck2_$w\n")
+    }
+    ax_put(mut s, 6, 8, 32, live)
+    if ret { s.push("    mov x26, x0\n    b Ldispatch\n") }
+    else if leave { s.push("    str x0, [x19, #40]\n") }
+    else { ax_write(mut s, op.dst, 0, live) }
+}
+
+priv fn ax_branch(mut s: str, op: XIns, live: bool) -> bool {
+    let next = op.pc + op.size
+    if op.kind == "jcc" {
+        if !arm_jump_false(mut s, op.cc) { return false }
+    }
+    if op.dst.tag != 2 { ax_read(mut s, op.dst, 26, next, 1, live) }
+    if op.kind == "call" {
+        ax_const(mut s, 0, next)
+        ax_push(mut s, 8, live)
+    }
+    if op.dst.tag == 2 { s.push("    b Lb${op.dst.value}\n") }
+    else { s.push("    b Ldispatch\n") }
+    if op.kind == "jcc" { s.push("91:\n") }
+    true
+}
+
+priv fn ax_op(mut s: str, op: XIns, flags: u64, live: bool, afp: bool) -> bool {
+    let next = op.pc + op.size
+    let dst = op.dst
+    let src = op.src
+    if xsimd_operation(op) {
+        if dst.tag == 3 || src.tag == 3 {
+            let mem = if dst.tag == 3 { dst } else { src }
+            let mode: u64 = if dst.tag == 3 { 2 } else { 1 }
+            ax_address(mut s, mem, next, 0, live)
+            s.push("    mov x14, x8\n    bl Lcheck${mode}_${mem.width}\n")
+        }
+        if live {
+            if src.tag == 1 { ax_sync(mut s, src.reg, true) }
+            let ok = if afp { arm_simd_target(mut s, op, flags, true) }
+                else { arm_simd_live(mut s, op, flags) }
+            if dst.tag == 1 { ax_sync(mut s, dst.reg, false) }
+            return ok
+        }
+        return arm_simd(mut s, op, flags)
+    }
+    let k = op.kind.clone()
+    match k {
+        "nop" => return true,
+        "rep_stos" | "rep_movs" | "lods" | "stos" | "loop" | "int3" | "rdrand" | "cpuid" => return ax_system(mut s, op, live),
+        "push" => {
+            ax_read(mut s, dst, 0, next, 1, live)
+            ax_push(mut s, dst.width, live)
+            return true
+        },
+        "pop" | "leave" | "ret" => {
+            ax_pop(mut s, op, live)
+            return true
+        },
+        "jmp" | "jcc" | "call" => return ax_branch(mut s, op, live),
+        "lea" => {
+            ax_address(mut s, src, next, 0, live)
+            ax_write(mut s, dst, 8, live)
+            return true
+        },
+        "xchg" => {
+            ax_read(mut s, dst, 0, next, 3, live)
+            ax_read(mut s, src, 1, next, 3, live)
+            ax_write(mut s, dst, 1, live)
+            ax_write(mut s, src, 0, live)
+            return true
+        },
+        _ => {}
+    }
+    let implicit = k == "cdq" || k == "cqo" || k == "cwd" ||
+        ((k == "mul" || k == "imul" || k == "div" || k == "idiv") && src.tag == 0)
+    let no_store = implicit || k == "cmp" || k == "test" || k == "bt"
+    let write_only = k == "mov" || k == "movzx" || k == "movsx" || k == "setcc" || (k == "imul" && op.aux.tag != 0)
+    if write_only {
+        if dst.tag == 3 {
+            ax_address(mut s, dst, next, 0, live)
+            s.push("    bl Lcheck2_${dst.width}\n")
+        }
+    } else {
+        ax_read(mut s, dst, 0, next, if no_store { 1 } else { 3 }, live)
+    }
+    let known = live && arm_uses_immediate(op)
+    if !known || src.tag != 2 { ax_read(mut s, src, 1, next, 1, live) }
+    if !known || op.aux.tag != 2 { ax_read(mut s, op.aux, 2, next, 1, live) }
+    if implicit && live {
+        ax_sync(mut s, 0, true)
+        ax_sync(mut s, 2, true)
+    }
+    if !arm_math_mask(mut s, op, flags) { return false }
+    if implicit && live {
+        ax_sync(mut s, 0, false)
+        ax_sync(mut s, 2, false)
+    }
+    if !no_store { ax_write(mut s, dst, 0, live) }
+    true
+}
+
+pub fn assemble_guest(graph: XGraph, base: u64, optimize: bool) -> Result<str, str> {
+    assemble_target(graph, base, optimize, false)
+}
+
+priv fn assemble_target(graph: XGraph, base: u64, optimize: bool, afp: bool) -> Result<str, str> {
+    if graph.ops.is_empty() || graph.blocks.is_empty() || graph.flags.len() != graph.ops.len() {
+        return .Err("No executable guest graph")
+    }
+    let s = ""
+    let simd: u64 = 0
+    if optimize {
+        for op in graph.ops { simd = simd | arm_simd_mask(op) }
+    }
+    ax_prologue(mut s, simd, afp, optimize)
+    ax_dispatch(mut s, graph, base)
+    let count: u64 = 0
+    let previous: u64 = 0
+    let end: u64 = 0
+    let due: u64 = 0
+    let stream = false
+    let i: u64 = 0
+    while i < graph.ops.len() {
+        let op = graph.ops[i]
+        if graph.blocks.contains(op.pc) {
+            s.push("Lb${op.pc}:\n")
+            count += 1
+        } else if i == 0 || op.pc != previous {
+            return .Err("Missing block at ${op.pc}")
+        }
+        previous = op.pc + op.size
+        if optimize {
+            if i == end {
+                end = ax_region_end(graph, i)
+                stream = ax_stream(mut s, graph, i, end)
+                ax_reserve(mut s, op.pc, end - i)
+            }
+            due += 1
+            if ax_can_trap(op) {
+                ax_const(mut s, 27, op.pc)
+                ax_cost(mut s, mut due)
+            }
+            if (op.kind == "cmp" || op.kind == "test") && i + 1 < end && graph.flags[i + 1] == 0 {
+                let jump = graph.ops[i + 1]
+                if jump.pc == previous && ax_pair(mut s, op, jump, mut due, i + 2 == end) {
+                    previous = jump.pc + jump.size
+                    i += 2
+                    if i == end && stream { s.push("740:\n") }
+                    continue
+                }
+            }
+            if i + 1 == end { ax_cost(mut s, mut due) }
+        } else {
+            ax_const(mut s, 27, op.pc)
+            s.push("    cbnz x24, 90f\n    b Lbudget\n90:\n    sub x24, x24, #1\n")
+        }
+        let flags = if optimize { graph.flags[i] } else { 0x8c5 }
+        if !ax_op(mut s, op, flags, optimize, afp) { return .Err("Unsupported ARM64 operation ${op.kind} at ${op.pc}") }
+        i += 1
+        if i == end && stream { s.push("740:\n") }
+        if s.len() > 67108864 { return .Err("Generated ARM64 code exceeds 64 MiB") }
+    }
+    if count != graph.blocks.len() { return .Err("Unresolved block in guest graph") }
+    s.push("    b Lfault\n")
+    .Ok(move s)
+}

@@ -1,0 +1,85 @@
+namespace engine
+
+// CMP and TEST set NZCV and leave x0/x1 intact. Folding the low byte
+// produces a one-bit odd parity value, so EQ on that bit implements PF.
+priv fn am_select_condition(mut s: str, kind: str, width: u64, cc: u64) -> str {
+    let logical = kind == "test"
+    if cc == 10 || cc == 11 {
+        let code = if logical { "and" } else { "sub" }
+        s.push("    $code w2, w0, w1\n")
+        s.push(r#"    eor w2, w2, w2, lsr #4
+    eor w2, w2, w2, lsr #2
+    eor w2, w2, w2, lsr #1
+    tst w2, #1
+"#)
+        return if cc == 10 { "eq" } else { "ne" }
+    }
+    let code = if logical { "tst" } else { "cmp" }
+    if width == 8 {
+        s.push("    $code x0, x1\n")
+    } else if width == 4 || (cc >= 2 && cc <= 7) {
+        // For unsigned comparisons the zero-extended operands suffice.
+        s.push("    $code w0, w1\n")
+    } else {
+        let pad = 32 - width * 8
+        s.push("    lsl w2, w0, #$pad\n    $code w2, w1, lsl #$pad\n")
+    }
+    // SUBS sets C for no borrow. TST clears both C and V, so x86
+    // CF is C for TEST and !C for CMP. TEST also reduces BE/A to E/NE.
+    match cc {
+        0 => "vs",
+        1 => "vc",
+        2 => if logical { "cs" } else { "lo" },
+        3 => if logical { "cc" } else { "hs" },
+        4 => "eq",
+        5 => "ne",
+        6 => if logical { "eq" } else { "ls" },
+        7 => if logical { "ne" } else { "hi" },
+        8 => "mi",
+        9 => "pl",
+        12 => "lt",
+        13 => "ge",
+        14 => "le",
+        _ => "gt"
+    }
+}
+
+// Reuse a compare operand only if it already contains every byte of
+// the selected register. In particular AH does not supply AX or RAX.
+priv fn am_select_input(mut s: str, op: XIns, arg: XArg, scratch: u64, live: bool) -> u64 {
+    if op.dst.tag == 1 && op.dst.reg == arg.reg && op.dst.width >= arg.width { return 0 }
+    if op.src.tag == 1 && op.src.reg == arg.reg && op.src.width >= arg.width { return 1 }
+    ax_get(mut s, scratch, arg.width, arg.reg * 8, live)
+    scratch
+}
+
+// Caller checks contiguity, entry points, instruction budget and that
+// no x86 flags are live after the follower. CMP/TEST inputs have already
+// passed any memory checks and are zero extended in x0/x1. The follower
+// can only read/write registers. Unsupported forms emit no code.
+priv fn ax_select(mut s: str, op: XIns, follower: XIns, live: bool) -> bool {
+    if op.kind != "cmp" && op.kind != "test" { return false }
+    if !am_valid(op.dst.width) || op.src.width != op.dst.width { return false }
+    if follower.cc > 15 || follower.aux.tag != 0 { return false }
+    let dst = follower.dst
+    let src = follower.src
+    if follower.kind == "setcc" {
+        let high = dst.tag == 4 && dst.reg < 4
+        if !(high || (dst.tag == 1 && dst.reg < 16)) || dst.width != 1 || src.tag != 0 { return false }
+        let offset = dst.reg * 8 + if high { 1 } else { 0 }
+        let cond = am_select_condition(mut s, op.kind, op.dst.width, follower.cc)
+        s.push("    cset w2, $cond\n")
+        ax_put(mut s, 2, 1, offset, live)
+        return true
+    }
+    if follower.kind != "cmovcc" || dst.tag != 1 || src.tag != 1 || dst.reg >= 16 || src.reg >= 16 { return false }
+    if !am_valid(dst.width) || dst.width < 2 || src.width != dst.width { return false }
+    let cond = am_select_condition(mut s, op.kind, op.dst.width, follower.cc)
+    let yes = am_select_input(mut s, op, src, 3, live)
+    let no = am_select_input(mut s, op, dst, 4, live)
+    let r = if dst.width == 8 { "x" } else { "w" }
+    // A dword CMOV clears the upper half even on a false condition.
+    s.push("    csel ${r}2, $r$yes, $r$no, $cond\n")
+    ax_put(mut s, 2, if dst.width == 2 { 2 } else { 8 }, dst.reg * 8, live)
+    true
+}

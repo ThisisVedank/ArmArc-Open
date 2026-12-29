@@ -1,0 +1,162 @@
+namespace engine
+
+priv fn d11_begin(vertex: bool, inputs: [D11Semantic], outputs: [D11Semantic], sampled: bool) -> str {
+    let text = if vertex {
+        "vertex D11Varyings d11_vertex(const device D11Vertex* vertices [[buffer(0)]], uint id [[vertex_id]]) {\n"
+    } else {
+        let args = if sampled { D11_SAMPLE_ARGS } else { "" }
+        "fragment float4 d11_fragment(D11Varyings incoming [[stage_in]]$args) {\n"
+    }
+    let source = if vertex { "vertices[id]" } else { "incoming" }
+    for arg in inputs {
+        if arg.name == "TEXCOORD" {
+            text.push("    const float4 v${arg.reg} = float4(float2($source.uv), 0.0f, 0.0f);\n")
+            continue
+        }
+        let member = if arg.name == "COLOR" { "color" } else { "position" }
+        text.push("    const float4 v${arg.reg} = $source.$member;\n")
+    }
+    for arg in outputs { text.push("    float4 o${arg.reg} = float4(0.0f);\n") }
+    text
+}
+
+priv fn d11_end(mut state: D11Registers, vertex: bool, outputs: [D11Semantic]) fails { D11Reject } {
+    if vertex { state.body.push("    D11Varyings result;\n") }
+    for arg in outputs {
+        if state.written[arg.reg] != arg.mask {
+            fail D11Reject { why: "Output register ${arg.reg} is not fully written" }
+        }
+        if vertex {
+            if arg.name == "TEXCOORD" {
+                state.body.push("    result.uv = o${arg.reg}.xy;\n")
+                continue
+            }
+            let member = if arg.name == "COLOR" { "color" } else { "position" }
+            state.body.push("    result.$member = o${arg.reg};\n")
+        }
+    }
+    if vertex { state.body.push("    return result;\n}\n") }
+    else { state.body.push("    return o0;\n}\n") }
+}
+
+priv fn d11_declare_io(bytes: [u8], mut c: D11Cursor, mut state: D11Registers, opcode: u64, control: u64,
+        vertex: bool, signature: [D11Semantic]) fails { D11Reject } {
+    let dst = d11_dest(bytes, mut c)?
+    let input = opcode == 95 || opcode == 98 || opcode == 100
+    let system = if opcode == 100 || opcode == 103 { d11_word(bytes, mut c)? } else { 0 }
+    let legal = match opcode {
+        95 => vertex && control == 0,                             // dcl_input
+        98 => !vertex && control == 0x1000,                      // dcl_input_ps linear
+        // SV_POSITION comes from the rasterizer. Wine's D3DCompile also
+        // emits linear here, with the same required pixel-center coordinates.
+        100 => !vertex && (control == 0x2000 || control == 0x1000) && system == 1,
+        101 => control == 0,                                     // dcl_output
+        103 => vertex && control == 0 && system == 1,            // position output
+        _ => false
+    }
+    if !legal || (input && dst.kind != 1) || (!input && dst.kind != 2) {
+        fail D11Reject { why: "Unsupported I/O declaration at word ${c.pos}" }
+    }
+    for arg in signature {
+        if arg.reg != dst.reg { continue }
+        let expected: u64 = if arg.name == "SV_POSITION" { 1 } else { 0 }
+        if system != expected || (arg.mask & dst.mask) != dst.mask {
+            fail D11Reject { why: "Declaration disagrees with the signature for ${arg.name}" }
+        }
+        let previous = if input { state.inputs[dst.reg] } else { state.outputs[dst.reg] }
+        if previous != 0 { fail D11Reject { why: "Duplicate register declaration" } }
+        if input {
+            // Keep a declaration bit even when the ISGN usage mask is zero.
+            // A read requires both the declared lane and the signature bit.
+            state.inputs[dst.reg] = 16 | (dst.mask & arg.read_mask)
+        }
+        else { state.outputs[dst.reg] = dst.mask }
+        return
+    }
+    fail D11Reject { why: "Declared register ${dst.reg} is missing from the signature" }
+}
+
+priv fn d11_declare(bytes: [u8], mut c: D11Cursor, mut state: D11Registers, opcode: u64, control: u64,
+        vertex: bool, inputs: [D11Semantic], outputs: [D11Semantic]) fails { D11Reject } {
+    match opcode {
+        88 | 90 => d11_declare_sample(bytes, mut c, mut state, opcode, control, vertex)?,
+        95 | 98 | 100 => d11_declare_io(bytes, mut c, mut state, opcode, control, vertex, inputs)?,
+        101 | 103 => d11_declare_io(bytes, mut c, mut state, opcode, control, vertex, outputs)?,
+        104 => {
+            let count = d11_word(bytes, mut c)?
+            if control != 0 || count == 0 || count > 32 || !state.temps.is_empty() {
+                fail D11Reject { why: "Expected one declaration of 1 to 32 temporary registers" }
+            }
+            state.temps = Vec.filled(count, 0)
+            for i in 0..count {
+                state.body.push("    float4 r$i = float4(0.0f);\n")
+            }
+        },
+        106 => {
+            if state.global_flags || (control != 0 && control != 0x800) {
+                fail D11Reject { why: "Unsupported global flags" }
+            }
+            state.global_flags = true
+        },
+        _ => fail D11Reject { why: "Unsupported declaration opcode $opcode" }
+    }
+}
+
+priv fn d11_program(bytes: [u8], mut shader: D11Shader) fails { D11Reject } {
+    let vertex = shader.vertex
+    if bytes.len() < 12 || bytes.len() > 32768 || bytes.len() % 4 != 0 || d11_u32(bytes, 4) != bytes.len() / 4 {
+        fail D11Reject { why: "Invalid program length or more than 8192 words" }
+    }
+    let version = d11_u32(bytes, 0)
+    let model = version & 0xffff
+    if (version >> 16) != (if vertex { 1 } else { 0 }) || (model != 0x40 && model != 0x41 && model != 0x50) {
+        fail D11Reject { why: "Expected the selected stage at shader model 4.0, 4.1 or 5.0" }
+    }
+    let state = D11Registers {
+        inputs: Vec.filled(32, 0), outputs: Vec.filled(32, 0),
+        written: Vec.filled(32, 0), temps: [], body: ""
+    }
+    let at: u64 = 2
+    let count: u64 = 0
+    let executing = false
+    let length = bytes.len() / 4
+    while at < length {
+        count += 1
+        if count > 512 { fail D11Reject { why: "More than 512 instructions" } }
+        let token = d11_u32(bytes, at * 4)
+        let opcode = token & 0x7ff
+        let control = token & 0x00fff800
+        let size = (token >> 24) & 127
+        if size == 0 || at + size > length {
+            fail D11Reject { why: "Invalid instruction length at word $at" }
+        }
+        let c = D11Cursor { pos: at + 1, end: at + size }
+        if (token & 0x80000000) != 0 {
+            if opcode != 69 || model != 0x50 {
+                fail D11Reject { why: "Unsupported extended opcode at word $at" }
+            }
+            d11_sample_shape(bytes, mut c)?
+        }
+        if opcode == 88 || opcode == 90 || (opcode >= 95 && opcode <= 106) {
+            if executing { fail D11Reject { why: "Declaration follows executable code at word $at" } }
+            d11_declare(bytes, mut c, mut state, opcode, control, vertex, shader.inputs, shader.outputs)?
+        } else if opcode == 62 {
+            if size != 1 || control != 0 || c.end != length {
+                fail D11Reject { why: "Expected a single final ret" }
+            }
+            d11_end(mut state, vertex, shader.outputs)?
+            shader.textured = state.sampled
+            shader.msl = d11_begin(vertex, shader.inputs, shader.outputs, state.sampled)
+            shader.msl.push(state.body)
+            return
+        } else {
+            executing = true
+            if opcode != 58 || control != 0 {
+                d11_execute(bytes, mut c, mut state, opcode, control)?
+            }
+        }
+        if c.pos != c.end { fail D11Reject { why: "Extra operands at word ${c.pos}" } }
+        at = c.end
+    }
+    fail D11Reject { why: "Missing final ret" }
+}

@@ -1,0 +1,138 @@
+namespace revisions
+
+priv struct Field {
+    name: str
+    value: u64
+}
+
+priv fn field(fields: [Field], name: str) -> Option<u64> {
+    for f in fields {
+        if f.name == name { return .Some(f.value) }
+    }
+    .None
+}
+
+// Read by name. Some builds report additional numeric counters on stderr.
+priv fn parse_stats(text: str, cache: str) -> Option<Vec<Field>> {
+    let fields: Vec<Field> = []
+    let found = false
+    for token in std.text.split_whitespace(text) {
+        let pair = token.split("=")
+        if pair.len() != 2 || pair[0].is_empty() || pair[1].is_empty() { return .None }
+        if pair[0] == "cache" {
+            if found || pair[1] != cache { return .None }
+            found = true
+            continue
+        }
+        if field(fields, pair[0]).is_some() { return .None }
+        let numeric: [u8] = pair[1]
+        for b in numeric { if b < 48 || b > 57 { return .None } }
+        let parsed: Option<u64> = try std.num.parse_u64(pair[1])
+        let .Some(value) = parsed else { return .None }
+        fields.push(Field { name: pair[0].clone(), value })
+    }
+    if !found { return .None }
+    .Some(move fields)
+}
+
+priv struct Measurement {
+    run: u64
+    dispatch: u64
+    setup: u64
+    total: u64
+    cache_ns: u64
+    assembly: u64
+    static_ops: u64
+    clock: Clock
+}
+
+priv fn checked(w: Work, status: std.sys.Exit, output: [u8], stats: str, cache: str, total: u64) -> Option<Measurement> {
+    if status != .Code(0) || total == 0 || total > 200000000000 { return .None }
+    let .Some(f) = parse_stats(stats, cache) else { return .None }
+    if field(f, "instructions") != .Some(w.instructions) || field(f, "host_events") != .Some(w.events) ||
+        field(f, "stdout_bytes") != .Some(output.len()) || field(f, "guest_status") != .Some(0) ||
+        field(f, "frames") != .Some(0) || field(f, "sleep_ns") != .Some(0) { return .None }
+    let run = field(f, "run_ns") ?? 0
+    let dispatch = field(f, "dispatch_ns") ?? 0
+    let setup = field(f, "setup_ns") ?? 0
+    let cache_ns = field(f, "cache_ns") ?? 0
+    let assembly = field(f, "asm_bytes") ?? 0
+    let static_ops = field(f, "instructions_static") ?? 0
+    if dispatch == 0 || dispatch > run || run > total || setup == 0 || setup > total - run ||
+        cache_ns == 0 || cache_ns > setup || assembly == 0 || static_ops == 0 { return .None }
+    let .Some(clock) = verify_output(w, output, run) else { return .None }
+    .Some(Measurement { run, dispatch, setup, total, cache_ns, assembly, static_ops, clock })
+}
+
+priv struct Sample {
+    work: u64
+    revision: u64
+    trial: u64
+    value: Measurement
+}
+
+priv fn metric(value: Measurement, name: str) -> u64 {
+    match name {
+        "run_ns" => value.run,
+        "dispatch_ns" => value.dispatch,
+        "total_ns" => value.total,
+        "setup_ns" => value.setup,
+        "qpc_ns" => value.clock.ns,
+        _ => 0
+    }
+}
+
+@derive(Copy)
+priv struct Distribution {
+    middle: u64
+    minimum: u64
+    maximum: u64
+    p95: u64
+}
+
+priv fn distribution(mut values: Vec<u64>) -> Distribution {
+    values.sort()
+    let n = values.len()
+    let lo = values[(n - 1) / 2]
+    let middle = lo + (values[n / 2] - lo) / 2
+    Distribution {
+        middle, minimum: values[0], maximum: values[n - 1],
+        p95: values[(n * 95 + 99) / 100 - 1]
+    }
+}
+
+priv fn speedup(before: u64, after: u64) -> str {
+    // All accepted sample times are below 200 seconds.
+    let scaled = (before * 1000 + after / 2) / after
+    "${scaled / 1000}.${scaled / 100 % 10}${scaled / 10 % 10}${scaled % 10}"
+}
+
+priv fn summary(works: [Work], rows: [Sample], trials: u64) -> str {
+    let result = "workload\tmetric\tn"
+    for rev in revisions_list() {
+        result.push("\t${rev}_median\t${rev}_min\t${rev}_max\t${rev}_p95")
+    }
+    result.push("\tinitial_to_region_x\tregion_to_current_x\tinitial_to_current_x\n")
+    for w in 0..works.len() {
+        for key in ["run_ns", "dispatch_ns", "total_ns", "setup_ns", "qpc_ns"] {
+            if key == "qpc_ns" && !works[w].timed { continue }
+            result.push("${works[w].name}\t$key\t$trials")
+            let medians: Vec<u64> = []
+            for rev in 0..3 {
+                let samples: Vec<u64> = []
+                for row in rows {
+                    if row.work == w && row.revision == rev && row.trial > 0 {
+                        samples.push(metric(row.value, key))
+                    }
+                }
+                assert samples.len() == trials
+                let d = distribution(mut samples)
+                assert d.minimum > 0
+                result.push("\t${d.middle}\t${d.minimum}\t${d.maximum}\t${d.p95}")
+                medians.push(d.middle)
+            }
+            result.push("\t${speedup(medians[0], medians[1])}\t${speedup(medians[1], medians[2])}\t${speedup(medians[0], medians[2])}\n")
+        }
+    }
+    result
+}

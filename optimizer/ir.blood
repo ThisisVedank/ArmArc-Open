@@ -1,0 +1,217 @@
+namespace optimizer
+
+/// Restricted 32-bit guest ISA matching ArmArc's v0.1 register/branch subset.
+/// Registers 0..7 represent EAX..EDI; src == 8 indicates an immediate operand.
+@derive(Copy, Eq)
+pub enum OpKind {
+    Mov,
+    Add,
+    Sub,
+    Xor,
+    And,
+    Or,
+    Imul,
+    Inc,
+    Dec,
+    Cmp,
+    Test,
+    Jmp,
+    Je,
+    Jne,
+    Jl,
+    Jge,
+    Jle,
+    Jg,
+    Jb,
+    Jae,
+    Jbe,
+    Ja,
+    Nop,
+    Ret,
+}
+
+/// Decoded guest instruction positioned at a byte-level program counter.
+@derive(Copy, Eq)
+pub struct Instr {
+    pub pc: u64
+    pub size: u64
+    pub kind: OpKind
+    pub dst: u64
+    pub src: u64
+    pub imm: u32
+    pub target_pc: u64
+}
+
+/// Observable execution result used to verify semantic equivalence across engines.
+@derive(Copy, Eq)
+pub struct RunResult {
+    pub eax: u32
+    pub checksum: u64
+    pub steps: u64
+    pub timed_out: bool
+}
+
+pub fn is_branch(kind: OpKind) -> bool {
+    match kind {
+        .Jmp | .Je | .Jne | .Jl | .Jge | .Jle | .Jg | .Jb | .Jae | .Jbe | .Ja => true,
+        _ => false,
+    }
+}
+
+pub fn is_conditional(kind: OpKind) -> bool {
+    match kind {
+        .Je | .Jne | .Jl | .Jge | .Jle | .Jg | .Jb | .Jae | .Jbe | .Ja => true,
+        _ => false,
+    }
+}
+
+pub fn is_terminator(kind: OpKind) -> bool {
+    kind == .Ret || is_branch(kind)
+}
+
+priv fn op_size(kind: OpKind, src: u64) -> u64 {
+    match kind {
+        .Ret | .Nop => 1,
+        .Inc | .Dec => 2,
+        .Jmp | .Je | .Jne | .Jl | .Jge | .Jle | .Jg | .Jb | .Jae | .Jbe | .Ja => 6,
+        .Imul => 3,
+        _ => if src == 8 { 5 } else { 2 },
+    }
+}
+
+priv fn push_op(mut ops: Vec<Instr>, pc: u64, kind: OpKind, dst: u64, src: u64, imm: u32) -> u64 {
+    let size = op_size(kind, src)
+    let next = pc + size
+    ops.push(Instr { pc, size, kind, dst, src, imm, target_pc: next })
+    next
+}
+
+priv fn push_branch(mut ops: Vec<Instr>, pc: u64, kind: OpKind, target_pc: u64) -> u64 {
+    let size = op_size(kind, 8)
+    ops.push(Instr { pc, size, kind, dst: 0, src: 8, imm: 0, target_pc })
+    pc + size
+}
+
+/// Medium-block workload (~15 instructions per loop block):
+/// Straight-line arithmetic mixing loop with a single conditional back-edge.
+/// Models hot inner loops with low branch density.
+pub fn medium_block_program(iters: u32) -> Vec<Instr> {
+    let ops: Vec<Instr> = []
+    let pc: u64 = 0x1000
+    // Entry block: initialize accumulator and mixing registers
+    pc = push_op(mut ops, pc, .Mov, 0, 8, 0x9e3779b9)
+    pc = push_op(mut ops, pc, .Mov, 1, 8, 0x85ebca6b)
+    pc = push_op(mut ops, pc, .Mov, 2, 8, iters)
+    pc = push_op(mut ops, pc, .Mov, 3, 8, 0xc2b2ae35)
+    pc = push_op(mut ops, pc, .Mov, 5, 8, 17)
+    pc = push_op(mut ops, pc, .Mov, 6, 8, 0x12345678)
+    pc = push_op(mut ops, pc, .Cmp, 2, 8, 0)
+    let entry_j_idx = ops.len()
+    pc = push_branch(mut ops, pc, .Je, 0)
+
+    // Loop block: 13 ALU ops + dec + cmp + jne (16 guest instructions per iteration)
+    let loop_pc = pc
+    pc = push_op(mut ops, pc, .Add, 0, 1, 0)
+    pc = push_op(mut ops, pc, .Xor, 0, 3, 0)
+    pc = push_op(mut ops, pc, .Imul, 0, 5, 0)
+    pc = push_op(mut ops, pc, .Add, 1, 0, 0)
+    pc = push_op(mut ops, pc, .Xor, 1, 6, 0)
+    pc = push_op(mut ops, pc, .Sub, 3, 1, 0)
+    pc = push_op(mut ops, pc, .Add, 3, 8, 0x45d9f3b)
+    pc = push_op(mut ops, pc, .And, 6, 8, 0x7fffffff)
+    pc = push_op(mut ops, pc, .Or, 6, 8, 0x10101)
+    pc = push_op(mut ops, pc, .Add, 6, 2, 0)
+    pc = push_op(mut ops, pc, .Xor, 0, 6, 0)
+    pc = push_op(mut ops, pc, .Add, 5, 8, 3)
+    pc = push_op(mut ops, pc, .Xor, 3, 5, 0)
+    pc = push_op(mut ops, pc, .Dec, 2, 8, 0)
+    pc = push_op(mut ops, pc, .Cmp, 2, 8, 0)
+    pc = push_branch(mut ops, pc, .Jne, loop_pc)
+
+    // Exit block
+    let exit_pc = pc
+    let _ = push_op(mut ops, pc, .Ret, 0, 8, 0)
+
+    let patched = ops[entry_j_idx]
+    ops[entry_j_idx] = Instr {
+        pc: patched.pc,
+        size: patched.size,
+        kind: patched.kind,
+        dst: patched.dst,
+        src: patched.src,
+        imm: patched.imm,
+        target_pc: exit_pc,
+    }
+    ops
+}
+
+/// Branch-heavy workload (~2-4 instructions per basic block):
+/// Alternates parity/threshold branches on every iteration.
+/// Models control-flow-heavy code where basic blocks are tiny.
+pub fn branchy_program(iters: u32) -> Vec<Instr> {
+    let ops: Vec<Instr> = []
+    let pc: u64 = 0x2000
+    // Entry: r0 = state, r1 = acc, r2 = counter, r3 = threshold
+    pc = push_op(mut ops, pc, .Mov, 0, 8, 27)
+    pc = push_op(mut ops, pc, .Mov, 1, 8, 0)
+    pc = push_op(mut ops, pc, .Mov, 2, 8, iters)
+    pc = push_op(mut ops, pc, .Mov, 3, 8, 0x40000000)
+    pc = push_op(mut ops, pc, .Cmp, 2, 8, 0)
+    let entry_j_idx = ops.len()
+    pc = push_branch(mut ops, pc, .Je, 0)
+
+    // Loop header block (2 ops): test parity of r0
+    let loop_pc = pc
+    pc = push_op(mut ops, pc, .Test, 0, 8, 1)
+    let even_j_idx = ops.len()
+    pc = push_branch(mut ops, pc, .Je, 0)
+
+    // Odd path (3 ops): r0 = r0 * 3 + 1; jmp join
+    pc = push_op(mut ops, pc, .Imul, 0, 8, 3)
+    pc = push_op(mut ops, pc, .Inc, 0, 8, 0)
+    let odd_jmp_idx = ops.len()
+    pc = push_branch(mut ops, pc, .Jmp, 0)
+
+    // Even path (3 ops): r0 = r0 ^ 0x55555555; r0 = r0 + 7; cmp r0, r3; jb join
+    let even_pc = pc
+    pc = push_op(mut ops, pc, .Xor, 0, 8, 0x55555555)
+    pc = push_op(mut ops, pc, .Add, 0, 8, 7)
+    pc = push_op(mut ops, pc, .Cmp, 0, 3, 0)
+    let clamp_j_idx = ops.len()
+    pc = push_branch(mut ops, pc, .Jb, 0)
+
+    // Clamp path (2 ops): r0 = r0 & 0x0fffffff
+    pc = push_op(mut ops, pc, .And, 0, 8, 0x0fffffff)
+    pc = push_op(mut ops, pc, .Add, 1, 8, 19)
+
+    // Join & loop latch (4 ops): r1 = r1 ^ r0; dec r2; cmp r2, 0; jne loop_pc
+    let join_pc = pc
+    pc = push_op(mut ops, pc, .Xor, 1, 0, 0)
+    pc = push_op(mut ops, pc, .Dec, 2, 8, 0)
+    pc = push_op(mut ops, pc, .Cmp, 2, 8, 0)
+    pc = push_branch(mut ops, pc, .Jne, loop_pc)
+
+    // Exit (2 ops): mov r0, r1; ret
+    let exit_pc = pc
+    pc = push_op(mut ops, pc, .Mov, 0, 1, 0)
+    let _ = push_op(mut ops, pc, .Ret, 0, 8, 0)
+
+    patch_target(mut ops, entry_j_idx, exit_pc)
+    patch_target(mut ops, even_j_idx, even_pc)
+    patch_target(mut ops, odd_jmp_idx, join_pc)
+    patch_target(mut ops, clamp_j_idx, join_pc)
+    ops
+}
+
+priv fn patch_target(mut ops: Vec<Instr>, idx: u64, target_pc: u64) {
+    let old = ops[idx]
+    ops[idx] = Instr {
+        pc: old.pc,
+        size: old.size,
+        kind: old.kind,
+        dst: old.dst,
+        src: old.src,
+        imm: old.imm,
+        target_pc,
+    }
+}

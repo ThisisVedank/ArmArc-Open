@@ -1,0 +1,48 @@
+namespace desktop
+
+test "passes an executable path as one literal argument" {
+    let file = r#"/tmp/A & B; $(echo 'hi') Ω.exe"#
+    let cmd = command_for("inspect", file)
+    assert cmd.program == "./bin/armarc"
+    assert cmd.args.len() == 2
+    assert cmd.args[0] == "inspect"
+    assert cmd.args[1] == file
+    assert assembly_name(file) == r#"A & B; $(echo 'hi') Ω.s"#
+}
+
+// Substitute only subprocess answers. The save path and file writes run as in the app.
+priv layer SaveDialogs: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        if cmd.program == "./bin/armarc" {
+            assert cmd.args[0] == "emit"
+            if cmd.args[1] == "unsupported.exe" {
+                return std.sys.Output { status: .Code(4), stdout: "partial", stderr: "unsupported" }
+            }
+            if cmd.args[1] == "cancel.exe" {
+                return std.sys.Output { status: .Code(0), stdout: "unwanted", stderr: "" }
+            }
+            return std.sys.Output { status: .Code(0), stdout: "  ret\n\n", stderr: "" }
+        }
+        assert cmd.program == "/usr/bin/osascript"
+        let text = if cmd.args[2] == "save" && cmd.args[3] != "cancel.s" { "file with spaces.s\n" } else { "\n" }
+        std.sys.Output { status: .Code(0), stdout: text, stderr: "" }
+    }
+    ..
+}
+
+test "cancelling the save panel leaves the destination untouched" {
+    provide { std.sys.MemFs, std.sys.Process.Test, SaveDialogs } {
+        save("cancel.exe")?
+        assert !std.sys.Fs.exists("file with spaces.s")?
+        assert !std.sys.Fs.exists("cancel.s")?
+    }
+}
+
+test "saving preserves exact assembly and ignores partial output on failure" {
+    provide { std.sys.MemFs, std.sys.Process.Test, SaveDialogs } {
+        save("good.exe")?
+        assert std.sys.Fs.read_text("file with spaces.s")? == "  ret\n\n"
+        save("unsupported.exe")?
+        assert std.sys.Fs.read_text("file with spaces.s")? == "  ret\n\n"
+    }
+}

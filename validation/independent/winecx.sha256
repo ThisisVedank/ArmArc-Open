@@ -1,0 +1,4 @@
+3be4e5dfd8abe2848ca243826193328e01123a85b3b6943dc6c2e1729c23e46d  bin/wine
+921ecd0aceb473c2c1aef2fb258d068a3b66573dca8467799f272d14ac929580  bin/wineserver
+b8a0d3211182f2de2161ad5d08c9804ded76f7a92faa96cf911e54e9295e51ed  lib/wine/x86_64-unix/winemac.so
+dc528ea552a6214de9be3625bee2b0a328a69dcfe04dddeda0bc686071b33257  lib/wine/x86_64-windows/winemac.drv

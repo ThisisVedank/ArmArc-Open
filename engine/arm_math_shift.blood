@@ -1,0 +1,116 @@
+namespace engine
+
+// The host can skip materializing this count. SHLD/SHRD still need their
+// ordinary source in x1. Their immediate count is the third operand.
+pub fn arm_uses_immediate(op: XIns) -> bool {
+    match op.kind {
+        "shld" | "shrd" => op.aux.tag == 2,
+        "shl" | "shr" | "sar" | "rol" | "ror" => op.src.tag == 2,
+        _ => false
+    }
+}
+
+priv fn am_shift_carry(mut s: str, reg: u64, bit: u64) {
+    if bit == 0 { s.push("    bfi x25, x$reg, #0, #1\n") }
+    else { s.push("    lsr x4, x$reg, #$bit\n    bfi x25, x4, #0, #1\n") }
+}
+
+// The x86 count mask is 31 except for 64-bit operations, where it is
+// 63. A zero masked count preserves all flags. Local numeric labels are
+// always paired inside an expansion and can repeat in the output.
+priv fn am_shift(mut s: str, op: XIns, flags: u64) -> bool {
+    let kind = op.kind.clone()
+    let width = op.dst.width
+    let double = kind == "shld" || kind == "shrd"
+    if double && width < 2 { return false }
+    let rotate = kind == "rol" || kind == "ror"
+    let right = kind == "shr" || kind == "sar" || kind == "ror" || kind == "shrd"
+    let bits = width * 8
+    let mask: u64 = if width == 8 { 63 } else { 31 }
+    let n: u64 = if double { 2 } else { 1 }
+    let r = if width == 8 { "x" } else { "w" }
+    let arg = if double { op.aux } else { op.src }
+    let known = arm_uses_immediate(op)
+    let count = arg.value & mask
+    if known && count == 0 { return true }
+    let need_cf = (flags & AM_CF) != 0
+    let need_of = (flags & AM_OF) != 0 && (!known || count == 1)
+    let uses_flags = if rotate { need_cf || need_of } else { flags != 0 }
+    let guard = !known && (uses_flags || double)
+    if guard {
+        s.push("    and w$n, w$n, #$mask\n    cbz w$n, 741f\n")
+    }
+    if need_of { s.push("    mov x6, x0\n") }
+    if rotate {
+        // Repeat a byte/word across a 32-bit lane to implement the
+        // correct modulo rotation with the ordinary AArch64 ROR.
+        if width == 1 { s.push("    orr w0, w0, w0, lsl #8\n") }
+        if width < 4 { s.push("    orr w0, w0, w0, lsl #16\n") }
+        if known {
+            let rot = if right { count } else { mask + 1 - count }
+            s.push("    ror ${r}0, ${r}0, #$rot\n")
+        } else if !right {
+            s.push("    neg ${r}3, ${r}1\n    ror ${r}0, ${r}0, ${r}3\n")
+        } else {
+            s.push("    ror ${r}0, ${r}0, ${r}1\n")
+        }
+        if need_cf { am_shift_carry(mut s, 0, if right { bits - 1 } else { 0 }) }
+    } else if double && width == 2 {
+        // Rotate the concatenated operand for counts beyond 16, for which
+        // x86 makes the result undefined. This gives a stable model.
+        if right { s.push("    orr w4, w0, w1, lsl #16\n") }
+        else { s.push("    orr w4, w1, w0, lsl #16\n") }
+        if known {
+            let rot = if right { count } else { 32 - count }
+            s.push("    ror w0, w4, #$rot\n")
+            if need_cf { am_shift_carry(mut s, 4, if right { count - 1 } else { rot }) }
+        } else {
+            if right {
+                s.push("    ror w0, w4, w2\n")
+                if need_cf { s.push("    sub w3, w2, #1\n") }
+            } else {
+                s.push("    neg w3, w2\n    ror w0, w4, w3\n")
+                if need_cf { s.push("    and w3, w3, #31\n") }
+            }
+            if need_cf { s.push("    lsr w4, w4, w3\n    bfi x25, x4, #0, #1\n") }
+        }
+        if !right { s.push("    lsr w0, w0, #16\n") }
+    } else {
+        if kind == "sar" && width < 4 { am_extend(mut s, 0, 0, width, true) }
+        let mnemonic = if kind == "sar" { "asr" } else if right { "lsr" } else { "lsl" }
+        if known {
+            if need_cf {
+                let bit = if right { count - 1 } else { bits.wrapping_sub(count) & 63 }
+                am_shift_carry(mut s, 0, bit)
+            }
+            // EXTR concatenates two registers and selects a full lane.
+            if kind == "shrd" { s.push("    extr ${r}0, ${r}1, ${r}0, #$count\n") }
+            else if kind == "shld" { s.push("    extr ${r}0, ${r}0, ${r}1, #${bits - count}\n") }
+            else { s.push("    $mnemonic ${r}0, ${r}0, #$count\n") }
+        } else {
+            if double || (need_cf && !right) {
+                s.push("    mov w3, #$bits\n    sub w3, w3, w$n\n")
+            }
+            if need_cf {
+                if right { s.push("    sub w4, w$n, #1\n    lsr x4, x0, x4\n") }
+                else { s.push("    lsr x4, x0, x3\n") }
+                s.push("    bfi x25, x4, #0, #1\n")
+            }
+            s.push("    $mnemonic ${r}0, ${r}0, $r$n\n")
+            if double {
+                let insert = if right { "lsl" } else { "lsr" }
+                s.push("    $insert ${r}1, ${r}1, ${r}3\n    orr ${r}0, ${r}0, ${r}1\n")
+            }
+        }
+    }
+    if need_of {
+        // For a one-bit shift or rotate, overflow is a sign change.
+        // The flag is undefined for larger counts. Preserve it there.
+        if !known { s.push("    cmp w$n, #1\n    b.ne 742f\n") }
+        s.push("    eor x6, x6, x0\n    lsr x6, x6, #${bits - 1}\n    bfi x25, x6, #11, #1\n")
+        if !known { s.push("742:\n") }
+    }
+    if !rotate { am_test_status(mut s, width, flags) }
+    if guard { s.push("741:\n") }
+    true
+}

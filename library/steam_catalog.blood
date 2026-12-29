@@ -1,0 +1,226 @@
+namespace library
+
+priv struct SteamGame {
+    id: str
+    build: str
+    title: str
+    platforms: str = ""
+}
+
+priv const STEAM_ROWS: u64 = 3000
+priv const STEAM_CATALOG_BYTES: u64 = 2097152
+
+priv fn steam_decimal(s: str) -> bool {
+    if s.is_empty() || s.len() > 20 || (s.len() > 1 && s.byte(0) == 48) { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n.is_some()
+}
+
+priv fn steam_id(s: str) -> bool {
+    steam_decimal(s) && s != "0" && (std.num.parse_u64(s) ?? 0) <= 4294967295
+}
+
+priv fn steam_clean(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x2028 && c <= 0x202e)
+            || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff { return false }
+    }
+    true
+}
+
+priv fn steam_title(s: str) -> bool {
+    !s.is_empty() && s.len() <= 512 && steam_clean(s) && !s.trim().is_empty()
+}
+
+priv fn steam_sort(mut games: Vec<SteamGame>) {
+    games.sort_by { a, b =>
+        if a.title == b.title { a.id.cmp(b.id) } else { a.title.cmp(b.title) }
+    }
+}
+
+// Only decimal IDs, build numbers and display names cross machines. Never accept
+// paths, command lines or launch arguments from another Steam installation.
+priv fn steam_catalog(text: str) -> Result<Vec<SteamGame>, str> {
+    if text.len() > STEAM_CATALOG_BYTES { return .Err("Steam list exceeds 2 MiB.") }
+    let games: Vec<SteamGame> = []
+    let ids: Set<str> = Set.new()
+    let start: u64 = 0
+    let line: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let stop = if end < text.len() && end > start && text.byte(end - 1) == 13 { end - 1 } else { end }
+        let row = text[start..stop].clone()
+        start = end + 1
+        line += 1
+        if line == 1 {
+            if row != "ARMARC-STEAM-1" { return .Err("Unrecognized Steam list format.") }
+            continue
+        }
+        if games.len() >= STEAM_ROWS { return .Err("Steam list exceeds 3,000 games.") }
+        if row.len() > 544 { return .Err("Steam list row $line is too long.") }
+        let cols = row.split("\t")
+        if cols.len() != 3 || !steam_id(cols[0]) || !steam_decimal(cols[1]) || !steam_title(cols[2]) {
+            return .Err("Invalid Steam record on line $line.")
+        }
+        if !ids.insert(cols[0].clone()) { return .Err("Duplicate Steam ID on line $line.") }
+        games.push(SteamGame { id: cols[0].clone(), build: cols[1].clone(), title: cols[2].trim() })
+    }
+    if line == 0 { return .Err("Steam list is empty.") }
+    steam_sort(mut games)
+    .Ok(move games)
+}
+
+// Steam writes quoted KeyValues. Parse the structure so nested fields cannot
+// masquerade as app metadata or redirect discovery to an unrelated directory.
+priv struct SteamPair {
+    group: str
+    key: str
+    value: str
+}
+
+priv fn steam_space(text: str, mut pos: u64) {
+    while pos < text.len() {
+        let ch = text.byte(pos)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { pos += 1 }
+        else if ch == 47 && pos + 1 < text.len() && text.byte(pos + 1) == 47 {
+            pos = text.find_from("\n", pos) ?? text.len()
+        } else { break }
+    }
+}
+
+priv fn steam_string(text: str, mut pos: u64) -> Option<str> {
+    if pos >= text.len() || text.byte(pos) != 34 { return .None }
+    pos += 1
+    let start = pos
+    let s = std.bytes.Bytes.new()
+    while pos < text.len() && pos - start <= 8192 {
+        let ch = text.byte(pos)
+        pos += 1
+        if ch == 34 { return .Some(s.into_str_lossy()) }
+        if ch < 32 { return .None }
+        if ch == 92 && pos < text.len() && (text.byte(pos) == 34 || text.byte(pos) == 92) {
+            s.push_byte(text.byte(pos))
+            pos += 1
+        } else { s.push_byte(ch) }
+    }
+    .None
+}
+
+priv fn steam_fields(text: str, mut pos: u64, depth: u64, group: str, mut pairs: Vec<SteamPair>) -> bool {
+    if depth > 16 || pos >= text.len() || text.byte(pos) != 123 { return false }
+    pos += 1
+    loop {
+        steam_space(text, mut pos)
+        if pos >= text.len() { return false }
+        if text.byte(pos) == 125 {
+            pos += 1
+            return true
+        }
+        let .Some(key) = steam_string(text, mut pos) else { return false }
+        if key.is_empty() { return false }
+        steam_space(text, mut pos)
+        if pos < text.len() && text.byte(pos) == 123 {
+            if !steam_fields(text, mut pos, depth + 1, key, mut pairs) { return false }
+        } else {
+            let .Some(value) = steam_string(text, mut pos) else { return false }
+            if depth == 0 || (depth == 1 && std.text.ascii_lower_str(key) == "path") {
+                if pairs.len() >= 512 { return false }
+                pairs.push(SteamPair { group: group.clone(), key: std.text.ascii_lower_str(key), value: move value })
+            }
+        }
+    }
+}
+
+priv fn steam_read(file: str, section: str) -> Vec<SteamPair> needs { std.sys.Fs } {
+    let limit: u64 = if section == "libraryfolders" { 1048576 } else { 131072 }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(file, limit) else { return [] }
+    let .Ok(text) = try bytes.to_str() else { return [] }
+    let pos: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    steam_space(text, mut pos)
+    let .Some(head) = steam_string(text, mut pos) else { return [] }
+    if std.text.ascii_lower_str(head) != section { return [] }
+    steam_space(text, mut pos)
+    let pairs: Vec<SteamPair> = []
+    if !steam_fields(text, mut pos, 0, "", mut pairs) { return [] }
+    steam_space(text, mut pos)
+    if pos != text.len() { return [] }
+    move pairs
+}
+
+priv fn steam_manifest(file: str, id: str) -> Option<SteamGame> needs { std.sys.Fs } {
+    let data = steam_read(file, "appstate")
+    let values: Map<str, str> = Map.new()
+    for field in data {
+        if !field.group.is_empty() { continue }
+        if values.contains(field.key) { return .None }
+        values.insert(field.key.clone(), field.value.clone())
+    }
+    if values.lookup("appid") != .Some(id.clone()) { return .None }
+    let .Some(flags) = values.lookup("stateflags") else { return .None }
+    let .Some(build) = values.lookup("buildid") else { return .None }
+    let .Some(title) = values.lookup("name") else { return .None }
+    // FullyInstalled may coexist with UpdateRequired.
+    if !steam_decimal(flags) || ((std.num.parse_u64(flags) ?? 0) & 4) == 0
+        || !steam_decimal(build) || !steam_title(title) { return .None }
+    .Some(SteamGame { id: id.clone(), build: move build, title: title.trim() })
+}
+
+priv fn steam_apps(root: str) -> Option<str> needs { std.sys.Fs } {
+    if !root.starts_with("/") || root.len() > 4096 || !steam_clean(root) { return .None }
+    let path = ""
+    let tail = root[1..root.len()].clone()
+    let components = tail.split("/")
+    if components.len() > 128 { return .None }
+    components.push("steamapps")
+    for part in components {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+        path.push("/$part")
+        let .Ok(meta) = try std.sys.Fs.lstat(path) else { return .None }
+        if meta.kind != .Dir { return .None }
+    }
+    .Some(move path)
+}
+
+priv fn steam_scan(root: str) -> Vec<SteamGame> needs { std.sys.Fs } {
+    let .Some(primary) = steam_apps(root) else { return [] }
+    let folders: Vec<str> = [primary.clone()]
+    for pair in steam_read("$primary/libraryfolders.vdf", "libraryfolders") {
+        if folders.len() >= 32 { break }
+        let index = if pair.group.is_empty() { pair.key.clone() } else { pair.group.clone() }
+        if !steam_decimal(index) || pair.value == root { continue }
+        if steam_apps(pair.value) is .Some(dir) && !folders.contains(dir) { folders.push(move dir) }
+    }
+    steam_scan_folders(folders)
+}
+
+priv fn steam_scan_folders(folders: [str]) -> Vec<SteamGame> needs { std.sys.Fs } {
+    let games: Vec<SteamGame> = []
+    let seen: Set<str> = Set.new()
+    let attempts: u64 = 0
+    for dir in folders {
+        let .Ok(files) = try std.sys.Fs.list(dir) else { continue }
+        let names: Vec<str> = []
+        for f in files {
+            if f.kind == .File && f.name.len() > 16 && f.name.starts_with("appmanifest_") && f.name.ends_with(".acf") {
+                names.push(f.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let id = name[12..name.len() - 4].clone()
+            if !steam_id(id) || seen.contains(id) { continue }
+            if attempts >= STEAM_ROWS * 2 || games.len() >= STEAM_ROWS { break }
+            attempts += 1
+            if steam_manifest("$dir/$name", id) is .Some(game) {
+                let _ = seen.insert(id.clone())
+                games.push(move game)
+            }
+        }
+        if attempts >= STEAM_ROWS * 2 || games.len() >= STEAM_ROWS { break }
+    }
+    steam_sort(mut games)
+    move games
+}

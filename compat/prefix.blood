@@ -1,0 +1,115 @@
+namespace compat
+
+priv struct Prefix {
+    root: str
+    slot: str
+    wine: str
+    home: str
+    marker: str
+    lock: str
+    identity: str
+}
+
+priv fn valid_path(text: str) -> bool {
+    !text.is_empty() && !text.contains("\n") && !text.contains("\r") && !text.contains("\0")
+}
+
+priv fn prefix_root() -> Option<str> needs { std.sys.Env } {
+    let path = if std.sys.Env.var("ARMARC_PREFIX_ROOT") is .Some(root) {
+        root.clone()
+    } else {
+        let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+        if !home.starts_with("/") { return .None }
+        std.path.join(home, "Library/Application Support/ArmArc/Prefixes")
+    }
+    if !valid_path(path) || !path.starts_with("/") { return .None }
+    // Treat the platform's /tmp and /var aliases like the native cache.
+    // All remaining ancestors have to be directories, never links.
+    let clean = std.path.normalize(path)
+    if clean == "/" { return .None }
+    if clean.starts_with("/tmp/") || clean.starts_with("/var/") { return .Some("/private$clean") }
+    .Some(move clean)
+}
+
+// A patch at the original path should keep saved games. Moving the executable
+// to a different installation intentionally selects a distinct Wine prefix.
+priv fn prefix_for(root: str, file: str) -> Prefix {
+    let digest = std.enc.hex_32(std.hash.blake3(file))
+    let slot = std.path.join(root, digest)
+    Prefix {
+        root: root.clone(),
+        wine: std.path.join(slot, "wine"),
+        home: std.path.join(slot, "home"),
+        marker: std.path.join(slot, "armarc-prefix"),
+        lock: std.path.join(root, "$digest.lock"),
+        identity: "armarc-wine-v1\n$digest\n",
+        slot: move slot
+    }
+}
+
+priv fn private_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = std.sys.Fs.lstat(path)?
+    meta.kind == .Dir && (meta.mode & 0o077) == 0
+}
+
+priv fn safe_root(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.lstat(path)?
+    root.kind == .Dir && (root.mode & 0o022) == 0
+}
+
+priv fn trusted_parents(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        current.push("/$part")
+        if current == path || !std.sys.Fs.exists(current)? { break }
+        let item = std.sys.Fs.lstat(current)?
+        if item.kind != .Dir { return false }
+        // A sticky temporary directory prevents renaming another user's slot.
+        if (item.mode & 0o022) != 0 && (item.mode & 0o1000) == 0 { return false }
+    }
+    true
+}
+
+// A stale or unrelated prefix must not be adopted. Never repair by replacing
+// a directory, deleting user data or resetting permissions behind their back.
+priv fn prefix_status(p: Prefix) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !trusted_parents(p.root)? { return "unsafe" }
+    if !std.sys.Fs.exists(p.root)? { return "new" }
+    if !safe_root(p.root)? { return "unsafe" }
+    if !std.sys.Fs.exists(p.slot)? { return "new" }
+    if !private_dir(p.slot)? { return "unsafe" }
+    let .Ok(marker) = try std.sys.Fs.read_regular_bounded_nofollow(p.marker, 256) else { return "unsafe" }
+    if !std.bytes.eq(marker.view_of(), p.identity) { return "unsafe" }
+    if !std.sys.Fs.exists(p.wine)? || !std.sys.Fs.exists(p.home)? { return "unsafe" }
+    if !private_dir(p.wine)? || !private_dir(p.home)? { return "unsafe" }
+    "ready"
+}
+
+priv fn initialize_slot(p: Prefix) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = prefix_status(p)?
+    if state != "new" { return state == "ready" }
+    std.sys.Fs.create_dir_mode(p.slot, 0o700)?
+    std.sys.Fs.create_dir_mode(p.home, 0o700)?
+    std.sys.Fs.create_dir_mode(p.wine, 0o700)?
+    std.sys.Fs.write_atomic(p.marker, p.identity)?
+    prefix_status(p)? == "ready"
+}
+
+priv fn prepare_prefix(p: Prefix) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !trusted_parents(p.root)? { return false }
+    if !std.sys.Fs.exists(p.root)? {
+        let .Ok(parent) = try std.path.parent(p.root) else { return false }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.create_dir_mode(p.root, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                if std.sys.Fs.lstat(p.root)?.kind != .Dir { return false }
+            },
+            _ => ?
+        }
+    }
+    // Serialise slot inspection with the marker write. A second first launch
+    // must not mistake an in-progress initialization for an unrelated prefix.
+    if !safe_root(p.root)? { return false }
+    std.sys.Fs.with_lock(p.lock, .Exclusive) { initialize_slot(p)? }?
+}

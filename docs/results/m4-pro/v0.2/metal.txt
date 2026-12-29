@@ -1,0 +1,10 @@
+device="Apple M4 Pro" queue=ok blit=verified
+bytes_per_copy=4194304 samples=8 commit_wait_total_ns=3766040 gpu_total_ns=427245
+device="Apple M4 Pro" trace=d3d11-rectangles width=64 height=32 clear=1 updates=3 draws=3 readback=verified
+samples=8 encode_total_ns=466126 submit_total_ns=62251 wait_total_ns=3177916 gpu_render_total_ns=211664
+device="Apple M4 Pro" trace=d3d11-rectangles width=64 height=32 clear=1 updates=2 draws=2 readback=verified
+samples=8 encode_total_ns=453583 submit_total_ns=63416 wait_total_ns=5477958 gpu_render_total_ns=3968204
+device="Apple M4 Pro" trace=d3d11-rectangles width=64 height=32 clear=1 updates=2 draws=2 readback=verified
+samples=8 encode_total_ns=434834 submit_total_ns=56917 wait_total_ns=3258959 gpu_render_total_ns=207372
+device="Apple M4 Pro" probe=capability_only
+spatial=supported temporal=supported frame_interpolation=supported

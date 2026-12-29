@@ -1,0 +1,32 @@
+name: Windows game oracles
+on:
+  workflow_dispatch:
+    inputs:
+      graphics:
+        description: 'Also run the hidden Direct3D 9 tests on a GPU-capable runner'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-games.ps1
+            /games/skyline/prism.exe
+            /games/aster/aster.exe
+            /games/d3d9-oracle/oracle.exe
+      - name: Verify guest output on Windows x64
+        shell: pwsh
+        env:
+          GRAPHICS: ${{ inputs.graphics }}
+        run: ./scripts/windows-games.ps1 -Graphics:($env:GRAPHICS -eq 'true')

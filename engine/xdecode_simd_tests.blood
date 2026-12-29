@@ -1,0 +1,137 @@
+namespace engine
+
+priv fn xd_vector(bytes: Vec<u8>, kind: str, dst_tag: u64, dst_width: u64, src_tag: u64, src_width: u64) -> XIns {
+    let ins = xd_expect(bytes, kind)
+    assert ins.dst.tag == dst_tag && ins.dst.width == dst_width
+    assert ins.src.tag == src_tag && ins.src.width == src_width
+    assert xsimd_operation(ins)
+    ins
+}
+
+test "xdecode separates packed SSE variants from scalar SS and SD" {
+    let bytes: Vec<u8> = [0x51,0x58,0x59,0x5c,0x5d,0x5e,0x5f]
+    let kinds = ["sqrt","add","mul","sub","min","div","max"]
+    for i in 0..bytes.len() {
+        let family = kinds[i].clone()
+        let ps = xd_vector([0x45,0x0f,bytes[i],0xd7], "${family}ps", 5,16,5,16)
+        let pd = xd_vector([0x66,0x45,0x0f,bytes[i],0xd7], "${family}pd", 5,16,5,16)
+        let ss = xd_vector([0xf3,0x45,0x0f,bytes[i],0xd7], "${family}ss", 5,4,5,4)
+        let sd = xd_vector([0xf2,0x45,0x0f,bytes[i],0xd7], "${family}sd", 5,8,5,8)
+        assert ps.dst.reg == 10 && ps.src.reg == 15
+        assert pd.dst.reg == 10 && pd.src.reg == 15
+        assert ss.dst.reg == 10 && ss.src.reg == 15
+        assert sd.dst.reg == 10 && sd.src.reg == 15
+    }
+    let mem = xd_vector([0xf3,0x47,0x0f,0x58,0x4c,0xa5,0xe0], "addss", 5,4,3,4)
+    assert mem.dst.reg == 9 && mem.src.reg == 13 && mem.src.index == 12 && mem.src.scale == 4
+    assert mem.src.value == 0xffffffffffffffe0
+    let gt = xd_vector([0x0f,0x2f,0xc1], "comiss", 5,4,5,4)
+    let ge = xd_vector([0x0f,0x2e,0xc1], "ucomiss", 5,4,5,4)
+    let lt = xd_vector([0x66,0x0f,0x2f,0x01], "comisd", 5,8,3,8)
+    let le = xd_vector([0x66,0x0f,0x2e,0x01], "ucomisd", 5,8,3,8)
+    assert gt.dst.reg == 0 && ge.src.reg == 1 && lt.src.reg == 1 && le.dst.reg == 0
+}
+
+test "xdecode preserves SSE movement direction and register classes" {
+    let movaps = xd_vector([0x0f,0x28,0xc1], "movaps", 5,16,5,16)
+    let movapd = xd_vector([0x66,0x0f,0x29,0xc1], "movapd", 5,16,5,16)
+    assert movaps.dst.reg == 0 && movapd.dst.reg == 1
+    let movups = xd_vector([0x0f,0x10,0x43,0x02], "movups", 5,16,3,16)
+    let movupd = xd_vector([0x66,0x0f,0x11,0x43,0x02], "movupd", 3,16,5,16)
+    assert movups.src.reg == 3 && movupd.dst.reg == 3
+    let a = xd_vector([0x66,0x0f,0x7f,0xb4,0x24,0x10,0x01,0,0], "movdqa", 3,16,5,16)
+    let u = xd_vector([0xf3,0x0f,0x6f,0x34,0x86], "movdqu", 5,16,3,16)
+    assert a.dst.reg == 4 && a.dst.value == 0x110 && a.src.reg == 6
+    assert u.src.reg == 6 && u.src.index == 0 && u.src.scale == 4 && u.dst.reg == 6
+    let scalar_load = xd_vector([0xf3,0x0f,0x10,0x15,0,0,0,0], "movss", 5,4,3,4)
+    let scalar_store = xd_vector([0xf2,0x0f,0x11,0x15,0,0,0,0], "movsd", 3,8,5,8)
+    assert scalar_load.src.reg == 17 && scalar_store.dst.reg == 17
+    let movd = xd_vector([0x66,0x45,0x0f,0x6e,0xcb], "movd", 5,4,1,4)
+    let movq = xd_vector([0x66,0x4d,0x0f,0x7e,0xcb], "movq", 1,8,5,8)
+    assert movd.dst.reg == 9 && movd.src.reg == 11 && movq.src.reg == 9 && movq.dst.reg == 11
+    let load64 = xd_vector([0xf3,0x45,0x0f,0x7e,0xcb], "movq", 5,8,5,8)
+    let store64 = xd_vector([0x66,0x45,0x0f,0xd6,0xcb], "movq", 5,8,5,8)
+    assert load64.dst.reg == 9 && load64.src.reg == 11 && store64.dst.reg == 11 && store64.src.reg == 9
+}
+
+test "xdecode REX.W controls the integer side of scalar conversions" {
+    let long = xd_vector([0xf3,0x4d,0x0f,0x2a,0xe9], "cvtsi2ss", 5,4,1,8)
+    let short = xd_vector([0xf2,0x45,0x0f,0x2a,0xe9], "cvtsi2sd", 5,8,1,4)
+    assert long.dst.reg == 13 && short.src.reg == 9
+    let trunc = xd_vector([0xf3,0x48,0x0f,0x2c,0x02], "cvttss2si", 1,8,3,4)
+    let other = xd_vector([0xf2,0x41,0x0f,0x2c,0xc9], "cvttsd2si", 1,4,5,8)
+    assert trunc.src.reg == 2 && other.src.reg == 9
+    let widen = xd_vector([0xf3,0x0f,0x5a,0xd3], "cvtss2sd", 5,8,5,4)
+    let narrow = xd_vector([0xf2,0x0f,0x5a,0x13], "cvtsd2ss", 5,4,3,8)
+    assert widen.dst.reg == 2 && narrow.src.reg == 3
+    let pack = xd_vector([0x0f,0x5b,0xd3], "cvtdq2ps", 5,16,5,16)
+    let unpack = xd_vector([0xf3,0x0f,0x5b,0x13], "cvttps2dq", 5,16,3,16)
+    assert pack.dst.reg == 2 && unpack.src.reg == 3
+}
+
+test "xdecode handles packed logic, interleaving and trailing control bytes" {
+    let floating = ["and", "andn", "or", "xor"]
+    for i in 0..4 {
+        let base = floating[i].clone()
+        let op = (0x54 + i).to_u8()
+        let ps = xd_vector([0x0f,op,0xde], "${base}ps", 5,16,5,16)
+        let pd = xd_vector([0x66,0x0f,op,0x1e], "${base}pd", 5,16,3,16)
+        assert ps.dst.reg == 3 && pd.src.reg == 6
+    }
+    let integer = ["pand","pandn","por","pxor","punpckldq","punpcklqdq","pcmpeqd","psubd","paddd"]
+    let opcodes: Vec<u8> = [0xdb,0xdf,0xeb,0xef,0x62,0x6c,0x76,0xfa,0xfe]
+    for i in 0..integer.len() {
+        let op = xd_vector([0x66,0x45,0x0f,opcodes[i],0xc2], integer[i], 5,16,5,16)
+        assert op.dst.reg == 8 && op.src.reg == 10 && op.aux.tag == 0
+    }
+    let shuf = xd_vector([0x0f,0xc6,0xc2,0xe4], "shufps", 5,16,5,16)
+    assert shuf.aux.tag == 2 && shuf.aux.width == 1 && shuf.aux.value == 0xe4
+    let with_disp = xd_vector([0x66,0x0f,0x70,0x05,0x80,0,0,0,0x1b], "pshufd", 5,16,3,16)
+    assert with_disp.src.reg == 17 && with_disp.src.value == 128 && with_disp.aux.value == 0x1b
+}
+
+test "xdecode rejects adjacent MMX, VEX, unsupported SSE and REP variants" {
+    let invalid: Vec<Vec<u8>> = [
+        [0x0f,0x6f,0xc1], [0x0f,0x7e,0xc1], [0x0f,0xef,0xc1], [0x0f,0x70,0xc1,0],
+        [0xf3,0x48,0x0f,0x7e,0xc1], [0xf3,0x4d,0x0f,0x7e,0x00],
+        [0xc5,0xf9,0xef,0xc1], [0xf2,0x0f,0x57,0xc1], [0xf3,0x0f,0x2e,0xc1],
+        [0xf2,0x0f,0xaf,0xc1], [0xf3,0x66,0x0f,0x58,0xc1], [0x66,0xf3,0x0f,0x58,0xc1],
+        [0xf3,0x48,0x89,0xc1], [0xf2,0x90], [0xf3,0x0f,0x2d,0xc1], [0x67,0x0f,0x10,0x02]
+    ]
+    for bytes in invalid { assert xdecode(bytes, 0).is_none() }
+    let integer = xd_expect([0x66,0x0f,0xaf,0xc3], "imul")
+    assert integer.dst.tag == 1 && integer.dst.width == 2 && integer.src.reg == 3
+}
+
+test "xdecode handles packed byte and word instructions with explicit controls" {
+    let unpack = xd_vector([0x66,0x46,0x0f,0x60,0x6c,0xde,0xf8], "punpcklbw", 5,16,3,16)
+    assert unpack.dst.reg == 13 && unpack.src.reg == 6 && unpack.src.index == 11 && unpack.src.scale == 8
+    let gt = xd_vector([0x66,0x45,0x0f,0x66,0xfe], "pcmpgtd", 5,16,5,16)
+    assert gt.dst.reg == 15 && gt.src.reg == 14
+    let words = xd_vector([0x66,0x0f,0x6b,0xda], "packssdw", 5,16,5,16)
+    let bytes = xd_vector([0x66,0x45,0x0f,0x63,0x08], "packsswb", 5,16,3,16)
+    assert words.dst.reg == 3 && words.src.reg == 2 && bytes.dst.reg == 9 && bytes.src.reg == 8
+    let add = xd_vector([0x66,0x0f,0xd4,0xfe], "paddq", 5,16,5,16)
+    assert add.dst.reg == 7 && add.src.reg == 6
+    let lo = xd_vector([0xf2,0x41,0x0f,0x70,0xd8,0xe8], "pshuflw", 5,16,5,16)
+    let hi = xd_vector([0xf3,0x41,0x0f,0x70,0x7f,0x18,0x83], "pshufhw", 5,16,3,16)
+    assert lo.dst.reg == 3 && lo.src.reg == 8 && lo.aux.tag == 2 && lo.aux.value == 0xe8
+    assert hi.dst.reg == 7 && hi.src.reg == 15 && hi.src.value == 24 && hi.aux.value == 0x83
+    let extract = xd_vector([0x66,0x4d,0x0f,0xc5,0xc1,0x7f], "pextrw", 1,4,5,16)
+    assert extract.dst.reg == 8 && extract.src.reg == 9 && extract.aux.width == 1 && extract.aux.value == 127
+}
+
+test "xdecode separates immediate PSRAD from variable counts and MMX forms" {
+    let fixed = xd_vector([0x66,0x41,0x0f,0x72,0xe3,0xff], "psrad", 5,16,2,1)
+    let reg = xd_vector([0x66,0x44,0x0f,0xe2,0xff], "psrad", 5,16,5,16)
+    let mem = xd_vector([0x66,0x0f,0xe2,0x64,0x24,0x30], "psrad", 5,16,3,16)
+    assert fixed.dst.reg == 11 && fixed.src.value == 255 && fixed.aux.tag == 0
+    assert reg.dst.reg == 15 && reg.src.reg == 7 && reg.aux.tag == 0
+    assert mem.dst.reg == 4 && mem.src.reg == 4 && mem.src.value == 48
+    let invalid: Vec<Vec<u8>> = [
+        [0x0f,0x60,0xc0], [0x0f,0x72,0xe1,1], [0x66,0x0f,0x72,0x21,1],
+        [0x66,0x0f,0x72,0xd1,1], [0x66,0x0f,0x72,0xf1,1],
+        [0x0f,0xc5,0xc1,1], [0x66,0x0f,0xc5,0x01,1], [0x0f,0xe2,0xc1]
+    ]
+    for bytes in invalid { assert xdecode(bytes, 0).is_none() }
+}

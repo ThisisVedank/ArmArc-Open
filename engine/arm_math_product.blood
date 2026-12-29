@@ -1,0 +1,152 @@
+namespace engine
+
+priv fn am_read_accumulator(mut s: str, width: u64) {
+    match width {
+        1 => s.push("    ldrb w1, [x19]\n"),
+        2 => s.push("    ldrh w1, [x19]\n"),
+        4 => s.push("    ldr w1, [x19]\n"),
+        _ => s.push("    ldr x1, [x19]\n")
+    }
+}
+
+// IMUL has an implicit RDX:RAX form and a truncated two- or three-
+// operand form. Only CF and OF are defined. For signed multiplication,
+// both are set if the high half differs from sign extension of the low.
+priv fn am_mul(mut s: str, op: XIns, flags: u64) -> bool {
+    let width = op.dst.width
+    let implicit = op.src.tag == 0
+    let signed = op.kind == "imul"
+    let need = (flags & (AM_CF | AM_OF)) != 0
+    if !implicit && (!signed || width == 1) { return false }
+    if !implicit && !need {
+        if op.aux.tag == 0 { s.push("    mul x0, x0, x1\n") }
+        else { s.push("    mul x0, x1, x2\n") }
+        return true
+    }
+    if implicit { am_read_accumulator(mut s, width) }
+    else if op.aux.tag != 0 { s.push("    mov x0, x2\n") }
+    if width == 8 {
+        let high = if signed { "smulh" } else { "umulh" }
+        s.push("    $high x3, x0, x1\n    mul x0, x0, x1\n")
+        if need {
+            if signed { s.push("    cmp x3, x0, asr #63\n") }
+            else { s.push("    cmp x3, #0\n") }
+        }
+    } else {
+        if signed {
+            am_extend(mut s, 0, 0, width, true)
+            am_extend(mut s, 1, 1, width, true)
+        }
+        s.push("    mul x0, x0, x1\n")
+        if need {
+            am_extend(mut s, 4, 0, width, signed)
+            s.push("    cmp x0, x4\n")
+        }
+    }
+    if need {
+        s.push("    cset w4, ne\n    bfi x25, x4, #0, #1\n    bfi x25, x4, #11, #1\n")
+    }
+    if implicit {
+        match width {
+            1 => s.push("    strh w0, [x19]\n"),
+            2 => s.push("    strh w0, [x19]\n    lsr x3, x0, #16\n    strh w3, [x19, #16]\n"),
+            4 => s.push("    lsr x3, x0, #32\n    mov w0, w0\n    str x0, [x19]\n    str x3, [x19, #16]\n"),
+            _ => s.push("    str x0, [x19]\n    str x3, [x19, #16]\n")
+        }
+    }
+    true
+}
+
+// x0 = divisor, x2:x1 = dividend, x3 = quotient, x4 = remainder. Convert
+// the complete signed operands to magnitudes before the unsigned divide.
+// A 128-bit dividend may have a nonzero upper half even for a valid result.
+priv fn am_div64(mut s: str, signed: bool) {
+    s.push("    ldr x1, [x19]\n    ldr x2, [x19, #16]\n")
+    if signed {
+        s.push(r#"    asr x9, x2, #63
+    eor x10, x9, x0, asr #63
+    cmp x0, #0
+    cneg x0, x0, mi
+    cbz x9, 773f
+    negs x1, x1
+    ngc x2, x2
+773:
+"#)
+    }
+    // If high >= divisor the quotient cannot fit. Otherwise each step
+    // doubles the partial remainder and shifts in a dividend bit. The
+    // carry after ADCS represents bit 64 and forces a subtraction.
+    s.push(r#"    cmp x2, x0
+    b.lo 774f
+    b Lfault
+774:
+    cbnz x2, 775f
+    udiv x3, x1, x0
+    msub x4, x3, x0, x1
+    b 777f
+775:
+    mov x3, x1
+    mov x4, x2
+    mov x5, #64
+776:
+    adds x3, x3, x3
+    adcs x4, x4, x4
+    b.cs 778f
+    cmp x4, x0
+    b.lo 779f
+778:
+    sub x4, x4, x0
+    orr x3, x3, #1
+779:
+    subs x5, x5, #1
+    b.ne 776b
+777:
+"#)
+    if signed {
+        // Magnitude limit is INT64_MAX for a positive quotient or
+        // INT64_MAX+1 for a negative one. Remainder follows dividend.
+        s.push(r#"    mov x5, #0x7fffffffffffffff
+    sub x5, x5, x10
+    cmp x3, x5
+    b.ls 780f
+    b Lfault
+780:
+    eor x3, x3, x10
+    sub x3, x3, x10
+    eor x4, x4, x9
+    sub x4, x4, x9
+"#)
+    }
+    s.push("    str x3, [x19]\n    str x4, [x19, #16]\n")
+}
+
+priv fn am_div(mut s: str, op: XIns) -> bool {
+    if op.src.tag != 0 { return false }
+    let width = op.dst.width
+    let signed = op.kind == "idiv"
+    // AArch64 hardware returns a value on division by zero. x86 raises
+    // #DE. Check zero and quotient overflow before changing either slot.
+    s.push("    cbnz x0, 771f\n    b Lfault\n771:\n")
+    if width == 8 {
+        am_div64(mut s, signed)
+        return true
+    }
+    match width {
+        1 => s.push("    ldrh w1, [x19]\n"),
+        2 => s.push("    ldrh w1, [x19]\n    ldrh w2, [x19, #16]\n    orr w1, w1, w2, lsl #16\n"),
+        _ => s.push("    ldr w1, [x19]\n    ldr w2, [x19, #16]\n    orr x1, x1, x2, lsl #32\n")
+    }
+    if signed {
+        am_extend(mut s, 0, 0, width, true)
+        am_extend(mut s, 1, 1, width * 2, true)
+        s.push("    sdiv x3, x1, x0\n")
+    } else { s.push("    udiv x3, x1, x0\n") }
+    am_extend(mut s, 5, 3, width, signed)
+    s.push("    cmp x3, x5\n    b.eq 772f\n    b Lfault\n772:\n    msub x4, x3, x0, x1\n")
+    match width {
+        1 => s.push("    bfi w3, w4, #8, #8\n    strh w3, [x19]\n"),
+        2 => s.push("    strh w3, [x19]\n    strh w4, [x19, #16]\n"),
+        _ => s.push("    mov w3, w3\n    mov w4, w4\n    str x3, [x19]\n    str x4, [x19, #16]\n")
+    }
+    true
+}

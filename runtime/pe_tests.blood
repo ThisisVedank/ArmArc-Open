@@ -1,0 +1,109 @@
+namespace runtime
+
+// Hand-built fixture with physically separate .text and .idata mappings.
+// PE at 128, optional header at 152, section table at 392.
+priv fn pe_fixture() -> Vec<u8> {
+    let data = std.bytes.Bytes.zeroed(1536)
+    data.put_u16_le(0, 0x5a4d)
+    data.put_u32_le(60, 128)
+    data.put_u32_le(128, 0x4550)
+    data.put_u16_le(132, 0x8664)
+    data.put_u16_le(134, 2)
+    data.put_u16_le(148, 240)
+    data.put_u16_le(150, 0x22)
+    data.put_u16_le(152, 0x20b)
+    data.put_u32_le(168, 0x1004)
+    data.put_u64_le(176, 0x140000000)
+    data.put_u32_le(184, 4096)
+    data.put_u32_le(188, 512)
+    data.put_u32_le(208, 0x3000)
+    data.put_u32_le(212, 512)
+    data.put_u16_le(220, 3)
+    data.put_u32_le(260, 16)
+    data.put_u32_le(272, 0x2000)
+    data.put_u32_le(276, 40)
+    data.put_u32_le(400, 10)
+    data.put_u32_le(404, 0x1000)
+    data.put_u32_le(408, 512)
+    data.put_u32_le(412, 512)
+    data.put_u32_le(428, 0x60000020)
+    data.put_u32_le(440, 512)
+    data.put_u32_le(444, 0x2000)
+    data.put_u32_le(448, 512)
+    data.put_u32_le(452, 1024)
+    data.put_u32_le(468, 0xc0000040)
+    data.put_u32_le(516, 0x2ab8)
+    data.put_u16_le(520, 0xc300)
+    data.put_u32_le(1036, 0x2040)
+    data.put_u32_le(1040, 0x2060)
+    data.put_u64_le(1088, 0x32334c454e52454b)
+    data.put_u32_le(1096, 0x6c6c642e)
+    data.into_vec()
+}
+
+test "PE maps an interior entry and resolves external import names" {
+    let image = parse_pe(pe_fixture())
+    assert image.is_some()
+    if image is .Some(pe) {
+        assert pe.entry == 0x1004 && pe.base == 0x140000000
+        assert pe.sections == 2 && pe.subsystem == 3
+        assert pe.imports.len() == 1 && pe.imports[0] == "KERNEL32.dll"
+        assert pe.code.len() == 6 && pe.code[0] == 0xb8 && pe.code[1] == 42 && pe.code[5] == 0xc3
+    }
+}
+
+test "PE directory count zero ignores bytes in undeclared slots" {
+    let data = pe_fixture()
+    data.put_u32_le(260, 0)
+    let image = parse_pe(data)
+    assert image.is_some()
+    if image is .Some(pe) { assert pe.imports.is_empty() }
+}
+
+test "PE rejects every truncated prefix without indexing past the end" {
+    let data = pe_fixture()
+    for length in 0..data.len() {
+        assert parse_pe(data[..length]).is_none()
+    }
+}
+
+test "PE rejects bad signatures, wrong bitness and excessive lengths" {
+    for at in [0u64, 60, 128, 132, 134, 148, 152, 168, 212, 260, 272, 276, 400, 404, 408, 412, 1036] {
+        let data = pe_fixture()
+        data.put_u32_le(at, 0xffffffff)
+        assert parse_pe(data).is_none()
+    }
+    let data = pe_fixture()
+    data.put_u64_le(176, std.u64.MAX)
+    assert parse_pe(data).is_none()
+}
+
+test "PE rejects virtual tails, non-executable sections and ambiguous ranges" {
+    let data = pe_fixture()
+    data.put_u32_le(400, 4096)
+    data.put_u32_le(168, 0x1200)
+    assert parse_pe(data).is_none()
+    data.put_u32_le(168, 0x2000)
+    assert parse_pe(data).is_none()
+    data.put_u32_le(168, 0x1004)
+    data.put_u32_le(444, 0x1000)
+    data.put_u32_le(260, 0)
+    assert parse_pe(data).is_none()
+    data.put_u32_le(444, 0x2000)
+    data.put_u32_le(452, 512)
+    assert parse_pe(data).is_none()
+}
+
+test "PE rejects unterminated descriptors and invalid import names" {
+    let data = pe_fixture()
+    data.put_u32_le(276, 20)
+    assert parse_pe(data).is_none()
+    data.put_u32_le(276, 40)
+    data.put_u32_le(1036, 0x21fe)
+    data.put_u16_le(1534, 0x6161)
+    assert parse_pe(data).is_none()
+    data.put_u16_le(1534, 0x1b)
+    assert parse_pe(data).is_none()
+    data.put_u16_le(1534, 0)
+    assert parse_pe(data).is_none()
+}

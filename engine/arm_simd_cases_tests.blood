@@ -1,0 +1,149 @@
+namespace engine
+
+// Each row is the raw little-endian image of XMM15, XMM14, [RSP..RSP+16],
+// RAX and the tracked EFLAGS bits. Different values in the source slots
+// catch accidental register/memory substitutions, even on narrow stores.
+priv fn simd_inputs(rows: u64) -> Vec<u8> {
+    let rand = std.rand.seeded(93736)
+    let bytes = std.bytes.Bytes.with_capacity(rows * 64)
+    let doubles = [
+        0u64, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000,
+        0xc000000000000000, 1, 0x8000000000000001, 0xfffffffffffff, 0x10000000000000,
+        0x7fefffffffffffff, 0xffefffffffffffff, 0x7ff0000000000000, 0xfff0000000000000,
+        0x7ff8000000000000, 0x7ff8123456789abc, 0xfff8abcdef012345, 0x7ff0000000000001,
+        0x7ff123456789abcd, 0xfff123456789abcd, 0x400921fb54442d18, 0x3fd5555555555555,
+        0x41dfffffffffffff, 0x41e0000000000000, 0x41e0000000000001, 0xc1e0000000000000,
+        0xc1e0000000000001, 0x43dfffffffffffff, 0x43e0000000000000, 0x43e0000000000001,
+        0xc3e0000000000000, 0xc3e0000000000001, 0x7fffffffffffffff, 0xffffffffffffffff,
+        0x3fe0000000000000, 0xbfe0000000000000, 0x3ff0000000000001, 0x3fefffffffffffff,
+        0x0010000000000001, 0x800fffffffffffff, 0x8010000000000000
+    ]
+    let singles = [
+        0u64, 0x80000000, 0x3f800000, 0xbf800000,
+        0xc0000000, 1, 0x80000001, 0x7fffff, 0x800000,
+        0x7f7fffff, 0xff7fffff, 0x7f800000, 0xff800000,
+        0x7fc00000, 0x7fc12345, 0xffc54321, 0x7f800001,
+        0x7f812345, 0xff812345, 0x40490fdb, 0x3eaaaaab,
+        0x4effffff, 0x4f000000, 0x4f000001, 0xcf000000, 0xcf000001,
+        0x5effffff, 0x5f000000, 0x5f000001, 0xdf000000, 0xdf000001,
+        0x7fffffff, 0xffffffff, 0x3f000000, 0xbf000000, 0x3f800001, 0x3f7fffff,
+        0x00800001, 0x807fffff, 0x80800000
+    ]
+    let shifts = [0u64, 1, 2, 15, 16, 30, 31, 32, 33, 63, 255, 256, 0x100000000, 0xffffffffffffffff]
+    let n = doubles.len()
+    assert n == singles.len()
+    for i in 0..rows {
+        let a = (i / 2) % n
+        let b = (i / 2 / n + a * 7) % n
+        let row = [rand.next(), rand.next(), rand.next(), rand.next(), rand.next(), rand.next(),
+                   rand.next(), rand.next() & 0xcc5]
+        if i / 2 < n * n {
+            let index = [a, b, (b + 3) % n, (b + 11) % n]
+            for j in 0..4 {
+                let low = j * 2
+                row[low] = if (i & 1) == 0 { doubles[index[j]] }
+                    else { (row[low] << 32) | singles[index[j]] }
+            }
+        }
+        if i >= 2 * n * n && i < 2 * n * n + shifts.len() {
+            let j = i - 2 * n * n
+            row[0] = shifts[j]
+            row[2] = shifts[(j + 1) % shifts.len()]
+            row[4] = shifts[(j + 2) % shifts.len()]
+            row[1] = 0xffff800000007fff
+            row[3] = 0xffff7fff00008000
+            row[5] = 0x007fff800080ff7f
+        }
+        for word in row { bytes.push_u64_le(word) }
+    }
+    bytes.into_vec()
+}
+
+// Keep the machine bytes for execution under Rosetta. The ARM emitter
+// consumes the same stream through the production x86 decoder.
+priv struct SimdCase {
+    op: XIns
+    raw: Vec<u8>
+}
+
+priv fn simd_case(mut cases: Vec<SimdCase>, move raw: Vec<u8>) {
+    let .Some(op) = xdecode(raw, 0) else {
+        assert false
+        return
+    }
+    assert xsimd_operation(op) && op.size == raw.len()
+    cases.push(SimdCase { op: move op, raw: move raw })
+}
+
+priv fn simd_variants(mut cases: Vec<SimdCase>, code: u64, control: u8) {
+    let prefix = (code >> 8).to_u8()
+    let opcode = (code & 255).to_u8()
+    if code == 0x6672 {
+        // PSRAD xmm15,imm8. The ModR/M register field encodes /4.
+        simd_case(mut cases, [0x66,0x41,0x0f,0x72,0xe7,control])
+        return
+    }
+    if code == 0x66c5 {
+        // PEXTRW eax,xmm14,imm8 has no memory source.
+        simd_case(mut cases, [0x66,0x41,0x0f,0xc5,0xc6,control])
+        return
+    }
+    let reg_gp = opcode == 0x2c
+    let rm_gp = opcode == 0x2a || code == 0x666e || code == 0x667e
+    let has_gp = reg_gp || rm_gp
+    for wide in [false, true] {
+        if wide && !has_gp { continue }
+        // Distinct XMM registers, [RSP] and a register alias.
+        for mode in 0..3 {
+            if mode == 2 && has_gp { continue }
+            let raw: Vec<u8> = []
+            if prefix != 0 { raw.push(prefix) }
+            let rex: u8 = if wide { 0x48 } else { 0x40 }
+            if !reg_gp { rex |= 4 }
+            if mode != 1 && !rm_gp { rex |= 1 }
+            raw.push(rex)
+            raw.push(0x0f)
+            raw.push(opcode)
+            let field: u8 = if reg_gp { 0 } else { 0x38 }
+            if mode == 1 {
+                raw.push(field | 4)
+                raw.push(0x24)
+            } else {
+                let rm: u8 = if rm_gp { 0 } else if mode == 2 { 7 } else { 6 }
+                raw.push(0xc0 | field | rm)
+            }
+            if opcode == 0x70 || opcode == 0xc6 { raw.push(control) }
+            simd_case(mut cases, move raw)
+        }
+    }
+}
+
+priv fn simd_cases(shuffles: bool) -> Vec<SimdCase> {
+    let cases: Vec<SimdCase> = []
+    if shuffles {
+        for control in 0..256 {
+            for code in [0x00c6u64, 0x6670, 0xf270, 0xf370, 0x66c5, 0x6672] {
+                simd_variants(mut cases, code, control.to_u8())
+            }
+        }
+        return cases
+    }
+    for prefix in [0u64, 0x66, 0xf2, 0xf3] {
+        for opcode in [0x10u64, 0x11, 0x51, 0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f] {
+            simd_variants(mut cases, prefix * 256 + opcode, 0)
+        }
+        if prefix == 0 || prefix == 0x66 {
+            for opcode in [0x28u64, 0x29, 0x2e, 0x2f, 0x54, 0x55, 0x56, 0x57] {
+                simd_variants(mut cases, prefix * 256 + opcode, 0)
+            }
+        }
+    }
+    for code in [0x666fu64, 0x667f, 0xf36f, 0xf37f, 0x666e, 0x667e, 0xf37e, 0x66d6,
+                 0xf22a, 0xf32a, 0xf22c, 0xf32c, 0xf25a, 0xf35a, 0x005b, 0xf35b,
+                 0x00c6, 0x6670, 0x6662, 0x666c, 0x6676, 0x66db, 0x66df, 0x66eb,
+                 0x66ef, 0x66fa, 0x66fe, 0x6660, 0x6663, 0x6666, 0x666b, 0x66d4,
+                 0x66e2, 0xf270, 0xf370, 0x66c5, 0x6672] {
+        simd_variants(mut cases, code, 0x1b)
+    }
+    cases
+}

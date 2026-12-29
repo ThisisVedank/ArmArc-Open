@@ -1,0 +1,36 @@
+namespace capture
+
+priv fn board(w: u64, h: u64, pad: u64) -> Bitmap {
+    let stride = 4 * w + pad
+    Bitmap { width: w, height: h, stride, bytes: Vec.filled(h * stride, 20) }
+}
+
+test "a title or a status change alone cannot pass the board check" {
+    let start = board(100, 100, 0)
+    let other = board(100, 100, 8)
+    other.bytes[5 * other.stride + 70 * 4] = 140
+    other.bytes[95 * other.stride + 70 * 4] = 140
+    assert delta(start, other) == .Some(0)
+    other.bytes[70 * other.stride + 70 * 4] = 255
+    other.bytes[70 * other.stride + 70 * 4 + 1] = 255
+    other.bytes[70 * other.stride + 80 * 4 + 3] = 255
+    assert delta(start, other) == .Some(2)
+}
+
+test "require matching dimensions and ignore small rounding differences" {
+    let start = board(100, 100, 4)
+    let changed = board(100, 100, 4)
+    changed.bytes[72 * changed.stride + 61 * 4 + 2] = 35
+    assert delta(start, changed) == .Some(0)
+    assert delta(start, board(99, 100, 0)).is_none()
+    assert delta(start, board(100, 101, 0)).is_none()
+}
+
+test "require a change in at least one percent of the tile area" {
+    let frame = board(100, 100, 4)
+    assert !tile_changed(frame, 7)
+    assert tile_changed(frame, 8)
+    let large = board(200, 200, 0)
+    assert !tile_changed(large, 30)
+    assert tile_changed(large, 31)
+}

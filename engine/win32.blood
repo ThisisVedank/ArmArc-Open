@@ -1,0 +1,190 @@
+namespace engine
+
+// A single virtual Win32 process. The host owns clocks, input polling,
+// stdout and the real window. All guest addresses are relative to XBASE.
+pub struct WinState {
+    pub keys: Vec<u8>
+    pub output: Vec<u8>
+    pub pixels: Vec<u8>
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub client_width: u64 = 0
+    pub client_height: u64 = 0
+    pub frames: u64 = 0
+    pub title: str = ""
+    pub millis: u64 = 0
+    pub elapsed_ns: u64 = 0
+    pub sleep_ms: u64 = 0
+    pub exit_code: u64 = 0
+    pub callback: WinCallback = WinCallback {}
+    pub cursor_id: u64 = 0
+    priv user: WinUser = WinUser {}
+    priv brushes: Vec<WinBrush> = []
+    priv paint: WinPaint = WinPaint {}
+    pub console_kind: u64 = 0
+    priv console: WinConsole = WinConsole {}
+    priv assets: WinAssetStore = WinAssetStore {}
+    priv stack_top: u64
+    priv command_a: u64
+    priv command_w: u64
+    priv allocations: Vec<WinAllocation>
+    priv heap_start: u64
+    priv heap_end: u64
+    priv last_error: u64 = 0
+    priv open: bool = false
+    priv dc_refs: u64 = 0
+    priv dcs: Vec<WinMemoryDC>
+    priv bitmaps: Vec<WinBitmap>
+    priv next_handle: u64 = 0x1000000
+    priv latched: Vec<u8>
+}
+
+pub fn win_init(mut regs: [u64], mut memory: [u8], perms: [u8], heap: u64, heap_end: u64, command: str) -> Result<WinState, str> {
+    if regs.len() < XSTATE || regs[4] % 16 != 8 {
+        return .Err("Win64 entry requires valid registers and an aligned stack")
+    }
+    if heap >= heap_end || heap % 16 != 0 || heap_end > XGATE {
+        return .Err("Invalid Win64 heap range")
+    }
+    if command.len() > 32766 || command.contains("\0") {
+        return .Err("The command line exceeds 32766 bytes or contains a NUL")
+    }
+    let start = win_span(regs[XBASE], memory.len(), perms, heap, heap_end - heap, 3)
+    let .Some(at) = start else { return .Err("Win64 heap must be readable and writable") }
+    let wide = (command.len() + 2) & 0xfffffffffffffffe
+    let used = (wide + win_command_size(command) + 15) & 0xfffffffffffffff0
+    if used > heap_end - heap { return .Err("The command line exceeds the Win64 heap") }
+    for i in 0..command.len() { memory[at + i] = command.byte(i) }
+    memory[at + command.len()] = 0
+    win_put_command(mut memory, at + wide, command)
+    .Ok(WinState {
+        keys: Vec.filled(256, 0), latched: Vec.filled(256, 0),
+        output: [], pixels: [], dcs: [], bitmaps: [], stack_top: regs[4],
+        command_a: heap, command_w: heap + wide, heap_start: heap + used, heap_end, allocations: []
+    })
+}
+
+priv fn win_arity(dll: str, name: str) -> Option<u64> {
+    if dll == "kernel32.dll" {
+        return match name {
+            "GetCommandLineA" | "GetCommandLineW" | "GetLastError" | "GetTickCount" | "GetTickCount64" => .Some(0),
+            "GetStdHandle" | "ExitProcess" | "Sleep" | "SetLastError" | "QueryPerformanceCounter" | "QueryPerformanceFrequency" | "GetModuleHandleA" | "GetModuleHandleW" => .Some(1),
+            "GetProcessHeap" => .Some(0),
+            "HeapAlloc" | "HeapFree" | "HeapSize" => .Some(3),
+            "HeapReAlloc" => .Some(4),
+            "WriteFile" | "ReadFile" => .Some(5),
+            "ReadConsoleInputW" | "SetFilePointer" | "SetFilePointerEx" => .Some(4),
+            "CreateFileA" | "CreateFileW" => .Some(7),
+            "GetFileSize" | "GetFileSizeEx" => .Some(2),
+            "CloseHandle" => .Some(1),
+            _ => .None,
+        }
+    }
+    if dll == "user32.dll" { return win_user_arity(name) }
+    if dll == "winmm.dll" && name == "timeGetTime" { return .Some(0) }
+    if dll == "gdi32.dll" { return win_gdi_arity(name) }
+    .None
+}
+
+pub fn win_supported(dll: str, name: str) -> bool {
+    win_arity(dll, name).is_some()
+}
+
+// Events are returned only after their guest arguments have been checked.
+// 0 resume, 1 present, 2 exit, 3 sleep, 4 flush stdout, 7 console input,
+// 8 invoke a guest window procedure, 9 wait for a matching message.
+pub fn win_call(mut win: WinState, dll: str, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    let .Some(arity) = win_arity(dll, name) else { return .Err("Unsupported Win32 import $dll!$name") }
+    if regs.len() < XSTATE { return .Err("Missing Win64 register state") }
+    let base = regs[XBASE]
+    let rsp = regs[4]
+    if win.user.waiting.ptr != 0 { return .Err("A window message read is still pending") }
+    if win.console_kind != 0 { return .Err("A console read is still pending") }
+    // These services never spill register arguments to the caller's home
+    // space. A tail-call can reuse the initial return slot. Validate the
+    // qwords we actually read, including fifth and subsequent arguments.
+    if rsp % 8 != 0 || rsp < win.heap_end || rsp > win.stack_top || win_span(base, memory.len(), perms, rsp, 8, 1).is_none() {
+        return .Err("$name requires a valid, 8-byte aligned return slot")
+    }
+    if arity > 4 {
+        let size = (arity - 4) * 8
+        if 40 + size > win.stack_top - rsp || win_span(base, memory.len(), perms, rsp + 40, size, 1).is_none() {
+            return .Err("$name requires readable Win64 stack arguments")
+        }
+    }
+    if dll == "winmm.dll" {
+        regs[0] = win.millis & WIN_MASK
+        return .Ok(0)
+    }
+    if dll == "kernel32.dll" { return win_kernel(mut win, name, mut regs, mut memory, perms) }
+    if dll == "user32.dll" { return win_user(mut win, name, mut regs, mut memory, perms) }
+    win_gdi(mut win, name, mut regs, mut memory, perms)
+}
+
+priv fn win_kernel(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    let arg = regs[1] & WIN_MASK
+    match name {
+        "GetProcessHeap" => { regs[0] = WIN_PROCESS_HEAP },
+        "HeapAlloc" | "HeapReAlloc" | "HeapFree" | "HeapSize" => {
+            return win_process_heap(mut win, name, mut regs, mut memory, perms)
+        },
+        "GetCommandLineA" => { regs[0] = win.command_a },
+        "GetCommandLineW" => { regs[0] = win.command_w },
+        "GetLastError" => { regs[0] = win.last_error },
+        "SetLastError" => { win.last_error = arg },
+        "GetTickCount64" => { regs[0] = win.millis },
+        "GetTickCount" => { regs[0] = win.millis & WIN_MASK },
+        "GetModuleHandleA" | "GetModuleHandleW" => {
+            if regs[1] != 0 { return .Err("$name can return only the current module") }
+            regs[0] = regs[XBASE]
+        },
+        "QueryPerformanceFrequency" | "QueryPerformanceCounter" => {
+            let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[1], 8, 2) else { return .Err("Invalid $name result pointer") }
+            win_put64(mut memory, at, if name == "QueryPerformanceFrequency" { 1000000000 } else { win.elapsed_ns })
+            regs[0] = 1
+        },
+        "GetStdHandle" => {
+            if arg == 0xfffffff5 { regs[0] = WIN_STDOUT }
+            else if arg == 0xfffffff6 { regs[0] = WIN_STDIN }
+            else { return .Err("Only STD_INPUT_HANDLE and STD_OUTPUT_HANDLE are available") }
+        },
+        "ExitProcess" => {
+            win.exit_code = arg
+            return .Ok(2)
+        },
+        "Sleep" => {
+            if arg > 10000 { return .Err("Sleep exceeds the 10 second per-call limit") }
+            win.sleep_ms = arg
+            return .Ok(3)
+        },
+        "CreateFileA" | "CreateFileW" => return win_asset_open(mut win, name == "CreateFileW", mut regs, memory, perms),
+        "CloseHandle" | "GetFileSize" | "GetFileSizeEx" | "SetFilePointer" | "SetFilePointerEx" => {
+            return win_file_call(mut win, name, mut regs, mut memory, perms)
+        },
+        "ReadFile" | "ReadConsoleInputW" => {
+            if name == "ReadFile" && regs[1] != WIN_STDIN { return win_file_call(mut win, name, mut regs, mut memory, perms) }
+            return win_console_begin(mut win, name, mut regs, mut memory, perms)
+        },
+        "WriteFile" => {
+            if regs[1] != WIN_STDOUT { return win_file_call(mut win, name, mut regs, mut memory, perms) }
+            if win_arg(regs, memory, 4) != 0 {
+                return .Err("WriteFile supports only synchronous stdout")
+            }
+            let n = regs[8] & WIN_MASK
+            if n > 67108864 || win.output.len() > 67108864 - n {
+                return .Err("WriteFile exceeds the 64 MiB output buffer")
+            }
+            let result = win_span(regs[XBASE], memory.len(), perms, regs[9], 4, 2)
+            if regs[9] != 0 && result.is_none() { return .Err("Invalid WriteFile byte count pointer") }
+            if n > 0 {
+                let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[2], n, 1) else { return .Err("Invalid WriteFile input buffer") }
+                win.output.push_bytes(memory[at..at + n])
+            }
+            if result is .Some(off) { win_put32(mut memory, off, n) }
+            regs[0] = 1
+            return .Ok(4)
+        },
+        _ => return .Err("Unsupported kernel service $name")
+    }
+    .Ok(0)
+}

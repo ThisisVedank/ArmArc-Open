@@ -1,0 +1,73 @@
+namespace texture_check
+
+// A sample row has eight lowercase X8R8G8B8 words, with a single space
+// between words and one LF after the last. Refuse missing or extra bytes.
+priv fn valid(data: [u8]) -> bool {
+    if data.len() != 32 * 9 { return false }
+    for n in 0..32 {
+        for i in 0..8 {
+            let b = data[n * 9 + i]
+            if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        }
+        let separator: u8 = if n % 8 == 7 { 10 } else { 32 }
+        if data[n * 9 + 8] != separator { return false }
+    }
+    true
+}
+
+priv fn differences(a: [u8], b: [u8], channel: u64) -> u64 {
+    let changed = 0u64
+    for i in 0..32 {
+        let at = i * 9 + channel * 2
+        if a[at] != b[at] || a[at + 1] != b[at + 1] { changed += 1 }
+    }
+    changed
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let windows = std.sys.Fs.read("windows.txt")?
+    let prior = std.sys.Fs.read("armarc.txt")?
+    let interpreted = std.sys.Fs.read("interpret.txt")?
+    let native = std.sys.Fs.read("run.txt")?
+    if !valid(windows) || !valid(native) || !valid(interpreted) || !valid(prior) {
+        std.sys.Stdio.eprintln("Expected four complete rows of eight hex samples in each capture")
+        return 2
+    }
+    if native != interpreted {
+        std.sys.Stdio.eprintln("The ARM64 and interpreter readbacks differ")
+        return 3
+    }
+    let x = differences(windows, native, 0)
+    let r = differences(windows, native, 1)
+    let g = differences(windows, native, 2)
+    let b = differences(windows, native, 3)
+    std.sys.Stdio.write_out("samples=32 changed_r=$r changed_g=$g changed_b=$b changed_unused_x=$x\n")?
+    if r + g + b != 0 { return 4 }
+    if native != prior {
+        std.sys.Stdio.eprintln("ArmArc raw bytes differ from the saved M4 Pro capture")
+        return 5
+    }
+    0
+}
+
+test "X8R8G8B8 comparison reports each byte separately and rejects malformed captures" {
+    let data: Vec<u8> = Vec.filled(288, 48)
+    for i in 0..32 { data[9 * i + 8] = if i % 8 == 7 { 10 } else { 32 } }
+    assert valid(data)
+    let copy = data.clone()
+    for i in 0..4 {
+        copy[287 - 8 + i * 2] = 97
+        assert valid(copy)
+        for c in 0..4 {
+            let expected: u64 = if c <= i { 1 } else { 0 }
+            assert differences(data, copy, c) == expected
+        }
+    }
+    copy[0] = 103
+    assert !valid(copy)
+    copy[0] = 48
+    copy[287] = 32
+    assert !valid(copy)
+    copy.resize_u8(287, 0)
+    assert !valid(copy)
+}

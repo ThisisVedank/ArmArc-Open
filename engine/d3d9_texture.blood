@@ -1,0 +1,221 @@
+namespace engine
+
+// The 64 guest object pointers occupy bytes 0x800 through 0xbff of the
+// read-only interface page. The pixel copies behind them are host-owned.
+priv const D9_TEXTURE_ID: u64 = 128
+priv const D9_TEXTURE_SLOTS: u64 = 64
+
+priv struct D9Texture {
+    refs: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    format: u32 = 0
+    usage: u32 = 0
+    pool: u32 = 0
+    pixels: Vec<u8> = []
+    populated: bool = false
+    saved: bool = false
+    offset: u64 = 0
+}
+
+@derive(Copy)
+priv struct D9Lock {
+    left: u64 = 0
+    top: u64 = 0
+    right: u64 = 0
+    bottom: u64 = 0
+    read_only: bool = false
+}
+
+priv struct D9Texturing {
+    slots: Vec<D9Texture> = []
+    bound: u64 = 0
+    external: u64 = 0
+    allocated: u64 = 0
+    locked: u64 = 0
+    rect: D9Lock = D9Lock {}
+    stage: D9Stage = D9Stage {}
+}
+
+/// Reserve guest memory solely for the single texture lock. The object
+/// table remains read-only. Device release leaves the reserved mapping intact.
+pub fn d3d_texture_heap(mut state: D3DState, memory: [u8], perms: [u8], address: u64, size: u64) -> Result<u64, str> {
+    if state.texture_size != 0 || d9_total(state, D9_API_ID) != 0 ||
+       address % 4096 != 0 || size % 4096 != 0 || size == 0 || size > D9_TEXTURE_PIXELS * 4 ||
+       memory.len() > XD3D_GATE - state.base || d9_span(state, memory, perms, address, size, 3).is_none() {
+        return .Err("D3D9 needs a separate page-aligned read/write texture lock region up to 4 MiB")
+    }
+    state.texture_heap = address
+    state.texture_size = size
+    .Ok(0)
+}
+
+priv fn d9_texture_id(s: D3DState, pointer: u64) -> Option<u64> {
+    if pointer < s.heap { return .None }
+    let rel = pointer - s.heap
+    let id = rel / 16
+    if rel % 16 != 0 || id < D9_TEXTURE_ID || id - D9_TEXTURE_ID >= s.texture.slots.len() {
+        return .None
+    }
+    if s.texture.slots[id - D9_TEXTURE_ID].width == 0 { return .None }
+    .Some(id)
+}
+
+priv fn d9_texture_collect(mut t: D9Texturing, id: u64) {
+    if id == 0 || id == t.bound { return }
+    let n = id - D9_TEXTURE_ID
+    if t.slots[n].refs != 0 { return }
+    t.allocated -= t.slots[n].pixels.len()
+    t.slots[n] = D9Texture {}
+}
+
+priv fn d9_texture_release(mut t: D9Texturing, id: u64) {
+    let n = id - D9_TEXTURE_ID
+    t.slots[n].refs -= 1
+    if t.slots[n].refs == 0 {
+        t.external -= 1
+        d9_texture_collect(mut t, id)
+    }
+}
+
+priv fn d9_texture_create(mut s: D3DState, mut regs: [u64], mut memory: [u8], perms: [u8], sp: u64) -> Result<u64, str> {
+    let width = regs[2] & D9_MASK
+    let height = regs[8] & D9_MASK
+    let levels = regs[9] & D9_MASK
+    let usage = std.bytes.load_u32_le(memory, sp + 40)
+    let format = std.bytes.load_u32_le(memory, sp + 48)
+    let pool = std.bytes.load_u32_le(memory, sp + 56)
+    let pointer = std.bytes.load_u64_le(memory, sp + 64)
+    let shared = std.bytes.load_u64_le(memory, sp + 72)
+    if width == 0 || width > D9_TEXTURE_SIDE || height == 0 || height > D9_TEXTURE_SIDE ||
+       width * height > D9_TEXTURE_PIXELS || width * height * 4 > s.texture_size {
+        return .Err("D3D9 texture exceeds lock size or dimensions")
+    }
+    if levels != 1 || shared != 0 || (format != 21 && format != 22) ||
+       !((pool == 1 && usage == 0) || (pool == 0 && usage == 0x200)) {
+        return .Err("D3D9 needs one unshared managed or dynamic A8R8G8B8 or X8R8G8B8 texture level")
+    }
+    let .Some(out) = d9_span(s, memory, perms, pointer, 8, 2) else {
+        return .Err("D3D9 CreateTexture needs a writable texture pointer")
+    }
+    let size = width * height * 4
+    let n = 0u64
+    while n < s.texture.slots.len() && s.texture.slots[n].width != 0 { n += 1 }
+    if n == D9_TEXTURE_SLOTS || size > D9_TEXTURE_BYTES - s.texture.allocated {
+        return .Err("D3D9 exceeds 64 textures or 16 MiB of texture storage")
+    }
+    let item = D9Texture { refs: 1, width, height, format, usage, pool, pixels: Vec.filled(size, 0) }
+    if n == s.texture.slots.len() { s.texture.slots.push(move item) }
+    else { s.texture.slots[n] = move item }
+    s.texture.allocated += size
+    s.texture.external += 1
+    std.bytes.store_u64_le_slice(mut memory, out, s.heap + (D9_TEXTURE_ID + n) * 16)
+    d9_result(mut regs, 0)
+}
+
+priv fn d9_texture_lock(mut s: D3DState, id: u64, mut regs: [u64], mut memory: [u8], perms: [u8], sp: u64) -> Result<u64, str> {
+    if s.texture.locked != 0 || (regs[2] & D9_MASK) != 0 {
+        return .Err("D3D9 supports only one outstanding level-zero texture lock")
+    }
+    let n = id - D9_TEXTURE_ID
+    let width = s.texture.slots[n].width
+    let height = s.texture.slots[n].height
+    let flags = std.bytes.load_u32_le(memory, sp + 40)
+    let discard = (flags & 0x2000) != 0
+    let read_only = (flags & 0x10) != 0
+    if flags & 0xffffd7ef != 0 || (discard && (read_only || regs[9] != 0 || s.texture.slots[n].usage != 0x200)) {
+        return .Err("D3D9 invalid lock flags or partial/non-dynamic discard")
+    }
+    let .Some(out) = d9_span(s, memory, perms, regs[8], 16, 2) else {
+        return .Err("D3D9 texture LockRect needs a writable locked rectangle")
+    }
+    let .Some(base) = d9_pages(s, memory, perms, s.texture_heap, width * height * 4, 3) else {
+        return .Err("D3D9 texture lock pages are unavailable")
+    }
+    let rect = D9Lock { read_only, right: width, bottom: height }
+    if regs[9] != 0 {
+        let .Some(r) = d9_span(s, memory, perms, regs[9], 16, 1) else {
+            return .Err("D3D9 cannot read the requested texture rectangle")
+        }
+        rect.left = std.bytes.load_u32_le(memory, r).to_u64()
+        rect.top = std.bytes.load_u32_le(memory, r + 4).to_u64()
+        rect.right = std.bytes.load_u32_le(memory, r + 8).to_u64()
+        rect.bottom = std.bytes.load_u32_le(memory, r + 12).to_u64()
+        if rect.left >= rect.right || rect.right > width || rect.top >= rect.bottom || rect.bottom > height {
+            return .Err("D3D9 texture rectangle outside level zero")
+        }
+    }
+    // Respect full texture pitch even for a smaller rectangle. The staging
+    // bytes outside that rectangle never become part of the new texture.
+    if !discard {
+        let pixels = s.texture.slots[n].pixels
+        for y in rect.top..rect.bottom {
+            for x in rect.left..rect.right {
+                let at = (y * width + x) * 4
+                std.bytes.store_u32_le_slice(mut memory, base + at, std.bytes.load_u32_le(pixels, at))
+            }
+        }
+    }
+    s.texture.locked = id
+    s.texture.rect = rect
+    std.bytes.store_u32_le_slice(mut memory, out, (4 * width).to_u32())
+    std.bytes.store_u64_le_slice(mut memory, out + 8, s.texture_heap + (rect.top * width + rect.left) * 4)
+    d9_result(mut regs, 0)
+}
+
+priv fn d9_texture_unlock(mut s: D3DState, id: u64, mut regs: [u64], memory: [u8], perms: [u8]) -> Result<u64, str> {
+    if (regs[2] & D9_MASK) != 0 || s.texture.locked != id {
+        return .Err("D3D9 texture UnlockRect called on an unlocked level")
+    }
+    let n = id - D9_TEXTURE_ID
+    let width = s.texture.slots[n].width
+    let size = s.texture.slots[n].pixels.len()
+    let .Some(base) = d9_pages(s, memory, perms, s.texture_heap, size, 3) else {
+        return .Err("D3D9 texture lock pages disappeared")
+    }
+    let rect = s.texture.rect
+    if !rect.read_only {
+        if rect.left == 0 && rect.right == width {
+            let offset = rect.top * width * 4
+            s.texture.slots[n].pixels.copy_from_slice(offset, memory, base + offset, (rect.bottom - rect.top) * width * 4)
+        } else {
+            for y in rect.top..rect.bottom {
+                let offset = (y * width + rect.left) * 4
+                s.texture.slots[n].pixels.copy_from_slice(offset, memory, base + offset, (rect.right - rect.left) * 4)
+            }
+        }
+        s.texture.slots[n].populated = true
+        s.texture.slots[n].saved = false
+    }
+    s.texture.locked = 0
+    d9_result(mut regs, 0)
+}
+
+priv fn d9_texture_call(mut s: D3DState, id: u64, slot: u64, mut regs: [u64], mut memory: [u8], perms: [u8], sp: u64) -> Result<u64, str> {
+    let n = id - D9_TEXTURE_ID
+    match slot {
+        3 => return d9_acquire(mut s, D9_DEVICE_ID, mut regs, mut memory, perms, regs[2]),
+        9 => {}, // PreLoad. Pixels already reside in managed host memory.
+        10 => return d9_result(mut regs, 3), // D3DRTYPE_TEXTURE
+        12 => return d9_result(mut regs, 0), // GetLOD
+        13 => return d9_result(mut regs, 1), // GetLevelCount
+        17 => { // GetLevelDesc
+            if (regs[2] & D9_MASK) != 0 { return .Err("D3D9 texture has one level") }
+            let .Some(at) = d9_span(s, memory, perms, regs[8], 32, 2) else {
+                return .Err("D3D9 GetLevelDesc needs a writable surface descriptor")
+            }
+            let t = s.texture.slots[n]
+            std.bytes.store_u32_le_slice(mut memory, at, t.format)
+            std.bytes.store_u32_le_slice(mut memory, at + 4, 1)
+            std.bytes.store_u32_le_slice(mut memory, at + 8, t.usage)
+            std.bytes.store_u32_le_slice(mut memory, at + 12, t.pool)
+            std.bytes.store_u64_le_slice(mut memory, at + 16, 0)
+            std.bytes.store_u32_le_slice(mut memory, at + 24, t.width.to_u32())
+            std.bytes.store_u32_le_slice(mut memory, at + 28, t.height.to_u32())
+        },
+        19 => return d9_texture_lock(mut s, id, mut regs, mut memory, perms, sp),
+        20 => return d9_texture_unlock(mut s, id, mut regs, memory, perms),
+        _ => return .Err("Unsupported IDirect3DTexture9 method slot $slot")
+    }
+    d9_result(mut regs, 0)
+}

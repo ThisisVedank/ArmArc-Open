@@ -1,0 +1,84 @@
+namespace runtime
+
+pub struct BlockOp {
+    pub pc: u64
+    pub target: u64
+    pub op: Op
+}
+
+pub struct Graph {
+    pub ops: Vec<BlockOp>
+    pub reason: str
+}
+
+priv fn rejected(pc: u64, reason: str) -> Graph {
+    Graph { ops: [], reason: "entry + $pc: $reason" }
+}
+
+// Only follow explicit branches and fallthroughs. Padding and embedded data
+// after an unconditional transfer must never become executable by accident.
+pub fn lift(code: [u8]) -> Graph {
+    let todo: Vec<u64> = [0]
+    let seen: Set<u64> = Set.new()
+    let targets: Set<u64> = Set.new()
+    let ops: Vec<BlockOp> = []
+    while !todo.is_empty() {
+        let pc = todo.pop() ?? 0
+        if !seen.insert(pc) { continue }
+        if ops.len() >= 16384 { return rejected(pc, "instruction limit exceeded") }
+        if pc >= code.len() { return rejected(pc, "outside entry section") }
+        let .Some(op) = decode(code, pc) else {
+            return rejected(pc, "unsupported or incomplete instruction, first byte ${code[pc]}")
+        }
+        let next = pc + op.size
+        let target: u64 = 0
+        if op.kind.starts_with("j") || op.kind == "call" {
+            let delta = op.imm.to_u64()
+            if delta < 2147483648 {
+                target = next + delta
+            } else {
+                let back = 4294967296 - delta
+                if back > next { return rejected(pc, "branch before entry") }
+                target = next - back
+            }
+            todo.push(target)
+            let _ = targets.insert(target)
+        }
+        if op.kind != "ret" && op.kind != "jmp" {
+            todo.push(next)
+        }
+        ops.push(BlockOp { pc, target, op: move op })
+    }
+    ops.sort_by { a, b => a.pc.cmp(b.pc) }
+    let end: u64 = 0
+    let flags = false
+    for item in ops {
+        if item.pc < end { return rejected(item.pc, "overlapping instructions") }
+        let kind = item.op.kind.clone()
+        if kind.starts_with("j") && kind != "jmp" {
+            if !flags || end != item.pc || targets.contains(item.pc) {
+                return rejected(item.pc, "conditional jump needs an adjacent CMP or TEST on every path")
+            }
+        }
+        flags = kind == "cmp" || kind == "test"
+        end = item.pc + item.op.size
+    }
+    Graph { ops: move ops, reason: "" }
+}
+
+test "ignore unreachable bytes and follow backward branches" {
+    let code: Vec<u8> = [235, 2, 15, 11, 235, 250]
+    let g = lift(code)
+    assert g.ops.len() == 2 && g.ops[1].target == 0
+}
+
+test "reject unsafe control flow or unsupported flags" {
+    let into_operand: Vec<u8> = [184, 195, 0, 0, 0, 235, 250]
+    let into_jcc: Vec<u8> = [57, 192, 116, 254, 195]
+    let before_entry: Vec<u8> = [235, 253]
+    let truncated: Vec<u8> = [144]
+    assert lift(into_operand).ops.is_empty()
+    assert lift(into_jcc).ops.is_empty()
+    assert lift(before_entry).ops.is_empty()
+    assert lift(truncated).ops.is_empty()
+}

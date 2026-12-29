@@ -1,0 +1,333 @@
+namespace library
+
+priv fn blocked(message: str) needs { Kit } {
+    notice("Could not update the library", message)
+}
+
+priv fn record_import(mut store: Store, mut state: Library, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !executable_path(path) {
+        return .Some("Choose a Windows .exe file with a valid path.")
+    }
+    if find_game(state, path) is .Some(i) {
+        select_game(mut state, i)
+        return .None
+    }
+    let next = preferences(state, .None)
+    next.games.push(path.clone())
+    if persist(mut store, next) is .Err(why) { return .Some(why.clone()) }
+    state.games.push(imported(path))
+    let index = state.games.len() - 1
+    select_game(mut state, index)
+    .None
+}
+
+priv fn add_game(mut store: Store, mut state: Library) needs { Kit, std.sys.Fs } {
+    let .Some(path) = choose_file() else { return }
+    if record_import(mut store, mut state, path) is .Some(why) { blocked(why) }
+}
+
+priv fn remove_game(mut store: Store, mut state: Library) needs { Kit, std.sys.Fs } {
+    if state.index < 2 { return }
+    let game = state.games[state.index]
+    if !alert(Dialog { header: "Remove ${game.title} from ArmArc?", body: "Your game files will stay on disk.",
+        first: "Cancel", second: "Remove" }) {
+        return
+    }
+    let next = preferences(state, .Some(state.index))
+    if persist(mut store, next) is .Err(why) {
+        blocked(why)
+        return
+    }
+    let target = state.index - 1
+    state = hydrate(state.root, next)
+    select_game(mut state, target)
+}
+
+// Return an owned alert so the validator can exercise the same AppKit
+// document view without displaying a modal window.
+priv fn report_dialog(title: str, body: str, can_export: bool) -> Obj needs { Kit } {
+    let box = Kit.new_obj(Kit.named(c"NSAlert"))
+    Kit.header(box, ns(title))
+    Kit.body(box, ns("Inspection checks the file without running it. Compatibility depends on the game."))
+    let _ = Kit.alert_button(box, ns("Done"))
+    let _ = Kit.alert_button(box, ns("Show in Finder"))
+    if can_export {
+        let _ = Kit.alert_button(box, ns("Export Mac app…"))
+        let _ = Kit.alert_button(box, ns("Game settings…"))
+    }
+    let frame = Rect { x: 0.0, y: 0.0, width: 540.0, height: 300.0 }
+    let scroll = Kit.init_view(Kit.alloc(Kit.named(c"NSScrollView")), frame)
+    defer Kit.release(scroll)
+    let text = Kit.init_view(Kit.alloc(Kit.named(c"NSTextView")), frame)
+    defer Kit.release(text)
+    Kit.scroll_y(scroll, true)
+    Kit.rich(text, false)
+    Kit.editable(text, false)
+    Kit.selectable(text, true)
+    Kit.resize_y(text, true)
+    Kit.resize_x(text, false)
+    Kit.text_wrap(Kit.text_container(text), true)
+    Kit.font(text, Kit.mono_font(Kit.named(c"NSFont"), 12.0, 0.0))
+    Kit.padding(text, Point { x: 10.0, y: 10.0 })
+    Kit.set_text(text, ns(body))
+    Kit.document(scroll, text)
+    Kit.accessory(box, scroll)
+    box
+}
+
+priv fn reveal_file(path: str) needs { Kit } {
+    let workspace = Kit.workspace(Kit.named(c"NSWorkspace"))
+    let url = Kit.url(Kit.named(c"NSURL"), ns(path))
+    Kit.reveal(workspace, Kit.array(Kit.named(c"NSArray"), url))
+}
+
+priv fn report(state: Library, inspection: str) -> str {
+    let path = state.games[state.index].path
+    let native = short(state.native.detail, 4096)
+    let wine = short(state.wine.detail, 4096)
+    let initial = if state.games[state.index].spatial { "MetalFX 2×" } else { "Nearest" }
+    let details = "$path\n\nNative display · $initial\nWhile playing, ⌘1 selects nearest and ⌘2 selects MetalFX 2×."
+    if prior_failure(state) {
+        details.push("\n\nThis game previously stopped on an unsupported operation in this native engine. You can select Native ARM64 to try again.")
+    }
+    details.push("\n\nNative ARM64\n$native\n\nWine\n$wine\n\nExecutable\n${short(inspection, 4096)}")
+    if !state.last.is_empty() { details.push("\n\nLast launch\n${state.last}") }
+    details
+}
+
+priv fn game_info(session: Session, mut store: Store, mut state: Library, mut screen: Screen) -> bool
+    needs { Kit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let game = state.games[state.index]
+    let cmd = std.sys.command(std.path.join(state.root, "bin/armarc"))
+    cmd.cwd = state.root.clone()
+    cmd.env = .Some(child_env(.Native, false, false))
+    cmd.args = ["inspect", game.path.clone()]
+    cmd.timeout_ns = 20000000000
+    let result = run_job(session, cmd, .Inspect)
+    if result.quit { return false }
+    let report_text = report(state, result.check.detail)
+    let deps = engine_command(state.root, .Wine)
+    deps.args = ["dependencies", game.path.clone()]
+    deps.env = .Some(child_env(.Wine, false, false))
+    deps.timeout_ns = 10000000000
+    let modules = run_job(session, deps, .Inspect)
+    if modules.quit { return false }
+    if modules.check.ok { report_text.push("\n\nDirect dependencies\n${modules.check.detail}") }
+    let box = report_dialog(game.title, report_text, state.native.ok)
+    defer Kit.release(box)
+    let choice = Kit.modal(box)
+    if choice == 1001 { reveal_file(game.path) }
+    if choice == 1002 && state.native.ok { return export_game(session, mut state, mut screen) }
+    if choice == 1003 && state.native.ok { edit_settings(mut store, mut state) }
+    true
+}
+
+priv fn check_route(session: Session, state: Library, route: Route) -> Job needs { Kit, std.sys.Process, std.sys.Env } {
+    if state.inspected.is_empty() { return failed("Could not read the selected executable.") }
+    let cmd = preflight(state, route)
+    if (route == .Native && state.engine.is_empty()) || (route == .Wine && state.helper.is_empty()) {
+        return failed("Missing or unreadable engine at ${cmd.program}.")
+    }
+    let env = child_env(route, false, false)
+    env.push("ARMARC_EXPECTED_SHA256=${state.inspected}")
+    cmd.env = .Some(move env)
+    run_job(session, cmd, .Inspect)
+}
+
+priv fn check_game(session: Session, mut state: Library) -> bool needs { Kit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    state.phase = .Checking
+    let start = Kit.clock_ns(8) // Darwin CLOCK_UPTIME_RAW
+    state.inspected = current_digest(state.games[state.index].path)
+    state.heroic = if state.index >= 2 && !state.inspected.is_empty() { heroic_target(state.games[state.index].path) } else { .None }
+    state.manual = if state.index >= 2 && !state.inspected.is_empty() { discover_manual(state.games[state.index].path) } else { .None }
+    state.engine = current_digest(engine_command(state.root, .Native).program)
+    state.helper = current_digest(engine_command(state.root, .Wine).program)
+    let native = check_route(session, state, .Native)
+    if native.quit { return false }
+    let wine = check_route(session, state, .Wine)
+    if wine.quit { return false }
+    if wine.check.ok && state.index >= 2 { state.loader = loader_fingerprint(wine.check.detail) }
+    checked(mut state, move native.check, move wine.check)
+    let finish = Kit.clock_ns(8)
+    state.check_ms = if finish > start { (finish - start) / 1000000 } else { 0 }
+    true
+}
+
+priv fn launch_dialog(state: Library) -> Dialog {
+    let game = state.games[state.index]
+    let backend = if state.route == .Native { "native ARM64" } else { "Wine" }
+    let recovery = prior_failure(state)
+    let message = "Only run games you trust. The game can access files on this Mac."
+    if recovery {
+        if state.route == .Wine {
+            message.push(" The native engine could not complete a game operation. Wine starts a new session. Unsaved progress will be lost.")
+        } else { message.push(" This version failed during native play. It may stop again.") }
+    }
+    if state.route == .Wine { message.push(" Wine uses its own prefix for this game.") }
+    message.push("\n\n${display_path(game.path)}")
+    if state.route == .Native && !game.options.assets.is_empty() {
+        message.push("\n\nThis game can read all files here, including hidden files and subfolders.\n${display_path(game.options.assets)}")
+    }
+    let button = if recovery && state.route == .Wine { "Start with Wine" } else { "Play" }
+    Dialog { header: "Play ${game.title} with $backend?", body: move message, first: "Cancel", second: move button }
+}
+
+priv fn confirm_launch(state: Library) -> bool needs { Kit } {
+    if state.index < 2 && state.route == .Native && state.games[state.index].options.assets.is_empty()
+        && !prior_failure(state) { return true }
+    alert(launch_dialog(state))
+}
+
+priv fn redraw(session: Session, mut screen: Screen, state: Library) needs { Kit } {
+    let next = draw_window(session.window, state)
+    Kit.remove(screen.root)
+    screen = move next
+    Kit.update(session.app)
+}
+
+@derive(Copy, Eq)
+priv enum PlayResult { Done, Quit, OfferWine }
+
+priv fn play_once(session: Session, mut store: Store, mut state: Library, mut screen: Screen) -> PlayResult
+    needs { Kit, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    let .Some(command) = launch_command(state) else { return .Done }
+    if !confirm_launch(state) { return .Done }
+    // The selection can change on disk while the user reads the dialog.
+    // Never transfer confirmation to a replacement or a different route.
+    state.phase = .Checking
+    redraw(session, mut screen, state)
+    if !checked_inputs(state) {
+        if !check_game(session, mut state) { return .Quit }
+        state.last = "The game or engine changed or became unavailable. ArmArc checked both routes again. Review the result before pressing Play."
+        if !session.hidden { notice("Launch canceled", state.last) }
+        return .Done
+    }
+    if state.route == .Wine {
+        // Wine lives outside the app and can disappear independently of
+        // the compatibility helper, including after an earlier status check.
+        let wine = check_route(session, state, .Wine)
+        if wine.quit { return .Quit }
+        if state.index >= 2 { state.loader = loader_fingerprint(wine.check.detail) }
+        state.wine = move wine.check
+        if !state.wine.ok {
+            state.phase = .Ready
+            state.last = "Wine is unavailable. ${state.wine.detail}"
+            if !session.hidden { notice("Launch canceled", short(state.last, 850)) }
+            return .Done
+        }
+    }
+    let env = play_env(state)
+    let token = if state.route == .Native { launch_token() } else { "" }
+    if !token.is_empty() { env.push("ARMARC_LAUNCH_TOKEN=$token") }
+    command.env = .Some(move env)
+    if session.hidden { command.timeout_ns = 30000000000 }
+    state.phase = .Playing
+    redraw(session, mut screen, state)
+    let result = run_child(session, command, .Play, token)
+    if result.quit { return .Quit }
+    state.phase = .Ready
+    state.last = result.check.detail.clone()
+    if state.route == .Native && (result.incompatible || result.check.ok) {
+        if update_failure(mut store, mut state, result.incompatible) is .Some(reason) {
+            state.last.push("\nCould not save the compatibility result. $reason")
+            if !session.hidden { blocked(reason) }
+        }
+    }
+    if result.check.ok { return .Done }
+    let inspected = state.inspected.clone()
+    let engine = state.engine.clone()
+    if !check_game(session, mut state) { return .Quit }
+    if result.incompatible && state.inspected == inspected && state.engine == engine
+        && state.route == .Wine && ready(state) {
+        return .OfferWine
+    }
+    if !session.hidden {
+        notice("${state.games[state.index].title} exited with an error",
+            "${short(state.last, 850)}\n\nOpen game details for recent output.")
+    }
+    .Done
+}
+
+priv fn play(session: Session, mut store: Store, mut state: Library, mut screen: Screen) -> bool
+    needs { Kit, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    let first = play_once(session, mut store, mut state, mut screen)
+    if first != .OfferWine || session.hidden { return first != .Quit }
+    // The first guest has exited. The second call shows a fresh confirmation
+    // with Cancel as the default, then repeats the complete launch checks.
+    redraw(session, mut screen, state)
+    play_once(session, mut store, mut state, mut screen) != .Quit
+}
+
+priv fn interact(session: Session, mut store: Store, mut state: Library, mut screen: Screen, action: Action)
+    -> bool needs { Kit, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    if action == .Quit { return false }
+    if state.phase != .Ready { return true }
+    if action == .Steam || state.steam.open {
+        if !steam_interact(session, mut store, mut state, action) { return false }
+        redraw(session, mut screen, state)
+        return true
+    }
+    if state.benchmark.open {
+        // The benchmark replaces the detail pane. Return can only run the
+        // fixed suite while this pane is open, even with an import selected.
+        match action {
+            .Back | .Benchmark => {
+                state.benchmark.open = false
+                state.steam.open = state.return_to_steam
+            }
+            .Play | .RunBenchmark => {
+                if !run_benchmark(session, mut state, mut screen) { return false }
+            }
+            .Details if state.benchmark.phase == .Failed => notice("Benchmark stopped", state.benchmark.error)
+            .Add => {
+                let .Some(path) = choose_file() else { return true }
+                if record_import(mut store, mut state, path) is .Some(why) { blocked(why) }
+                else { state.benchmark.open = false }
+            }
+            .Next | .Previous | .Pick(_) => {
+                state.benchmark.open = false
+                if next_selection(state, action) is .Some(index) { select_game(mut state, index) }
+            }
+            _ => return true
+        }
+        if !state.benchmark.open { state.return_to_steam = false }
+        redraw(session, mut screen, state)
+        return true
+    }
+    if next_selection(state, action) is .Some(index) {
+        select_game(mut state, index)
+    } else {
+        match action {
+            .Add => add_game(mut store, mut state)
+            .Benchmark => { state.benchmark.open = true; state.return_to_steam = false }
+            .Rate => rate_game(mut store, mut state)
+            .LinkApp if state.index >= 2 => {
+                let path = if state.games[state.index].linked.is_empty() {
+                    let .Some(selected) = steam_picker(true) else { return true }
+                    selected.clone()
+                } else { "" }
+                if link_game_app(mut store, mut state, path) is .Some(reason) { blocked(reason) }
+            }
+            .OpenHeroic => { if !open_heroic(session, mut state) { return false } }
+            .OpenOneClick => { if !open_manual(session, mut state) { return false } }
+            .OpenApp => { if !open_linked(session, state) { return false } }
+            .Remove => remove_game(mut store, mut state)
+            .Spatial => {
+                if toggle_spatial(mut store, mut state) is .Some(reason) { blocked(reason) }
+            }
+            .Details => {
+                // Ignore subsequent clicks while loading the report. A stale
+                // Play click must never be delivered after the dialog closes.
+                state.phase = .Checking
+                redraw(session, mut screen, state)
+                if !game_info(session, mut store, mut state, mut screen) { return false }
+                state.phase = .Ready
+            }
+            .Select(engine) => state.route = engine
+            .Play => { if !play(session, mut store, mut state, mut screen) { return false } }
+            _ => return true
+        }
+    }
+    redraw(session, mut screen, state)
+    true
+}

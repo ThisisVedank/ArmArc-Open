@@ -1,0 +1,184 @@
+namespace metal
+
+priv const COPY_BYTES: u64 = 4 * 1024 * 1024
+priv const SAMPLES: u64 = 8
+priv const SHARED: u64 = 0
+priv const COMPLETED: u64 = 4
+
+// Handles borrow Objective-C objects. The caller releases Create/new results.
+// The autorelease pool keeps command buffers, encoders and the device name alive.
+@repr(transparent)
+@derive(Copy)
+priv struct Object { priv raw: u64 }
+
+priv extern service Metal {
+    fn push_pool() -> Object = "objc_autoreleasePoolPush"
+    fn pop_pool(pool: Object) = "objc_autoreleasePoolPop"
+    fn release(obj: Object) = "objc_release"
+    fn default_device() -> Option<Object> = "MTLCreateSystemDefaultDevice"
+    @objc("name") fn name(device: Object) -> Option<Object>
+    @objc("UTF8String") fn utf8(name: Object) -> Option<std.ffi.CStr>
+    @objc("newCommandQueue") fn new_queue(device: Object) -> Option<Object>
+    @objc("newBufferWithBytes:length:options:")
+    fn source(device: Object, @ptr bytes: [u8], length: u64, options: u64) -> Option<Object>
+    @objc("newBufferWithLength:options:")
+    fn destination(device: Object, length: u64, options: u64) -> Option<Object>
+    @objc("contents") fn contents(buffer: Object) -> Option<std.ffi.Ptr<u8>>
+    @objc("commandBuffer") fn command_buffer(queue: Object) -> Option<Object>
+    @objc("blitCommandEncoder") fn blit_encoder(command: Object) -> Option<Object>
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
+    fn copy(encoder: Object, src: Object, src_offset: u64, dst: Object, dst_offset: u64, size: u64)
+    @objc("endEncoding") fn end_encoding(encoder: Object)
+    @objc("commit") fn commit(command: Object)
+    @objc("waitUntilCompleted") fn wait(command: Object)
+    @objc("status") fn status(command: Object) -> u64
+    @objc("GPUStartTime") fn gpu_start(command: Object) -> f64
+    @objc("GPUEndTime") fn gpu_end(command: Object) -> f64
+    fn compare(actual: std.ffi.Ptr<u8>, @ptr expected: [u8], size: u64) -> i32 = "memcmp"
+}
+
+@derive(Show)
+priv struct ProbeError { step: str }
+
+@derive(Copy)
+priv struct Timing {
+    host_ns: u64
+    gpu_ns: Option<u64>
+}
+
+priv struct Report {
+    device: str
+    elapsed: Timing
+}
+
+priv fn gpu_duration(start: f64, end: f64) -> Option<u64> {
+    if start > 0.0 && end > start {
+        .Some(((end - start) * 1000000000.0).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn verify(dst: Object, expected: [u8]) needs { Metal } fails { ProbeError } {
+    let .Some(actual) = Metal.contents(dst) else { fail ProbeError { step: "destination contents" } }
+    if Metal.compare(actual, expected, expected.len()) != 0 {
+        fail ProbeError { step: "destination data mismatch" }
+    }
+}
+
+priv fn blit(queue: Object, src: Object, dst: Object, expected: [u8]) -> Timing
+    needs { Metal } fails { ProbeError } {
+    let .Some(cmd) = Metal.command_buffer(queue) else { fail ProbeError { step: "commandBuffer" } }
+    let .Some(encoder) = Metal.blit_encoder(cmd) else { fail ProbeError { step: "blitCommandEncoder" } }
+    Metal.copy(encoder, src, 0, dst, 0, expected.len())
+    Metal.end_encoding(encoder)
+
+    let start = std.perf.now_ns()
+    Metal.commit(cmd)
+    Metal.wait(cmd)
+    let host_ns = std.perf.now_ns() - start
+    let status = Metal.status(cmd)
+    if status != COMPLETED { fail ProbeError { step: "command buffer status $status" } }
+
+    verify(dst, expected)?
+    Timing { host_ns, gpu_ns: gpu_duration(Metal.gpu_start(cmd), Metal.gpu_end(cmd)) }
+}
+
+priv fn pattern(seed: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(COPY_BYTES)
+    for i in 0..COPY_BYTES {
+        data.push(((i * 31 + i / 256 + i / 65536 + seed) % 256).to_u8())
+    }
+    data
+}
+
+priv fn measure(device: Object, queue: Object) -> Timing needs { Metal } fails { ProbeError } {
+    // Every byte changes between submissions, so stale data fails verification.
+    let a = pattern(17)
+    let b = pattern(145)
+    let .Some(first) = Metal.source(device, a, a.len(), SHARED) else {
+        fail ProbeError { step: "first source allocation" }
+    }
+    defer Metal.release(first)
+    let .Some(second) = Metal.source(device, b, b.len(), SHARED) else {
+        fail ProbeError { step: "second source allocation" }
+    }
+    defer Metal.release(second)
+    let .Some(dst) = Metal.destination(device, COPY_BYTES, SHARED) else {
+        fail ProbeError { step: "destination allocation" }
+    }
+    defer Metal.release(dst)
+
+    let _ = blit(queue, first, dst, a)?
+    let host_ns: u64 = 0
+    let gpu_ns: Option<u64> = .Some(0)
+    for i in 0..SAMPLES {
+        let t = if i % 2 == 0 { blit(queue, second, dst, b)? } else { blit(queue, first, dst, a)? }
+        host_ns += t.host_ns
+        if gpu_ns is .Some(total) {
+            gpu_ns = t.gpu_ns.map { move ns => total + ns }
+        }
+    }
+    Timing { host_ns, gpu_ns }
+}
+
+priv fn probe() -> Report needs { Metal } fails { ProbeError } {
+    let pool = Metal.push_pool()
+    defer Metal.pop_pool(pool)
+    let .Some(device) = Metal.default_device() else { fail ProbeError { step: "no default Metal device" } }
+    defer Metal.release(device)
+    let .Some(queue) = Metal.new_queue(device) else { fail ProbeError { step: "newCommandQueue" } }
+    defer Metal.release(queue)
+    let .Some(name) = Metal.name(device) else { fail ProbeError { step: "name" } }
+    let .Some(utf8) = Metal.utf8(name) else { fail ProbeError { step: "UTF8String" } }
+    let label = utf8.to_str() catch {
+        std.Malformed { .. } => fail ProbeError { step: "invalid UTF-8 device name" }
+    }
+    Report { device: label, elapsed: measure(device, queue)? }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Metal } {
+        let report = probe() catch { ProbeError { step } => {
+            std.sys.Stdio.eprintln("Metal probe failed at $step")
+            return 1
+        } }
+        let gpu = if report.elapsed.gpu_ns is .Some(ns) { "$ns" } else { "unavailable" }
+        std.sys.Stdio.write_out("device=\"${report.device}\" queue=ok blit=verified\n")?
+        std.sys.Stdio.write_out("bytes_per_copy=$COPY_BYTES samples=$SAMPLES commit_wait_total_ns=${report.elapsed.host_ns} gpu_total_ns=$gpu\n")?
+        0
+    }
+}
+
+test "create a Metal queue and verify shared buffer copies" {
+    provide { Metal } {
+        let report = probe()?
+        assert !report.device.is_empty()
+        assert report.elapsed.host_ns > 0
+    }
+}
+
+test "only report valid GPU intervals" {
+    assert gpu_duration(0.0, 1.0).is_none()
+    assert gpu_duration(1.0, 1.0).is_none()
+    assert gpu_duration(2.0, 1.0).is_none()
+    assert gpu_duration(1.0, 1.5) == .Some(500000000)
+}
+
+test "verification catches a mismatch in the last byte" {
+    provide { Metal } {
+        let pool = Metal.push_pool()
+        defer Metal.pop_pool(pool)
+        let .Some(device) = Metal.default_device() else { fail ProbeError { step: "no default Metal device" } }
+        defer Metal.release(device)
+        let expected: Vec<u8> = [1, 2, 3, 4]
+        let .Some(buffer) = Metal.source(device, expected, expected.len(), SHARED) else {
+            fail ProbeError { step: "test buffer allocation" }
+        }
+        defer Metal.release(buffer)
+        verify(buffer, expected)?
+        expected[3] = 5
+        let result = try verify(buffer, expected)
+        assert result.is_err()
+    }
+}

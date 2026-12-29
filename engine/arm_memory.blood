@@ -1,0 +1,117 @@
+namespace engine
+
+// The dispatcher's x19..x28 survive every operation. The guest register
+// file and bytes have separate bases and are never addressable by the guest
+// as native pointers. Use x8 as the only effective address scratch.
+priv fn ax_const(mut s: str, r: u64, value: u64) {
+    if value == 0 { s.push("    mov x$r, xzr\n")
+        return }
+    let negative = value >> 48 == 65535
+    let bits = if negative { ~value } else { value }
+    let first = true
+    for shift in [0u64, 16, 32, 48] {
+        let half = (bits >> shift) & 65535
+        if half == 0 { continue }
+        if first {
+            let kind = if negative { "movn" } else { "movz" }
+            s.push("    $kind x$r, #$half, lsl #$shift\n")
+            first = false
+        } else {
+            let chunk = (value >> shift) & 65535
+            s.push("    movk x$r, #$chunk, lsl #$shift\n")
+        }
+    }
+    if first { s.push("    movn x$r, #0\n") }
+}
+
+priv fn ax_offset(mut s: str, reg: u64, value: u64) {
+    if value == 0 { return }
+    if value <= 4095 {
+        s.push("    add x$reg, x$reg, #$value\n")
+        return
+    }
+    let n = 0u64.wrapping_sub(value)
+    if n <= 4095 {
+        s.push("    sub x$reg, x$reg, #$n\n")
+        return
+    }
+    ax_const(mut s, 10, value)
+    s.push("    add x$reg, x$reg, x10\n")
+}
+
+// For POP [rsp+disp], compute the destination after advancing the guest
+// stack pointer, without committing the change in case the store faults.
+priv fn ax_address(mut s: str, arg: XArg, next: u64, advance: u64, live: bool) {
+    let disp = arg.value
+    if arg.reg == 4 { disp = disp.wrapping_add(advance) }
+    if arg.reg < 16 {
+        ax_get(mut s, 8, 8, arg.reg * 8, live)
+        ax_offset(mut s, 8, disp)
+    } else {
+        let addr = if arg.reg == 17 { next.wrapping_add(disp) } else { disp }
+        ax_const(mut s, 8, addr)
+    }
+    if arg.index < 16 {
+        let shift: u64 = match arg.scale { 1 => 0, 2 => 1, 4 => 2, _ => 3 }
+        let pin = if live { ax_pin(arg.index) } else { 0 }
+        if pin != 0 { s.push("    add x8, x8, x$pin, lsl #$shift\n") }
+        else { s.push("    ldr x9, [x19, #${arg.index * 8}]\n    add x8, x8, x9, lsl #$shift\n") }
+    }
+}
+
+priv fn ax_load(mut s: str, reg: u64, width: u64, base: u64, offset: u64) {
+    let op = match width { 1 => "ldrb w", 2 => "ldrh w", 4 => "ldr w", _ => "ldr x" }
+    s.push("    $op$reg, [x$base, #$offset]\n")
+}
+
+priv fn ax_store(mut s: str, reg: u64, width: u64, base: u64, offset: u64) {
+    let op = match width { 1 => "strb w", 2 => "strh w", 4 => "str w", _ => "str x" }
+    s.push("    $op$reg, [x$base, #$offset]\n")
+}
+
+priv fn ax_read(mut s: str, arg: XArg, reg: u64, next: u64, access: u64, live: bool) {
+    match arg.tag {
+        1 => ax_get(mut s, reg, arg.width, arg.reg * 8, live),
+        2 => {
+            let value = if arg.width == 8 { arg.value } else { arg.value & ((1u64 << (8 * arg.width)) - 1) }
+            ax_const(mut s, reg, value)
+        },
+        3 => {
+            ax_address(mut s, arg, next, 0, live)
+            s.push("    bl Lcheck${access}_${arg.width}\n")
+            ax_load(mut s, reg, arg.width, 8, 0)
+        },
+        4 => ax_get(mut s, reg, 1, arg.reg * 8 + 1, live),
+        _ => {}
+    }
+}
+
+// The resolver leaves a checked pointer in x8 for read-modify-write.
+// A dword register write clears the upper 32 bits. Other partial writes
+// preserve the surrounding bytes in the little-endian register file.
+priv fn ax_write(mut s: str, arg: XArg, reg: u64, live: bool) {
+    if arg.tag == 3 {
+        ax_store(mut s, reg, arg.width, 8, 0)
+    } else if arg.tag == 4 {
+        ax_put(mut s, reg, 1, arg.reg * 8 + 1, live)
+    } else { ax_put(mut s, reg, arg.width, arg.reg * 8, live) }
+}
+
+// x22 is the base address and x23 the memory length. Subtraction modulo
+// 2^64 rejects addresses below the base. size <= 16 so checking both
+// endpoints also checks every page covered by an unaligned access.
+priv fn ax_resolvers(mut s: str) {
+    for mode in [1u64, 2, 3] {
+        for width in [1u64, 2, 4, 8, 16] {
+            s.push("Lcheck${mode}_$width:\n    sub x9, x8, x22\n    subs x10, x23, #$width\n    b.lo Lbadmem\n")
+            s.push("    cmp x9, x10\n    b.hi Lbadmem\n    lsr x10, x9, #12\n    ldrb w4, [x21, x10]\n")
+            if width > 1 {
+                s.push("    add x5, x9, #${width - 1}\n    lsr x5, x5, #12\n")
+                s.push("    ldrb w5, [x21, x5]\n    and w4, w4, w5\n")
+            }
+            if mode == 1 || mode == 3 { s.push("    tbz w4, #0, Lbadmem\n") }
+            if mode == 2 || mode == 3 { s.push("    tbz w4, #1, Lbadmem\n") }
+            s.push("    add x8, x20, x9\n    ret\n")
+        }
+    }
+}

@@ -1,0 +1,340 @@
+namespace engine
+
+priv const AT_BASE: u64 = 0x140000000
+priv const AT_STACK: u64 = 0x14008
+priv const AT_HEADER: u64 = 0x2100
+priv const AT_DATA: u64 = 0x4000
+priv const AT_FORMAT: u64 = 0x1100
+priv const AT_HANDLE: u64 = 0x1140
+priv const AT_POS: u64 = 0x1200
+
+priv struct WaveTest {
+    audio: AudioState = AudioState {}
+    regs: Vec<u64>
+    memory: Vec<u8>
+    perms: Vec<u8>
+    now: u64 = 0
+}
+
+priv fn at_format(mut t: WaveTest, channels: u64, bits: u64, rate: u64) {
+    let frame = channels * bits / 8
+    win_put32(mut t.memory, AT_FORMAT, 1 + channels * 65536)
+    win_put32(mut t.memory, AT_FORMAT + 4, rate)
+    win_put32(mut t.memory, AT_FORMAT + 8, frame * rate)
+    win_put32(mut t.memory, AT_FORMAT + 12, frame + bits * 65536)
+}
+
+priv fn at_fixture() -> WaveTest {
+    let t = WaveTest {
+        regs: Vec.filled(XSTATE, 0),
+        memory: Vec.filled(0x18000, 0),
+        perms: Vec.filled(24, 3)
+    }
+    t.perms[0] = 0
+    t.regs[XBASE] = AT_BASE
+    t.regs[4] = AT_BASE + AT_STACK
+    at_format(mut t, 2, 16, 48000)
+    win_put64(mut t.memory, AT_HEADER, AT_BASE + AT_DATA)
+    win_put32(mut t.memory, AT_HEADER + 8, 1920)
+    win_put64(mut t.memory, AT_HEADER + 16, 0xfeedface12345678)
+    t
+}
+
+priv fn at_dispatch(mut t: WaveTest, name: str) -> Result<u64, str> needs { AudioKit } {
+    audio_call(mut t.audio, name, mut t.regs, mut t.memory, t.perms, t.now)
+}
+
+priv fn at_poll(mut t: WaveTest, ns: u64) -> Result<u64, str> needs { AudioKit } {
+    t.now = ns
+    audio_poll(mut t.audio, mut t.memory, t.perms, t.now)
+}
+
+priv fn at_call(mut t: WaveTest, name: str) -> u64 needs { AudioKit } {
+    assert at_dispatch(mut t, name) == .Ok(0)
+    t.regs[0]
+}
+
+priv fn at_open(mut t: WaveTest, flags: u64) -> u64 needs { AudioKit } {
+    t.regs[1] = if (flags & 1) != 0 { 0 } else { AT_BASE + AT_HANDLE }
+    t.regs[2] = std.u64.MAX
+    t.regs[8] = AT_BASE + AT_FORMAT
+    win_put64(mut t.memory, AT_STACK + 48, flags)
+    let status = at_call(mut t, "waveOutOpen")
+    t.regs[1] = std.bytes.load_u64_le(t.memory, AT_HANDLE)
+    t.regs[2] = AT_BASE + AT_HEADER
+    t.regs[8] = 48
+    status
+}
+
+priv fn at_flags(t: WaveTest, header: u64) -> u32 {
+    std.bytes.load_u32_le(t.memory, header + 24)
+}
+
+priv fn at_position(mut t: WaveTest, kind: u32) -> u32 needs { AudioKit } {
+    t.regs[2] = AT_BASE + AT_POS
+    t.regs[8] = 12
+    win_put32(mut t.memory, AT_POS, kind.to_u64())
+    assert at_call(mut t, "waveOutGetPosition") == 0
+    let result_kind = if kind == 4 || kind == 2 { kind } else { 1 }
+    assert std.bytes.load_u32_le(t.memory, AT_POS) == result_kind
+    t.regs[2] = AT_BASE + AT_HEADER
+    t.regs[8] = 48
+    std.bytes.load_u32_le(t.memory, AT_POS + 4)
+}
+
+test "waveOut queries validate the entire PCM format without opening an audio device" {
+    provide { AudioKit } {
+        let t = at_fixture()
+        assert audio_supported("winmm.dll", "waveOutOpen")
+        assert !audio_supported("user32.dll", "waveOutOpen")
+        assert !audio_supported("winmm.dll", "timeGetTime")
+        assert !audio_supported("winmm.dll", "waveInOpen")
+        assert at_dispatch(mut t, "waveOutSetVolume").is_err()
+        assert at_call(mut t, "waveOutGetNumDevs") == 1
+        assert at_open(mut t, 1) == 0 && t.audio.device.is_none() && t.audio.handle == 0
+        assert std.bytes.load_u64_le(t.memory, AT_HANDLE) == 0
+        for channels in [1u64, 2] {
+            for bits in [8u64, 16] {
+                for rate in [8000u64, 11025, 44100, 48000, 96000] {
+                    at_format(mut t, channels, bits, rate)
+                    assert at_open(mut t, 1) == 0
+                }
+            }
+        }
+        for rate in [0u64, 7999, 96001, 0xffffffff] {
+            at_format(mut t, 2, 16, rate)
+            assert at_open(mut t, 1) == 32
+        }
+        at_format(mut t, 3, 16, 44100)
+        assert at_open(mut t, 1) == 32
+        at_format(mut t, 1, 24, 22050)
+        assert at_open(mut t, 1) == 32
+        for off in [0u64, 8, 12] {
+            at_format(mut t, 2, 16, 48000)
+            t.memory[AT_FORMAT + off] += 1
+            assert at_open(mut t, 1) == 32
+        }
+        at_format(mut t, 2, 16, 48000)
+        for callback in [0x10000u64, 0x20000, 0x30000, 0x50000, 0x70000] {
+            assert at_open(mut t, callback) == 8
+        }
+        assert at_open(mut t, 0x80000000) == 10
+        t.regs[2] = 1
+        assert at_call(mut t, "waveOutOpen") == 2
+        assert at_open(mut t, 8) == 0
+        assert t.audio.device.is_none() && t.audio.handle != 0
+        assert at_open(mut t, 1) == 0
+        assert at_open(mut t, 0) == 4
+        let old = t.audio.handle
+        assert at_call(mut t, "waveOutClose") == 0
+        assert at_call(mut t, "waveOutClose") == 5
+        assert at_open(mut t, 0) == 0 && t.audio.handle != old
+        t.regs[1] = old
+        assert at_call(mut t, "waveOutReset") == 5
+    }
+}
+
+test "waveOut marks headers done at exact frame boundaries and permits resubmission" {
+    provide { AudioKit } {
+        let t = at_fixture()
+        assert at_open(mut t, 0) == 0
+        win_put32(mut t.memory, AT_HEADER + 24, 2)
+        assert at_call(mut t, "waveOutWrite") == 34
+        assert at_call(mut t, "waveOutUnprepareHeader") == 0
+        assert at_call(mut t, "waveOutPrepareHeader") == 0
+        assert at_call(mut t, "waveOutPrepareHeader") == 0
+        assert at_flags(t, AT_HEADER) == 2
+        assert at_call(mut t, "waveOutWrite") == 0
+        assert at_flags(t, AT_HEADER) == 18
+        assert at_call(mut t, "waveOutWrite") == 33
+        assert at_call(mut t, "waveOutUnprepareHeader") == 33
+        assert at_call(mut t, "waveOutClose") == 33
+        assert at_poll(mut t, 9999999) == .Ok(0)
+        assert at_position(mut t, 2) == 479 && at_position(mut t, 4) == 1916
+        assert at_position(mut t, 1) == 9 && at_position(mut t, 8) == 9
+        assert at_flags(t, AT_HEADER) == 18
+        assert at_poll(mut t, 10000000) == .Ok(0)
+        assert at_flags(t, AT_HEADER) == 3
+        assert std.bytes.load_u64_le(t.memory, AT_HEADER + 16) == 0xfeedface12345678
+        assert at_poll(mut t, 9900000000) == .Ok(0)
+        assert at_position(mut t, 2) == 480
+        win_put32(mut t.memory, AT_HEADER + 8, 960)
+        assert at_call(mut t, "waveOutWrite") == 0
+        assert at_poll(mut t, 9904999999) == .Ok(0)
+        assert at_flags(t, AT_HEADER) == 18
+        assert at_poll(mut t, 9905000000) == .Ok(0)
+        assert at_position(mut t, 2) == 720
+        assert at_flags(t, AT_HEADER) == 3
+        assert at_call(mut t, "waveOutUnprepareHeader") == 0
+        assert at_flags(t, AT_HEADER) == 1 && t.audio.headers.is_empty()
+        assert at_call(mut t, "waveOutClose") == 0
+    }
+}
+
+test "waveOut pauses a queued stream and resumes with no elapsed pause time" {
+    provide { AudioKit } {
+        let t = at_fixture()
+        assert at_open(mut t, 0) == 0
+        assert at_call(mut t, "waveOutPause") == 0
+        assert at_call(mut t, "waveOutPrepareHeader") == 0
+        assert at_call(mut t, "waveOutWrite") == 0
+        assert at_poll(mut t, 50000000) == .Ok(0)
+        assert at_position(mut t, 2) == 0
+        assert at_call(mut t, "waveOutRestart") == 0
+        assert at_poll(mut t, 55000000) == .Ok(0)
+        assert at_position(mut t, 2) == 240
+        assert at_call(mut t, "waveOutPause") == 0
+        assert at_call(mut t, "waveOutPause") == 0
+        assert at_poll(mut t, 2000000000) == .Ok(0)
+        assert at_position(mut t, 2) == 240
+        assert at_call(mut t, "waveOutRestart") == 0
+        assert at_call(mut t, "waveOutRestart") == 0
+        assert at_poll(mut t, 2005000000) == .Ok(0)
+        assert at_position(mut t, 2) == 480 && at_flags(t, AT_HEADER) == 3
+        assert at_call(mut t, "waveOutWrite") == 0
+        assert at_poll(mut t, std.u64.MAX) == .Ok(0)
+        assert at_position(mut t, 2) == 960
+    }
+}
+
+test "waveOut checks cross-page pointers, stale data regions and every stack word" {
+    provide { AudioKit } {
+        let t = at_fixture()
+        t.regs[8] = AT_BASE + AT_FORMAT
+        t.regs[1] = AT_BASE + AT_HANDLE
+        t.regs[4] = AT_BASE + 0x17fe0
+        assert at_dispatch(mut t, "waveOutOpen").is_err()
+        t.regs[4] = AT_BASE + AT_STACK
+        t.regs[1] = AT_BASE + 0x2ffc
+        t.perms[3] = 1
+        assert at_dispatch(mut t, "waveOutOpen").is_err() && t.audio.handle == 0
+        t.regs[1] = AT_BASE + AT_HANDLE
+        t.regs[8] = AT_BASE + 0x2ff4
+        t.perms[3] = 0
+        assert at_dispatch(mut t, "waveOutOpen").is_err()
+        assert t.audio.handle == 0 && std.bytes.load_u64_le(t.memory, AT_HANDLE) == 0
+        assert at_open(mut t, 0) == 0
+        t.regs[8] = 47
+        assert at_call(mut t, "waveOutPrepareHeader") == 11
+        t.regs[8] = 48
+        t.regs[2] = AT_BASE + 0x2fe0
+        assert at_dispatch(mut t, "waveOutPrepareHeader").is_err()
+        assert t.audio.headers.is_empty()
+        t.regs[2] = AT_BASE + AT_HEADER
+        win_put64(mut t.memory, AT_HEADER, std.u64.MAX - 10)
+        assert at_dispatch(mut t, "waveOutPrepareHeader").is_err()
+        win_put64(mut t.memory, AT_HEADER, AT_BASE + AT_DATA)
+        t.perms[4] = 1
+        assert at_call(mut t, "waveOutPrepareHeader") == 0
+        t.perms[4] = 0
+        assert at_dispatch(mut t, "waveOutWrite").is_err()
+        t.perms[4] = 1
+        win_put64(mut t.memory, AT_HEADER, AT_BASE + AT_DATA + 4)
+        assert at_call(mut t, "waveOutWrite") == 11
+        win_put64(mut t.memory, AT_HEADER, AT_BASE + AT_DATA)
+        for length in [0u64, 1, 1919, 1924, 0xffffffff] {
+            win_put32(mut t.memory, AT_HEADER + 8, length)
+            assert at_call(mut t, "waveOutWrite") == 11
+        }
+        assert at_flags(t, AT_HEADER) == 2 && t.audio.pending == 0
+        win_put32(mut t.memory, AT_HEADER + 8, 1920)
+        for loop_flag in [4u64, 8, 12] {
+            win_put32(mut t.memory, AT_HEADER + 24, loop_flag | 2)
+            assert at_call(mut t, "waveOutWrite") == 8
+        }
+        t.regs[2] += 32
+        assert at_call(mut t, "waveOutPrepareHeader") == 11
+        t.regs[2] = AT_BASE + AT_POS
+        t.regs[8] = 8
+        assert at_call(mut t, "waveOutGetPosition") == 11
+        t.regs[8] = 12
+        t.regs[2] = AT_BASE + 0x2ff8
+        assert at_dispatch(mut t, "waveOutGetPosition").is_err()
+        assert t.audio.pending == 0
+    }
+}
+
+test "waveOut reset and completion preflight all due headers before writing any flags" {
+    provide { AudioKit } {
+        let t = at_fixture()
+        assert at_open(mut t, 0) == 0
+        let second = AT_HEADER + 4096
+        win_put64(mut t.memory, second, AT_BASE + AT_DATA)
+        win_put32(mut t.memory, second + 8, 1920)
+        for offset in [AT_HEADER, second] {
+            t.regs[2] = AT_BASE + offset
+            assert at_call(mut t, "waveOutPrepareHeader") == 0
+            assert at_call(mut t, "waveOutWrite") == 0
+        }
+        t.perms[3] = 1
+        assert at_dispatch(mut t, "waveOutReset").is_err()
+        assert at_poll(mut t, 20000000).is_err()
+        assert at_flags(t, AT_HEADER) == 18 && at_flags(t, second) == 18
+        assert t.audio.pending == 2 && t.audio.played == 0
+        t.perms[3] = 3
+        win_put32(mut t.memory, second + 8, 0)
+        assert at_dispatch(mut t, "waveOutReset").is_err()
+        assert at_flags(t, AT_HEADER) == 18 && t.audio.pending == 2
+        win_put32(mut t.memory, second + 8, 1920)
+        assert at_call(mut t, "waveOutReset") == 0
+        assert at_flags(t, AT_HEADER) == 3 && at_flags(t, second) == 3
+        assert t.audio.pending == 0 && t.audio.played == 0
+        // Reverse submission order. Completion follows the timeline, not
+        // the order of the prepared-header table.
+        for offset in [second, AT_HEADER] {
+            t.regs[2] = AT_BASE + offset
+            assert at_call(mut t, "waveOutWrite") == 0
+        }
+        assert at_poll(mut t, 30000000) == .Ok(0)
+        assert at_flags(t, AT_HEADER) == 18 && at_flags(t, second) == 3
+        assert at_poll(mut t, 40000000) == .Ok(0)
+        assert at_flags(t, AT_HEADER) == 3 && at_flags(t, second) == 3
+    }
+}
+
+test "waveOut caps prepared headers, simultaneous buffers and queued duration" {
+    provide { AudioKit } {
+        let t = at_fixture()
+        at_format(mut t, 1, 8, 8000)
+        assert at_open(mut t, 0) == 0
+        win_put32(mut t.memory, AT_HEADER + 8, 8001)
+        assert at_call(mut t, "waveOutPrepareHeader") == 11
+        for i in 0..33 {
+            let offset = AT_HEADER + i * 64
+            win_put64(mut t.memory, offset, AT_BASE + AT_DATA)
+            win_put32(mut t.memory, offset + 8, 8000)
+            t.regs[2] = AT_BASE + offset
+            let expected: u64 = if i < 32 { 0 } else { 7 }
+            assert at_call(mut t, "waveOutPrepareHeader") == expected
+        }
+        for i in 0..3 {
+            t.regs[2] = AT_BASE + AT_HEADER + i * 64
+            let expected: u64 = if i < 2 { 0 } else { 7 }
+            assert at_call(mut t, "waveOutWrite") == expected
+        }
+        assert t.audio.pending == 2
+        assert at_call(mut t, "waveOutReset") == 0
+        for i in 0..17 {
+            let offset = AT_HEADER + i * 64
+            win_put32(mut t.memory, offset + 8, 1)
+            t.regs[2] = AT_BASE + offset
+            let expected: u64 = if i < 16 { 0 } else { 7 }
+            assert at_call(mut t, "waveOutWrite") == expected
+        }
+        assert t.audio.pending == 16
+        assert at_poll(mut t, 125000) == .Ok(0) && t.audio.pending == 15
+        assert at_call(mut t, "waveOutWrite") == 0
+        assert at_poll(mut t, 2125000) == .Ok(0) && t.audio.pending == 0
+        assert at_call(mut t, "waveOutClose") == 0
+    }
+}
+
+test "waveOut PCM conversion preserves silence and signed extrema" {
+    assert audio_sample([0, 128, 255], 0, 8) == -1.0
+    assert audio_sample([0, 128, 255], 1, 8) == 0.0
+    assert audio_sample([0, 128, 255], 2, 8) == 127.0 / 128.0
+    assert audio_sample([0, 128], 0, 16) == -1.0
+    assert audio_sample([255, 255], 0, 16) == -1.0 / 32768.0
+    assert audio_sample([0, 0], 0, 16) == 0.0
+    assert audio_sample([255, 127], 0, 16) == 32767.0 / 32768.0
+}

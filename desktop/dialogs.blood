@@ -1,0 +1,74 @@
+namespace desktop
+
+// Only the native dialogs live in AppleScript. Pass all content as separate argv values.
+priv fn dialogs() -> str {
+    r#"use framework "AppKit"
+use scripting additions
+on run argv
+    set actionName to item 1 of argv
+    set heading to item 2 of argv
+    set bodyText to item 3 of argv
+    set appInstance to current application's NSApplication's sharedApplication()
+    if actionName is not "validate" then appInstance's activateIgnoringOtherApps:true
+    try
+        if actionName is "open" then
+            return POSIX path of (choose file with prompt "ArmArc | Inspect a Windows executable" of type {"exe", "com.microsoft.windows-executable"})
+        else if actionName is "folder" then
+            return POSIX path of (choose folder with prompt "Choose where to create the ARM64 build folder")
+        else if actionName is "save" then
+            return POSIX path of (choose file name with prompt "Save ArmArc assembly" default name heading)
+        else if actionName is "notice" then
+            display dialog bodyText with title heading buttons {"OK"} default button 1
+            return ""
+        end if
+    on error number -128
+        return ""
+    end try
+
+    set panel to current application's NSAlert's new()
+    panel's setMessageText:heading
+    panel's setInformativeText:"ArmArc inspected this file without running it."
+    set frameRect to {{0, 0}, {540, 300}}
+    set scroller to current application's NSScrollView's alloc()'s initWithFrame:frameRect
+    scroller's setHasVerticalScroller:true
+    scroller's setBorderType:2
+    set reportView to current application's NSTextView's alloc()'s initWithFrame:frameRect
+    reportView's setEditable:false
+    reportView's setSelectable:true
+    reportView's setVerticallyResizable:true
+    reportView's setHorizontallyResizable:false
+    (reportView's textContainer())'s setWidthTracksTextView:true
+    reportView's setFont:(current application's NSFont's userFixedPitchFontOfSize:12)
+    reportView's setTextContainerInset:{8, 8}
+    reportView's setString:bodyText
+    scroller's setDocumentView:reportView
+    panel's setAccessoryView:scroller
+    set buildButton to panel's addButtonWithTitle:"Build ARM64…"
+    set saveButton to panel's addButtonWithTitle:"Save Assembly…"
+    if bodyText contains "Inspection only." then
+        buildButton's setEnabled:false
+        saveButton's setEnabled:false
+    end if
+    set openButton to panel's addButtonWithTitle:"Open Another…"
+    openButton's setKeyEquivalent:"o"
+    set closeButton to panel's addButtonWithTitle:"Close"
+    closeButton's setKeyEquivalent:(character id 27)
+    if actionName is "validate" then return (reportView's |string|()) as text
+    return (panel's runModal()) as integer
+end run"#
+}
+
+priv fn dialog(action: str, heading: str, body: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-e", dialogs(), action.clone(), heading.clone(), body.clone()]
+    let output = std.sys.Process.run(cmd)?
+    // osascript appends one line ending. Spaces and newlines can belong to the filename.
+    std.text.strip_suffix(output.stdout, "\n") ?? output.stdout.clone()
+}
+
+test "native report accepts literal text without opening a dialog" {
+    provide { std.sys.Host } {
+        let report = r#"a 'quoted' path; $(echo hello) & Ω"#
+        assert (dialog("validate", "ArmArc", report) ?? "") == report
+    }
+}

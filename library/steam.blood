@@ -1,0 +1,377 @@
+namespace library
+
+@derive(std.Json)
+priv struct SteamShortcut {
+    id: str
+    path: str
+}
+
+priv struct SteamPane {
+    open: bool = false
+    imported_list: str = ""
+    shortcuts: Vec<SteamShortcut> = []
+    games: Vec<SteamGame> = []
+    installed: Set<str> = Set.new()
+    index: u64 = 0
+    client: str = ""
+    oneclick: str = ""
+    windows: Set<str> = Set.new()
+    macnative: str = ""
+    collection: MacNativeLibrary = MacNativeLibrary {}
+    bottles: Vec<str> = []
+    bottle_games: Vec<SteamGame> = []
+    cx: Set<str> = Set.new()
+    mn: Set<str> = Set.new()
+    catalog: Set<str> = Set.new()
+    message: str = ""
+    art: str = ""
+    covers: Vec<str> = []
+    cached: Vec<SteamGame> = []
+    owned: str = ""
+    mac_support: Set<str> = Set.new()
+    windows_only: Set<str> = Set.new()
+    pc: Set<str> = Set.new()
+    account: Set<str> = Set.new()
+    stars: Vec<str> = []
+    filter: u64 = 0
+    query: str = ""
+    visible: Vec<u64> = []
+    page: u64 = 0
+}
+
+priv fn shortcut_path(path: str) -> bool {
+    safe_path(path) && path.ends_with(".app") && !path.contains("//")
+        && !path.contains("/../") && !path.contains("/./") && steam_clean(path)
+}
+
+priv fn valid_steam_data(data: str, links: [SteamShortcut]) -> bool {
+    if links.len() > STEAM_ROWS || (!data.is_empty() && steam_catalog(data).is_err()) { return false }
+    let seen: Set<str> = Set.new()
+    for link in links {
+        if !steam_id(link.id) || !shortcut_path(link.path) || !seen.insert(link.id.clone()) { return false }
+    }
+    true
+}
+
+priv fn steam_merge(mut pane: SteamPane, move local: Vec<SteamGame>, windows: [SteamGame]) {
+    let id = if pane.index < pane.games.len() { pane.games[pane.index].id.clone() } else { "" }
+    pane.installed = Set.new()
+    for g in local { let _ = pane.installed.insert(g.id.clone()) }
+    pane.games = move local
+    pane.windows = Set.new()
+    for g in windows {
+        if pane.windows.insert(g.id.clone()) && !pane.installed.contains(g.id) { pane.games.push(g.clone()) }
+    }
+    let known: Set<str> = Set.new()
+    for g in pane.games { let _ = known.insert(g.id.clone()) }
+    pane.cx = Set.new()
+    pane.mn = Set.new()
+    pane.catalog = Set.new()
+    for g in pane.bottle_games {
+        let _ = pane.cx.insert(g.id.clone())
+        if known.insert(g.id.clone()) { pane.games.push(g.clone()) }
+    }
+    for g in pane.collection.installed {
+        let _ = pane.mn.insert(g.id.clone())
+        if known.insert(g.id.clone()) { pane.games.push(g.clone()) }
+    }
+    pane.pc = Set.new()
+    pane.account = Set.new()
+    if steam_catalog(pane.imported_list) is .Ok(rows) {
+        for g in rows {
+            let _ = pane.pc.insert(g.id.clone())
+            if known.insert(g.id.clone()) { pane.games.push(g.clone()) }
+        }
+    }
+    for g in pane.collection.available {
+        let _ = pane.catalog.insert(g.id.clone())
+        if known.insert(g.id.clone()) { pane.games.push(g.clone()) }
+    }
+    if steam_catalog(pane.owned) is .Ok(rows) {
+        for g in rows {
+            let _ = pane.account.insert(g.id.clone())
+            if known.insert(g.id.clone()) { pane.games.push(g.clone()) }
+        }
+    }
+    let preferred = if id.is_empty() && !pane.games.is_empty() { pane.games[0].id.clone() } else { id.clone() }
+    pane.mac_support = Set.new()
+    pane.windows_only = Set.new()
+    for g in pane.cached {
+        if g.platforms.contains("macos") { let _ = pane.mac_support.insert(g.id.clone()) }
+        else if g.platforms == "windows" { let _ = pane.windows_only.insert(g.id.clone()) }
+        if known.insert(g.id.clone()) { pane.games.push(g.clone()) }
+    }
+    steam_sort(mut pane.games)
+    pane.index = 0
+    for i in 0..pane.games.len() {
+        if pane.games[i].id == preferred { pane.index = i; break }
+    }
+    pane.message = ""
+    filter_library(mut pane)
+}
+
+priv fn steam_image(id: str, file: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !steam_id(id) || !home.starts_with("/") { return "" }
+    let base = "$home/Library/Application Support/Steam/appcache/librarycache/$id"
+    let .Ok(dir) = try std.sys.Fs.lstat(base) else { return "" }
+    if dir.kind != .Dir { return "" }
+    let .Ok(children) = try std.sys.Fs.list(base) else { return "" }
+    for child in children {
+        if child.kind != .Dir || child.name.len() != 40 || !steam_clean(child.name) { continue }
+        let img = "$base/${child.name}/$file"
+        if (try std.sys.Fs.lstat(img)) is .Ok(f) && f.kind == .File && f.len < 2097152 {
+            return move img
+        }
+    }
+    ""
+}
+
+priv fn steam_refresh(mut pane: SteamPane) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    pane.client = ""
+    for path in ["/Applications/Steam.app", "$home/Applications/Steam.app"] {
+        if (try std.sys.Fs.lstat("$path/Contents/MacOS/steam_osx")) is .Ok(info) && info.kind == .File {
+            pane.client = path.clone()
+            break
+        }
+    }
+    let games: Vec<SteamGame> = if home.starts_with("/") {
+        steam_scan("$home/Library/Application Support/Steam")
+    } else { [] }
+    pane.macnative = macnative_app()
+    pane.collection = macnative_library()
+    pane.bottles = crossover_options()
+    pane.bottle_games = []
+    let seen: Set<str> = Set.new()
+    for bottle in pane.bottles {
+        for game in crossover_games(bottle) {
+            if seen.insert(game.id.clone()) { pane.bottle_games.push(game.clone()) }
+            if pane.bottle_games.len() >= STEAM_ROWS { break }
+        }
+        if pane.bottle_games.len() >= STEAM_ROWS { break }
+    }
+    pane.oneclick = oneclick_app(home)
+    let win: Vec<SteamGame> = if !pane.oneclick.is_empty() && home.starts_with("/") {
+        steam_scan("$home/Library/Application Support/OneClick/SteamBottle/drive_c/Program Files (x86)/Steam")
+    } else { [] }
+    pane.cached = if home.starts_with("/") { steam_cached("$home/Library/Application Support/Steam") } else { [] }
+    steam_merge(mut pane, move games, win)
+    load_covers(mut pane)
+}
+
+priv fn steam_link(pane: SteamPane, id: str) -> str {
+    for link in pane.shortcuts { if link.id == id { return link.path.clone() } }
+    ""
+}
+
+priv fn steam_picker(app: bool) -> Option<str> needs { Kit } {
+    choose_steam_file(app, false)
+}
+
+priv fn choose_steam_file(app: bool, owned: bool) -> Option<str> needs { Kit } {
+    let panel = Kit.panel(Kit.named(c"NSOpenPanel"))
+    Kit.title(panel, ns(if app { "Choose a game shortcut" } else { "Import a Steam list" }))
+    Kit.prompt(panel, ns(if app { "Link app" } else { "Import" }))
+    Kit.message(panel, ns(if app { "Select the .app for this game, such as a CrossOver shortcut." }
+        else if owned { "Select a GetOwnedGames export with names. Only game IDs and titles are saved." }
+        else { "Select a .tsv created with Export-ArmArcSteam.ps1. This replaces the previous PC list." }))
+    Kit.choose_files(panel, true)
+    Kit.choose_dirs(panel, false)
+    Kit.multiple(panel, false)
+    Kit.resolve_aliases(panel, false)
+    Kit.allowed(panel, Kit.array(Kit.named(c"NSArray"), ns(if app { "app" } else if owned { "json" } else { "tsv" })))
+    if Kit.modal(panel) != 1 { return .None }
+    let .Some(url) = Kit.file_url(panel) else { return .None }
+    let .Some(path) = Kit.file_path(url) else { return .None }
+    .Some(native_text(path))
+}
+
+priv fn import_steam(mut store: Store, mut state: Library, path: str) -> Option<str> needs { std.sys.Fs } {
+    let account = std.text.ascii_lower_str(path).ends_with(".json")
+    let limit: u64 = if account { 8388608 } else { STEAM_CATALOG_BYTES }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, limit) else {
+        return .Some("Choose a readable TSV up to 2 MiB or JSON up to 8 MiB.")
+    }
+    let .Ok(data) = try bytes.to_str() else { return .Some("Use UTF-8 for Steam lists.") }
+    if account {
+        let parsed = owned_catalog(data)
+        let .Ok(list) = parsed else { return .Some("Choose a GetOwnedGames JSON export with game names and up to 3,000 entries.") }
+        let next = preferences(state, .None)
+        next.steam_owned = list.clone()
+        if persist(mut store, next) is .Err(e) { return .Some(e.clone()) }
+        state.steam.owned = list.clone()
+        return .None
+    }
+    if steam_catalog(data) is .Err(e) { return .Some(e.clone()) }
+    let next = preferences(state, .None)
+    next.steam_list = data.clone()
+    if persist(mut store, next) is .Err(e) { return .Some(e.clone()) }
+    state.steam.imported_list = move data
+    .None
+}
+
+priv fn steam_update_link(mut store: Store, mut state: Library, id: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let next = preferences(state, .None)
+    let links: Vec<SteamShortcut> = []
+    for entry in next.shortcuts {
+        if entry.id != id { links.push(entry.clone()) }
+    }
+    if !path.is_empty() { links.push(SteamShortcut { id: id.clone(), path: path.clone() }) }
+    next.shortcuts = links.clone()
+    if persist(mut store, next) is .Err(e) { return .Some(e.clone()) }
+    state.steam.shortcuts = move links
+    .None
+}
+
+// A Remote Play request only navigates to the client. Steam owns host
+// discovery, account access, pairing and starting the stream.
+priv fn steam_command(pane: SteamPane, action: Action) -> Option<std.sys.Command> {
+    if pane.index >= pane.games.len() { return .None }
+    let id = pane.games[pane.index].id
+    if !steam_id(id) { return .None }
+    let link = steam_link(pane, id)
+    let cmd = std.sys.command("/usr/bin/open")
+    if action == .RemotePlay {
+        if !shortcut_path(pane.client) { return .None }
+        cmd.args = ["-a", pane.client.clone(), "steam://nav/games/details/$id"]
+    } else if action == .Play && !link.is_empty() {
+        if !shortcut_path(link) { return .None }
+        cmd.args = [link.clone()]
+    } else if action == .Play && !pane.installed.contains(id) && pane.windows.contains(id) {
+        if !shortcut_path(pane.oneclick) { return .None }
+        cmd.args = ["-a", pane.oneclick.clone(), "oneclick://play/steam/$id"]
+    } else {
+        if !shortcut_path(pane.client) { return .None }
+        if action != .Play && action != .SteamStore { return .None }
+        if action == .Play && !pane.installed.contains(id) && pane.windows_only.contains(id) { return .None }
+        let verb = if action == .SteamStore { "store" } else if pane.installed.contains(id) { "run" } else { "install" }
+        cmd.args = ["-a", pane.client.clone(), "steam://$verb/$id"]
+    }
+    cmd.timeout_ns = 12000000000
+    .Some(move cmd)
+}
+
+priv fn steam_launch(session: Session, mut pane: SteamPane, action: Action) -> bool needs { Kit, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let .Some(cmd) = steam_command(pane, action) else { return true }
+    let game = pane.games[pane.index]
+    let target = if cmd.args.len() == 1 { cmd.args[0].clone() } else { cmd.args[1].clone() }
+    if cmd.args.len() == 1 {
+        let .Ok(info) = try std.sys.Fs.lstat("$target/Contents/Info.plist") else {
+            notice("Shortcut unavailable", "Unlink this app and choose its current location.")
+            return true
+        }
+        if info.kind != .File { return true }
+    }
+    let dialog = if action == .RemotePlay {
+        Dialog { header: "Stream ${game.title} from your PC?", first: "Cancel", second: "Open Steam",
+            body: "Sign in to Steam on both computers. Leave your PC awake with the game installed and Remote Play enabled.\n\nIn your Steam library, select this game and choose your PC from the menu beside Play or Install, then click Stream.\n\nThe game runs on your PC. ArmArc only opens Steam on this Mac." }
+    } else if cmd.args.len() == 3 && cmd.args[2].starts_with("steam://install/") {
+        Dialog { header: "Install ${game.title} with Steam?", first: "Cancel", second: "Continue in Steam",
+            body: "Steam will check your account and Mac compatibility, then handle the download. After installation, return to ArmArc and refresh your library." }
+    } else {
+        Dialog { header: "Open ${game.title}?", first: "Cancel", second: "Open",
+            body: "App ID ${game.id}\n${display_path(target)}\n\nSteam or the linked app handles compatibility, downloads and saves. Only open apps you trust." }
+    }
+    if session.hidden || !alert(dialog) { return true }
+    cmd.env = .Some(child_env(.Native, false, false))
+    let job = run_job(session, cmd, .Inspect)
+    if job.quit { return false }
+    if job.check.ok {
+        pane.message = if action == .RemotePlay { "Choose your PC and Stream in Steam." }
+            else { "Opened the request. Refresh after installation." }
+    }
+    else { notice("Unable to open game", job.check.detail) }
+    true
+}
+
+priv fn steam_interact(session: Session, mut store: Store, mut state: Library, action: Action) -> bool
+    needs { Kit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if action == .Steam || action == .Back {
+        state.benchmark.open = false
+        state.return_to_steam = false
+        state.steam.open = !state.steam.open
+        if state.steam.open { steam_refresh(mut state.steam) }
+        else { let selected = state.index; select_game(mut state, selected) }
+        return true
+    }
+    let i = state.steam.index
+    let count = state.steam.games.len()
+    if action == .WindowsOptions || (action == .Play && i < count && windows_primary(state.steam, state.steam.games[i].id)) {
+        return windows_options(session, mut state.steam)
+    }
+    match action {
+        .MacInstall if i < count => return steam_launch(session, mut state.steam, .Play)
+        .Play | .SteamStore | .RemotePlay if i < count => {
+            let route = if action == .Play && steam_command(state.steam, action).is_none() && state.steam.windows_only.contains(state.steam.games[i].id) { Action.RemotePlay } else { action }
+            return steam_launch(session, mut state.steam, route)
+        }
+        .Recheck => steam_refresh(mut state.steam)
+        .Next | .Previous => {
+            let rows = state.steam.visible
+            for j in 0..rows.len() {
+                if rows[j] != i { continue }
+                if action == .Next && j + 1 < rows.len() { state.steam.index = rows[j + 1] }
+                if action == .Previous && j > 0 { state.steam.index = rows[j - 1] }
+                break
+            }
+        }
+        .SteamConnect => return steam_connect(session, mut state.steam)
+        .SteamFilter(mode) => { state.steam.filter = mode; state.steam.query = "" }
+        .SteamFavorite if i < count => {
+            let id = state.steam.games[i].id.clone()
+            toggle_star(mut store, mut state, id)
+        }
+        .SteamPick(n) if n < count => state.steam.index = n
+        .Pick(n) if n < state.games.len() => {
+            state.steam.open = false
+            select_game(mut state, n)
+        }
+        .Benchmark => {
+            state.steam.open = false
+            state.benchmark.open = true
+            state.return_to_steam = true
+        }
+        .Add => {
+            let .Some(path) = choose_file() else { return true }
+            if record_import(mut store, mut state, path) is .Some(why) { blocked(why) }
+            else { state.steam.open = false }
+        }
+        .ImportSteam | .SteamOwned => {
+            if choose_steam_file(false, action == .SteamOwned) is .Some(path) {
+                if import_steam(mut store, mut state, path) is .Some(why) { blocked(why) }
+                else {
+                    state.steam.query = ""
+                    state.steam.filter = 0
+                    steam_refresh(mut state.steam)
+                }
+            }
+        }
+        .SteamClear => {
+            if alert(Dialog { header: "Forget imported lists, favorites and links?", first: "Cancel", second: "Forget",
+                    body: "Steam files stay on disk. Local Steam games and cached titles will still appear." }) {
+                let next = preferences(state, .None)
+                next.steam_list = ""
+                next.steam_owned = ""
+                next.stars = []
+                next.shortcuts = []
+                if persist(mut store, next) is .Err(why) { blocked(why) }
+                else {
+                    state.steam = SteamPane { open: true }
+                    steam_refresh(mut state.steam)
+                }
+            }
+        }
+        .SteamApp if i < count => {
+            let id = state.steam.games[i].id.clone()
+            let path = if !steam_link(state.steam, id).is_empty() { "" }
+                else { let .Some(selected) = steam_picker(true) else { return true }; selected.clone() }
+            if steam_update_link(mut store, mut state, id, path) is .Some(why) { blocked(why) }
+        }
+        _ => ()
+    }
+    filter_library(mut state.steam)
+    load_covers(mut state.steam)
+    state.steam.message = ""
+    true
+}

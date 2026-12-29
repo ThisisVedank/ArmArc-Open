@@ -1,0 +1,44 @@
+namespace world
+
+priv fn sample(id: str, tiles: str) -> State {
+    State { tick: 9280, date: 0xade8b, fraction: 8, game: id.clone(), tiles: tiles.clone() }
+}
+
+priv fn saves() -> Vec<State> {
+    [
+        State { tick: 8780, date: 0xade84, fraction: 26, game: "a", tiles: "old" },
+        sample("a", "resume"), sample("a", "resume"), sample("b", "fresh"), sample("c", "fresh")
+    ]
+}
+
+test "matching repeated trials can still differ between routes" {
+    let data = saves()
+    assert check(data).ends_with("resumed_matches_continuous=false")
+    data[3].tiles = "resume"
+    assert check(data) == "reject=control-repeat"
+    data[4].tiles = "resume"
+    assert check(data).ends_with("resumed_matches_continuous=true")
+}
+
+test "a fresh world, stalled clock or inconsistent repeat cannot stand in for resume" {
+    let data = saves()
+    data[1].game = "new"
+    assert check(data) == "reject=game-id"
+    data[1].game = "a"
+    data[2].tick = 9279
+    assert check(data) == "reject=progress"
+    data[2].tick = 9280
+    data[2].tiles = "different"
+    assert check(data) == "reject=resume-repeat"
+}
+
+test "reject incomplete saves" {
+    assert parse([79, 84, 84, 78]).is_none()
+    assert check([]) == "reject=missing-save"
+}
+
+test "missing or truncated screenshot fails the pixel check" {
+    assert pixels([], []) == "reject=bmp-format"
+    assert !valid_bmp([66, 77])
+    assert little([0, 5, 0, 0], 0) == 1280
+}

@@ -1,0 +1,73 @@
+namespace engine
+
+priv const WIN_ASSET_MAX_BYTES: u64 = 134217728
+priv const WIN_ASSET_FILE_BYTES: u64 = 33554432
+priv const WIN_ASSET_MAX_ENTRIES: u64 = 4096
+priv const WIN_ASSET_DEPTH: u64 = 16
+priv const WIN_ASSET_PATH: u64 = 1023
+priv const WIN_ASSET_HANDLES: u64 = 128
+priv const WIN_ASSET_DIRECTORY: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct WinFileHandle {
+    handle: u64
+    index: u64
+    position: u64 = 0
+    readable: bool
+    shared: bool
+}
+
+priv struct WinAssetStore {
+    loaded: bool = false
+    names: Map<str,u64> = Map.new()
+    files: Vec<Vec<u8>> = []
+    handles: Vec<WinFileHandle> = []
+    total: u64 = 0
+}
+
+priv fn win_device_name(part: str) -> bool {
+    let end = part.find(".") ?? part.len()
+    let stem = part[0..end].trim()
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+        stem == "conin$" || stem == "conout$" || stem == "clock$" { return true }
+    if stem.starts_with("com") || stem.starts_with("lpt") {
+        let tail = stem[3..stem.len()]
+        if tail == "¹" || tail == "²" || tail == "³" { return true }
+        if tail.len() == 1 && tail.byte(0) >= 48 && tail.byte(0) <= 57 { return true }
+    }
+    false
+}
+
+// Host entries and guest names share one namespace. Fold each path component
+// separately so a literal backslash in a Unix filename cannot become a path.
+priv fn win_asset_leaf(part: str) -> Option<str> {
+    if part.is_empty() || part.len() > 255 || part.ends_with(" ") || part.ends_with(".") { return .None }
+    let key = ""
+    for cp in part.chars() {
+        if cp < 32 || (cp >= 127 && cp <= 159) || cp == 0xfffd { return .None }
+        match cp {
+            34 | 42 | 47 | 58 | 60 | 62 | 63 | 92 | 124 => return .None,
+            _ => {}
+        }
+        std.text.push_char(mut key, std.text.fold_char(cp))
+    }
+    if win_device_name(key) || key.len() > 255 { return .None }
+    .Some(move key)
+}
+
+priv fn win_asset_name(path: str) -> Option<str> {
+    if path.is_empty() || path.len() > WIN_ASSET_PATH { return .None }
+    let parts = path.replace("\\", "/").split("/")
+    let name = ""
+    let depth: u64 = 0
+    for part in parts {
+        if part == "." && depth == 0 { continue }
+        let .Some(leaf) = win_asset_leaf(part) else { return .None }
+        depth += 1
+        if depth > WIN_ASSET_DEPTH { return .None }
+        if !name.is_empty() { name.push("/") }
+        name.push(leaf)
+    }
+    if name.is_empty() || name.len() > WIN_ASSET_PATH { return .None }
+    .Some(move name)
+}

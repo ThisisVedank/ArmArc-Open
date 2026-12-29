@@ -1,0 +1,105 @@
+namespace engine
+
+// Keep the first page for vtables. The remaining 60 KiB is one tightly
+// packed, read-only guest staging surface. A CPU lock exposes only its VA.
+priv const D9_PIXELS: u64 = 4096
+
+priv fn d9_surface_op(mut s: D3DState, slot: u64, mut regs: [u64], mut memory: [u8], perms: [u8], sp: u64) -> Result<u64, str> {
+    let result = 0u64
+    let id = D9_TARGET_ID
+    match slot {
+        18 => { // GetBackBuffer
+            if (regs[2] & D9_MASK) != 0 || (regs[8] & D9_MASK) != 0 || (regs[9] & D9_MASK) != 0 {
+                return .Err("D3D9 supports only the first mono back buffer")
+            }
+            result = std.bytes.load_u64_le(memory, sp + 40)
+        },
+        32 => { // GetRenderTargetData
+            if s.scene || !s.cleared || s.locked || s.target_refs == 0 || s.staging_refs == 0 ||
+               regs[2] != s.heap + 32 || regs[8] != s.heap + 48 {
+                return .Err("D3D9 readback needs a cleared target and unlocked staging surface outside a scene")
+            }
+            if d9_span(s, memory, perms, s.heap + D9_PIXELS, s.width * s.height * 4, 1).is_none() {
+                return .Err("D3D9 readback staging pages are unavailable")
+            }
+            s.capture_pending = true
+            regs[0] = 0
+            return .Ok(2)
+        },
+        36 => { // CreateOffscreenPlainSurface
+            if s.staging_refs != 0 || s.width * s.height * 4 > D9_HEAP - D9_PIXELS {
+                return .Err("D3D9 supports one staging surface up to 15360 pixels")
+            }
+            if (regs[2] & D9_MASK) != s.width || (regs[8] & D9_MASK) != s.height || (regs[9] & D9_MASK) != 22 ||
+               std.bytes.load_u32_le(memory, sp + 40) != 2 || std.bytes.load_u64_le(memory, sp + 56) != 0 {
+                return .Err("D3D9 needs an unshared system-memory X8R8G8B8 surface matching the target")
+            }
+            result = std.bytes.load_u64_le(memory, sp + 48)
+            id = D9_STAGING_ID
+        },
+        38 => { // GetRenderTarget
+            if (regs[2] & D9_MASK) != 0 { return .Err("D3D9 supports only render target zero") }
+            result = regs[8]
+        },
+        _ => return .Err("Unsupported D3D9 surface operation")
+    }
+    d9_acquire(mut s, id, mut regs, mut memory, perms, result)
+}
+
+priv fn d9_surface_call(mut s: D3DState, id: u64, slot: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    let out = regs[2]
+    match slot {
+        3 => return d9_acquire(mut s, D9_DEVICE_ID, mut regs, mut memory, perms, out),
+        10 => return d9_result(mut regs, 1), // D3DRTYPE_SURFACE
+        12 => { // GetDesc
+            let .Some(at) = d9_span(s, memory, perms, out, 32, 2) else {
+                return .Err("D3D9 GetDesc needs a writable surface descriptor")
+            }
+            let target = id == D9_TARGET_ID
+            std.bytes.store_u32_le_slice(mut memory, at, 22)
+            std.bytes.store_u32_le_slice(mut memory, at + 4, 1)
+            std.bytes.store_u32_le_slice(mut memory, at + 8, if target { 1 } else { 0 })
+            std.bytes.store_u32_le_slice(mut memory, at + 12, if target { 0 } else { 2 })
+            std.bytes.store_u64_le_slice(mut memory, at + 16, 0)
+            std.bytes.store_u32_le_slice(mut memory, at + 24, s.width.to_u32())
+            std.bytes.store_u32_le_slice(mut memory, at + 28, s.height.to_u32())
+        },
+        13 => { // LockRect
+            if id != D9_STAGING_ID || !s.captured || s.locked || regs[8] != 0 || (regs[9] & D9_MASK) != 0x10 {
+                return .Err("D3D9 needs a full read-only lock of a populated staging surface")
+            }
+            let .Some(at) = d9_span(s, memory, perms, out, 16, 2) else {
+                return .Err("D3D9 LockRect needs a writable locked rectangle")
+            }
+            let pixels = s.heap + D9_PIXELS
+            if d9_span(s, memory, perms, pixels, s.width * s.height * 4, 1).is_none() {
+                return .Err("D3D9 cannot read all locked pixels")
+            }
+            std.bytes.store_u32_le_slice(mut memory, at, (4 * s.width).to_u32())
+            std.bytes.store_u64_le_slice(mut memory, at + 8, pixels)
+            s.locked = true
+        },
+        14 => { // UnlockRect
+            if id != D9_STAGING_ID || !s.locked { return .Err("D3D9 surface is not locked") }
+            s.locked = false
+        },
+        _ => return .Err("Unsupported IDirect3DSurface9 method slot $slot")
+    }
+    d9_result(mut regs, 0)
+}
+
+/// Complete event 2 with the exact BGRA bytes returned by gpu9_draw. The
+/// render target and queued draws remain intact for a later Present.
+pub fn d3d_readback(mut state: D3DState, mut memory: [u8], pixels: [u8]) -> Result<u64, str> {
+    if !state.capture_pending { return .Err("D3D9 has no pending readback") }
+    let count = state.width * state.height * 4
+    let first = state.heap - state.base + D9_PIXELS
+    if count == 0 || count > D9_HEAP - D9_PIXELS || pixels.len() != count ||
+       first > memory.len() || count > memory.len() - first {
+        return .Err("Invalid D3D9 readback byte count or guest region")
+    }
+    for i in 0..count { memory[first + i] = pixels[i] }
+    state.captured = true
+    state.capture_pending = false
+    .Ok(0)
+}

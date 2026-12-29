@@ -1,0 +1,22 @@
+namespace guest
+
+priv extern service Guest {
+    fn replay(line: std.ffi.CStr) -> u32 = "replay_guest"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    let line = match args[0] {
+        "--verify" => c"prism.exe --verify",
+        "--logic" => c"aster.exe --logic",
+        _ => return 2
+    }
+    provide { Guest } {
+        let start = std.perf.now_ns()
+        let status = Guest.replay(line)
+        let elapsed = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln("run_ns=$elapsed guest_status=$status")
+        if status == 0 { 0 } else { 1 }
+    }
+}

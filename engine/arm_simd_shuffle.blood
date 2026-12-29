@@ -1,0 +1,75 @@
+namespace engine
+
+// After MOVD/Q, both halves are defined. Other legacy register moves
+// and min/max of identical operands leave all bits as they were. The
+// default masked floating-point model does not expose sticky exceptions.
+priv fn simd_alias(mut s: str, op: XIns, a: u64, afp: bool) -> bool {
+    match op.kind {
+        "movaps" | "movapd" | "movups" | "movupd" | "movdqa" | "movdqu" | "movss" | "movsd" |
+        "andps" | "andpd" | "pand" | "orps" | "orpd" | "por" |
+        "minss" | "minsd" | "minps" | "minpd" | "maxss" | "maxsd" | "maxps" | "maxpd" => {},
+        "movq" => s.push("    mov v$a.d[1], xzr\n"),
+        "xorps" | "xorpd" | "pxor" | "andnps" | "andnpd" | "pandn" | "psubd" | "pcmpgtd" =>
+            s.push("    movi v$a.16b, #0\n"),
+        "pcmpeqd" => s.push("    movi v$a.16b, #255\n"),
+        "addps" | "addpd" | "addss" | "addsd" | "mulps" | "mulpd" | "mulss" | "mulsd" => {
+            // x+x and x*x cannot produce an invalid operation from two
+            // non-NaN arguments. The identical NaN payload is quieted by
+            // ARM in either case, so no sign or payload repair is needed.
+            let r = simd_type(op.dst.width)
+            let math = if op.kind.starts_with("add") { "fadd" } else { "fmul" }
+            if r == "q" {
+                let lanes = if op.kind.ends_with("ps") { "4s" } else { "2d" }
+                s.push("    $math v$a.$lanes, v$a.$lanes, v$a.$lanes\n")
+            } else if afp {
+                s.push("    $math $r$a, $r$a, $r$a\n")
+            } else {
+                s.push("    $math ${r}2, $r$a, $r$a\n    mov v$a.$r[0], v2.$r[0]\n")
+            }
+        },
+        _ => return false
+    }
+    true
+}
+
+// When both halves come from one register, SHUFPS and PSHUFD share the
+// same permutations. Cover common broadcasts, rotations and interleaves
+// with a single NEON instruction. Other patterns use lane insertion.
+priv fn simd_shuffle(mut s: str, op: XIns, a: u64, b: u64) {
+    let ctrl = op.aux.value
+    let single = op.kind == "pshufd" || a == b
+    let left = if single { b } else { a }
+    if single && ctrl == 0xe4 {
+        if a != b { s.push("    mov v$a.16b, v$b.16b\n") }
+    } else if single && (ctrl & 3) * 0x55 == ctrl {
+        s.push("    dup v$a.4s, v$b.s[${ctrl & 3}]\n")
+    } else if single && (ctrl == 0x4e || ctrl == 0x39 || ctrl == 0x93) {
+        s.push("    ext v$a.16b, v$b.16b, v$b.16b, #${(ctrl & 3) * 4}\n")
+    } else if single && (ctrl == 0x1b || ctrl == 0xb1) {
+        s.push("    rev64 v$a.4s, v$b.4s\n")
+        if ctrl == 0x1b { s.push("    ext v$a.16b, v$a.16b, v$a.16b, #8\n") }
+    } else if ctrl == 0x44 || ctrl == 0xee {
+        let half = if ctrl == 0x44 { "zip1" } else { "zip2" }
+        s.push("    $half v$a.2d, v$left.2d, v$b.2d\n")
+    } else if ctrl == 0x88 || ctrl == 0xdd {
+        let half = if ctrl == 0x88 { "uzp1" } else { "uzp2" }
+        s.push("    $half v$a.4s, v$left.4s, v$b.4s\n")
+    } else if single && (ctrl == 0xa0 || ctrl == 0xf5 || ctrl == 0x50 || ctrl == 0xfa) {
+        let which = match ctrl { 0xa0 => "trn1", 0xf5 => "trn2", 0x50 => "zip1", _ => "zip2" }
+        s.push("    $which v$a.4s, v$b.4s, v$b.4s\n")
+    } else {
+        // Seed all lanes with DUP to eliminate a dependency on the prior
+        // contents of v$a. Skip insertions already covered by that seed.
+        let seed = ctrl & 3
+        let temp: u64 = if left == a { 2 } else { a }
+        s.push("    dup v$temp.4s, v$left.s[$seed]\n")
+        for lane in 1..4 {
+            let input = if lane < 2 { left } else { b }
+            let index = (ctrl >> (lane * 2)) & 3
+            if input != left || index != seed {
+                s.push("    mov v$temp.s[$lane], v$input.s[$index]\n")
+            }
+        }
+        if temp != a { s.push("    mov v$a.16b, v$temp.16b\n") }
+    }
+}

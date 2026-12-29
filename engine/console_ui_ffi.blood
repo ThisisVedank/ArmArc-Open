@@ -1,0 +1,32 @@
+namespace engine
+
+// The console reuses WindowKit's main-thread AppKit bindings. The extra
+// selectors below only operate on host-owned images, views and events.
+priv extern service ConsoleKit {
+    @objc("setContentView:") fn content(window: WObject, view: WObject)
+    @objc("setBackgroundColor:") fn background(window: WObject, color: WObject)
+    @objc("setImageScaling:") fn scaling(view: WObject, mode: u64)
+    @objc("setImage:") fn show(view: WObject, image: WObject)
+    @objc("displayIfNeeded") fn display(window: WObject)
+    @objc("dateWithTimeIntervalSinceNow:") fn after(cls: WObject, seconds: f64) -> WObject
+    @objc("characters") fn chars(event: WObject) -> Option<WObject>
+    @objc("UTF8String") fn utf8(string: WObject) -> Option<std.ffi.CStr>
+
+    @objc("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:")
+    fn bitmap(obj: WObject, planes: Option<WObject>, w: i64, h: i64, bits: i64, channels: i64,
+        alpha: bool, planar: bool, space: WObject, stride: i64, bpp: i64) -> Option<WObject>
+    @objc("graphicsContextWithBitmapImageRep:") fn context(cls: WObject, bitmap: WObject) -> Option<WObject>
+    @objc("saveGraphicsState") fn save(cls: WObject)
+    @objc("restoreGraphicsState") fn restore(cls: WObject)
+    @objc("setCurrentContext:") fn current(cls: WObject, context: WObject)
+    @objc("initWithSize:") fn image(obj: WObject, move size: WSize) -> Option<WObject>
+    @objc("addRepresentation:") fn representation(image: WObject, bitmap: WObject)
+    @objc("colorWithSRGBRed:green:blue:alpha:")
+    fn color(cls: WObject, r: f64, g: f64, b: f64, alpha: f64) -> WObject
+    @objc("setFill") fn fill(color: WObject)
+    @objc("fillRect:") fn box(cls: WObject, move rect: WRect)
+    @objc("monospacedSystemFontOfSize:weight:") fn mono(cls: WObject, size: f64, weight: f64) -> WObject
+    @objc("setObject:forKey:") fn set(dict: WObject, value: WObject, key: WObject)
+    @objc("drawAtPoint:withAttributes:") fn glyph(text: WObject, move point: WSize, attrs: WObject)
+    @objc("getPixel:atX:y:") fn pixel(bitmap: WObject, @ptr mut rgba: [u64], x: i64, y: i64)
+}

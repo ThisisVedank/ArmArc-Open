@@ -1,0 +1,101 @@
+namespace engine
+
+test "reference scalar XMM loads clear or preserve untouched lanes as required" {
+    let memory: Vec<u8> = [0,0,0,0x40,0,0,0,0]
+    let regs = xr_state(memory.len(), 3)
+    regs[0] = XR_TEST_BASE
+    regs[24] = 0xabcdef003f800000
+    regs[25] = 0x1234
+    regs[26] = 0x40000000
+    // MOVSS XMM0,XMM1 / ADDSS XMM0,[RAX]
+    let code: Vec<u8> = [0xf3,0x0f,0x10,0xc1,0xf3,0x0f,0x58,0x00]
+    assert xr_run(code, mut regs, mut memory, [1]) == XUNMAPPED
+    assert regs[24] == 0xabcdef0040800000 && regs[25] == 0x1234
+    regs[XRIP] = XR_TEST_BASE
+    let reload: Vec<u8> = [0xf3,0x0f,0x10,0x00]
+    assert xr_run(reload, mut regs, mut memory, [1]) == XUNMAPPED
+    assert regs[24] == 0x40000000 && regs[25] == 0
+}
+
+test "reference vector stores check alignment and permission of the full range" {
+    let memory: Vec<u8> = Vec.filled(8192, 0)
+    let regs = xr_state(memory.len(), 4)
+    regs[0] = XR_TEST_BASE + 4088
+    regs[24] = 0x0102030405060708
+    regs[25] = 0x1112131415161718
+    // MOVAPS [RAX],XMM0 / MOVDQU [RAX],XMM0
+    let aligned: Vec<u8> = [0x0f,0x29,0x00]
+    let any: Vec<u8> = [0xf3,0x0f,0x7f,0x00]
+    assert xr_run(aligned, mut regs, mut memory, [3,3]) == XFAULT
+    assert regs[XFAULT_ADDR] == regs[0]
+    assert xr_run(any, mut regs, mut memory, [3,1]) == XFAULT
+    assert std.bytes.load_u64_le(memory, 4088) == 0
+    assert xr_run(any, mut regs, mut memory, [3,3]) == XUNMAPPED
+    assert std.bytes.load_u64_le(memory, 4088) == regs[24]
+    assert std.bytes.load_u64_le(memory, 4096) == regs[25]
+    regs[XRIP] = XR_TEST_BASE
+    regs[0] = XR_TEST_BASE + 8177
+    assert xr_run(any, mut regs, mut memory, [3,3]) == XFAULT
+    assert memory[8177] == 0
+}
+
+test "reference packed shuffle snapshots overlapping inputs and wraps dwords" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 3)
+    regs[24] = 0x0000000200000001
+    regs[25] = 0x0000000400000003
+    regs[26] = 0x0000000600000005
+    regs[27] = 0x0000000800000007
+    // SHUFPS XMM0,XMM1,0x1b / PSHUFD XMM0,XMM0,0x1b
+    let code: Vec<u8> = [0x0f,0xc6,0xc1,0x1b,0x66,0x0f,0x70,0xc0,0x1b]
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0x0000000600000005 && regs[25] == 0x0000000400000003
+    regs[XRIP] = XR_TEST_BASE
+    regs[26] = std.u64.MAX
+    regs[27] = 0
+    let paddd: Vec<u8> = [0x66,0x0f,0xfe,0xc1]
+    assert xr_run(paddd, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0x0000000500000004 && regs[25] == 0x0000000400000003
+}
+
+test "reference unordered comparisons clear signed flags and preserve NaN payload rules" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 1)
+    regs[24] = 0x7ff8000000000010
+    regs[26] = 0x4000000000000000
+    regs[XFLAGS] = XR_OF | XR_SF
+    let ucomisd: Vec<u8> = [0x66,0x0f,0x2e,0xc1]
+    assert xr_run(ucomisd, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[XFLAGS] == (XR_CF | XR_PF | XR_ZF)
+    assert xr_float32("minss", 0, 0x80000000)? == 0x80000000
+    assert xr_float32("maxss", 0x7fc00012, 0x3f800000)? == 0x3f800000
+    assert xr_float32("addss", 0x7f800012, 0)? == 0x7fc00012
+    assert xr_float64("mulsd", 0, 0x7ff0000000000000)? == 0xfff8000000000000
+    assert xr_float64("sqrtsd", regs[24], 0xbff0000000000000)? == 0xfff8000000000000
+}
+
+test "reference SSE conversions use signed integers and invalid result sentinels" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 2)
+    regs[0] = 0xfffffffffffffffb
+    regs[25] = 42
+    // CVTSI2SD XMM0,RAX / CVTTSD2SI ECX,XMM0
+    let code: Vec<u8> = [0xf2,0x48,0x0f,0x2a,0xc0,0xf2,0x0f,0x2c,0xc8]
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0xc014000000000000 && regs[25] == 42
+    assert regs[1] == 0xfffffffb
+    assert xr_truncate(std.f64.NAN, 4) == 0x80000000
+    assert xr_truncate(std.f64.INFINITY, 8) == 0x8000000000000000
+    assert xr_truncate(2147483648.0, 4) == 0x80000000
+    assert xr_truncate(-7.875, 4) == 0xfffffff9
+}
+
+test "reference recognizes SSE truncation with a memory source and integer destination" {
+    let memory: Vec<u8> = [0,0,0xf8,0xc0]
+    let regs = xr_state(memory.len(), 1)
+    regs[0] = XR_TEST_BASE
+    // CVTTSS2SI ECX,dword [RAX]. No XMM register appears in this form.
+    let code: Vec<u8> = [0xf3,0x0f,0x2c,0x08]
+    assert xr_run(code, mut regs, mut memory, [1]) == XUNMAPPED
+    assert regs[1] == 0xfffffff9
+}

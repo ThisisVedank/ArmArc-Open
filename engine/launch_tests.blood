@@ -1,0 +1,17 @@
+namespace engine
+
+test "only explicit service rejections qualify for Wine retry" {
+    assert unsupported_service("GetModuleHandleW can return only the current module")
+    assert unsupported_service("Unsupported ID3D11Device method slot 88")
+    assert !unsupported_service("Invalid QueryPerformanceCounter result pointer")
+    assert !unsupported_service("Guest fault at 0x1000")
+    assert !unsupported_service("Instruction limit at 0x4000")
+}
+
+test "launcher marker permits a single fixed width token" {
+    assert valid_launch_token("0123456789abcdef0123456789abcdef")
+    assert !valid_launch_token("")
+    assert !valid_launch_token("0123456789abcdef0123456789abcde\n")
+    assert !valid_launch_token("0123456789abcdef0123456789abcdeG")
+    assert !valid_launch_token("0123456789abcdef0123456789abcdef0")
+}

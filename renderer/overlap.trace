@@ -1,0 +1,6 @@
+# One 64x32 RGBA8_UNORM render target, constant buffer bound to b0.
+ClearRenderTargetView 18 28 52
+UpdateSubresource 4 3 36 23 255 180 30
+Draw 6 0
+UpdateSubresource 24 12 59 27 60 236 148
+Draw 6 0

@@ -1,0 +1,81 @@
+namespace engine
+
+// Emit raw accepted encodings in a COFF object for Apple's independent
+// disassembler. A NOP after each instruction exposes length disagreements.
+// Neither the generated object nor any guest executable is run.
+priv fn xdo_emit(mut assembly: str, prefix: [u8], full: bool) -> u64 {
+    let bytes: Vec<u8> = Vec.filled(19, 0)
+    for i in 0..prefix.len() { bytes[i] = prefix[i] }
+    let state: u64 = 0x31a84d35e7026399
+    let count: u64 = 0
+    let limit: u64 = if full { 65536 } else { 256 }
+    for i in 0..limit {
+        let pair = if full { i } else { i * 256 + (i * 73 + 7) % 256 }
+        state = xd_fill_pair(mut bytes, prefix.len(), pair, state)
+        let .Some(ins) = xdecode(bytes, 0) else { continue }
+        if full && ins.size < prefix.len() + 2 && pair % 256 != 0 { continue }
+        assembly.push(".byte ")
+        for j in 0..ins.size { assembly.push("${bytes[j]},") }
+        assembly.push("144\n")
+        count += 1
+    }
+    count
+}
+
+priv fn xdo_compare(dir: str, assembly: str, count: u64)
+        needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("$dir/cases.s", assembly)?
+    let build = std.sys.command("/usr/bin/xcrun")
+    build.cwd = dir.clone()
+    build.args = ["clang", "--no-default-config", "--target=x86_64-pc-windows-msvc", "-c", "cases.s", "-o", "cases.obj"]
+    build.timeout_ns = 20000000000
+    let built = std.sys.Process.run_status(build)?
+    if built.status != .Code(0) { std.sys.Stdio.eprintln(built.stderr) }
+    assert built.status == .Code(0)
+    let disasm = std.sys.command("/usr/bin/xcrun")
+    disasm.cwd = dir.clone()
+    disasm.args = ["objdump", "-d", "-M", "intel", "--print-imm-hex", "cases.obj"]
+    disasm.timeout_ns = 20000000000
+    let result = std.sys.run_bytes(disasm, 16777216)?
+    if result.status != .Code(0) { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(result.stderr)) }
+    assert result.status == .Code(0) && !result.truncated && !result.timed_out
+    let listing = std.text.from_utf8_slice(result.stdout.view_of())?
+    match xda_listing(listing) {
+        .Ok(rows) => assert rows == count * 2,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln(reason)
+            assert false
+        }
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 240000)
+test "xdecode compares generated encodings with LLVM disassembly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-decode-")?
+        defer { tmp.close_quiet() }
+        let full = (std.sys.Env.var("ARMARC_XDECODE_STRESS") ?? "") == "1"
+        let prefixes: Vec<Vec<u8>> = [
+            [], [0x66], [0x48], [0x4f], [0x66,0x45], [0x0f],
+            [0x66,0x0f], [0x48,0x0f], [0x4f,0x0f], [0x66,0x45,0x0f],
+            [0xf3,0x0f], [0xf2,0x0f], [0xf3,0x4d,0x0f], [0xf2,0x4d,0x0f],
+            [0x66,0x4f,0x0f], [0x66,0x48,0x0f], [0xf3], [0xf3,0x66],
+            [0x66,0xf3], [0x2e], [0x67], [0xf3,0x4f], [0xf2,0x45,0x0f],
+            [0xf3,0x45,0x0f], [0x66,0x48], [0x40], [0x66,0x40,0x0f],
+            [0x40,0x0f], [0x66,0x4f], [0x66,0x41], [0x2e,0x0f], [0x67,0x0f]
+        ]
+        let assembly = ".text\n"
+        let total: u64 = 0
+        for p in prefixes {
+            let n = xdo_emit(mut assembly, p, full)
+            total += n
+            if full {
+                xdo_compare(tmp.path(), assembly, n)?
+                assembly = ".text\n"
+            }
+        }
+        if !full { xdo_compare(tmp.path(), assembly, total)? }
+        std.sys.Stdio.write_out("Matched $total generated instruction encodings across ${prefixes.len()} prefix sets.\n")?
+    }
+}

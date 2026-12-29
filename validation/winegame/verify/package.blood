@@ -1,0 +1,6 @@
+Package {
+    name: "world"
+    version: "0.1.0"
+    entry: "world.main"
+    caps: [.Fs, .Stdio, .Env]
+}

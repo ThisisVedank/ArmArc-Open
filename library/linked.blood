@@ -1,0 +1,57 @@
+namespace library
+
+// A local Mac version or independently managed launcher. Nothing from a PC
+// library can populate this field. Opening this app never passes the EXE.
+@derive(std.Json)
+priv struct AppLink {
+    exe: str
+    path: str
+}
+
+priv fn app_bundle(path: str) -> bool needs { std.sys.Fs } {
+    if !shortcut_path(path) { return false }
+    for dir in [path.clone(), "$path/Contents"] {
+        let .Ok(meta) = try std.sys.Fs.lstat(dir) else { return false }
+        if meta.kind != .Dir { return false }
+    }
+    let .Ok(plist) = try std.sys.Fs.lstat("$path/Contents/Info.plist") else { return false }
+    plist.kind == .File && plist.len > 0
+}
+
+priv fn link_game_app(mut store: Store, mut state: Library, path: str) -> Option<str> needs { std.sys.Fs } {
+    if state.index < 2 || state.index >= state.games.len() { return .Some("Select an imported game.") }
+    if !path.is_empty() && !app_bundle(path) { return .Some("Choose an available local .app bundle.") }
+    let old = state.games[state.index].linked.clone()
+    state.games[state.index].linked = path.clone()
+    if persist(mut store, preferences(state, .None)) is .Err(reason) {
+        state.games[state.index].linked = move old
+        return .Some(reason.clone())
+    }
+    .None
+}
+
+priv fn linked_command(state: Library) -> Option<std.sys.Command> needs { std.sys.Fs } {
+    if state.index < 2 || state.index >= state.games.len() { return .None }
+    let path = state.games[state.index].linked
+    if !app_bundle(path) { return .None }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = [path.clone()]
+    cmd.timeout_ns = 12000000000
+    .Some(move cmd)
+}
+
+priv fn open_linked(session: Session, state: Library) -> bool needs { Kit, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if session.hidden || state.index < 2 { return true }
+    let path = state.games[state.index].linked
+    if !alert(Dialog { header: "Open the linked Mac app?", first: "Cancel", second: "Open",
+        body: "${display_path(path)}\n\nThis opens the app independently. It may use different saves and settings. Only open an app you trust." }) { return true }
+    let .Some(cmd) = linked_command(state) else {
+        notice("App unavailable", "Unlink this app and choose its current location.")
+        return true
+    }
+    cmd.env = .Some(child_env(.Native, false, false))
+    let job = run_job(session, cmd, .Inspect)
+    if job.quit { return false }
+    if !job.check.ok { notice("Could not open the app", job.check.detail) }
+    true
+}

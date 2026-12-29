@@ -1,0 +1,87 @@
+namespace engine
+
+@derive(Copy)
+priv struct PointerChange {
+    frame: u64
+    x: u64
+    y: u64
+    buttons: u64
+}
+
+priv fn mouse_replay(text: str) -> Result<Vec<PointerChange>,str> {
+    if text.len() > 1048576 { return .Err("Pointer replay exceeds one MiB") }
+    let events: Vec<PointerChange> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let row = line.split("\t")
+        if row.len() != 4 || events.len() >= 16384 {
+            return .Err("Use up to 16384 tab-separated rows of frame, x, y and mouse button mask")
+        }
+        let frame = std.num.parse_u64(row[0]) ?? std.u64.MAX
+        let x = std.num.parse_u64(row[1]) ?? std.u64.MAX
+        let y = std.num.parse_u64(row[2]) ?? std.u64.MAX
+        let mask = std.num.parse_u64(row[3]) ?? std.u64.MAX
+        if frame >= 1000000 || (!events.is_empty() && events[events.len()-1].frame >= frame) {
+            return .Err("Mouse frame numbers must increase from 0 to 999999")
+        }
+        if x > 32767 || y > 32767 || (mask & 19) != mask {
+            return .Err("Invalid client coordinate or mouse button mask")
+        }
+        events.push(PointerChange { frame, x, y, buttons: mask })
+    }
+    if events.is_empty() { return .Err("Empty mouse replay") }
+    .Ok(move events)
+}
+
+// The event queue models Windows client coordinates, including negative
+// positions while dragging outside the content rectangle.
+priv fn pointer_word(x: i64, y: i64) -> u64 {
+    ((x & 65535).to_u64()) | ((y & 65535).to_u64() << 16u64)
+}
+
+priv fn post_keys(mut view: Presenter, mut win: WinState) {
+    if !win.open || win.user.pc == 0 { return }
+    if view.posted.is_empty() { view.posted = Vec.filled(256, 0) }
+    for i in 1..255 {
+        if i == 1 || i == 2 || i == 4 || view.posted[i] == win.keys[i] { continue }
+        let down = win.keys[i] != 0
+        let msg: u64 = if down { 0x100 } else { 0x101 }
+        let detail: u64 = if down { 1 } else { 0xc0000001 }
+        if win_post(mut win, msg, i, detail) { view.posted[i] = win.keys[i] }
+    }
+}
+
+priv fn replay_pointer(mut p: ArcPointer, mut win: WinState, event: PointerChange) {
+    let x = event.x.to_i64()
+    let y = event.y.to_i64()
+    let pos = pointer_word(x, y)
+    if !p.inside || p.x != x || p.y != y {
+        let _ = win_post(mut win, 0x200, p.buttons, pos)
+        p.inside = true
+        p.x = x
+        p.y = y
+    }
+    for bit in [1u64, 2, 16] {
+        if ((p.buttons ^ event.buttons) & bit) == 0 { continue }
+        let key: u64 = if bit == 16 { 4 } else { bit }
+        let msg: u64 = match bit { 1 => 0x201, 2 => 0x204, _ => 0x207 }
+        let down = (event.buttons & bit) != 0
+        win.keys[key] = if down { 1 } else { 0 }
+        p.buttons = p.buttons ^ bit
+        let _ = win_post(mut win, if down { msg } else { msg + 1 }, p.buttons, pos)
+    }
+}
+
+priv fn replay_input(mut view: Presenter, mut win: WinState, settings: RunOptions, mut key: u64, mut mouse: u64) {
+    update_replay(settings.changes, mut key, view.frames, mut win.keys)
+    post_keys(mut view, mut win)
+    if win.open && !settings.mouse.is_empty() {
+        if mouse < settings.mouse.len() && settings.mouse[mouse].frame == view.frames {
+            replay_pointer(mut view.pointer, mut win, settings.mouse[mouse])
+            mouse += 1
+        }
+        win.keys[1] = (view.pointer.buttons & 1).to_u8()
+        win.keys[2] = ((view.pointer.buttons >> 1u64) & 1).to_u8()
+        win.keys[4] = ((view.pointer.buttons >> 4u64) & 1).to_u8()
+    }
+}

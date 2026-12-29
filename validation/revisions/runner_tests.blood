@@ -1,0 +1,127 @@
+namespace revisions
+
+test "the short workloads match both original Windows files and their published tags" {
+    provide { std.sys.Host } {
+        let works = workloads()
+        for i in 0..2 {
+            let folder = if i == 0 { "../../games/skyline" } else { "../../games/aster" }
+            let exe = std.sys.Fs.read_regular_bounded_nofollow("$folder/${works[i].file}", 1048576)?
+            let tags = std.sys.Fs.read_regular_bounded_nofollow("$folder/verify.txt", 128)?
+            assert digest(exe.view_of()) == works[i].hash
+            assert std.bytes.eq(tags.view_of(), works[i].tags)
+        }
+        assert works[2].tags == std.text.repeat(works[0].tags, 12)
+        assert works[2].tags.len() == 432
+    }
+}
+
+test "order is balanced in every three rounds and covers all six permutations" {
+    for w in 0..3 {
+        let used: Vec<u64> = []
+        for round in 0..6 {
+            let a = revision_at(round, w, 0)
+            let b = revision_at(round, w, 1)
+            let c = revision_at(round, w, 2)
+            assert a < 3 && b < 3 && c < 3 && a != b && a != c && b != c
+            let mark = a * 100 + b * 10 + c
+            assert !used.contains(mark)
+            used.push(mark)
+        }
+        for start in [0u64, 3u64] {
+            for position in 0..3 {
+                let occupied: Vec<u64> = []
+                for i in 0..3 {
+                    let rev = revision_at(start + i, w, position)
+                    assert !occupied.contains(rev)
+                    occupied.push(rev)
+                }
+            }
+        }
+    }
+}
+
+test "timing record changes but the 432 game bytes must remain identical" {
+    let works = workloads()
+    let replay = works[2]
+    let first = "${replay.tags}QPC 000000003b9aca00 000000001dcd6500\n"
+    let second = "${replay.tags}QPC 0000000000989680 00000000004c4b40\n"
+    let .Some(a) = verify_output(replay, first, 600000000) else { assert false; return }
+    let .Some(b) = verify_output(replay, second, 600000000) else { assert false; return }
+    assert a.ns == b.ns && b.ns == 500000000 && a.ticks != b.ticks
+    assert verify_output(replay, first, 10000000).is_none()
+    assert verify_output(replay, "X$first", 600000000).is_none()
+    for end in [
+        "", "QPC 000000003b9aca00 000000001dcd6500",
+        "QPC 000000003b9aca00 000000001dcd6500\n\n",
+        "QPC 000000003b9aca00 000000001dcd650g\n",
+        "QPC ffffffffffffffff ffffffffffffffff\n",
+        "QPC 000000003b9aca00 0000000000000000\n",
+        "QPC 0000000000000000 00000000004c4b40\n"
+    ] {
+        assert verify_output(replay, "${replay.tags}$end", 600000000).is_none()
+    }
+    assert verify_output(works[0], "${works[0].tags}\n", 500).is_none()
+}
+
+test "cache state, unique stats, guest counters, status and output must agree" {
+    let works = workloads()
+    let w = works[0]
+    let stats = "run_ns=800 dispatch_ns=700 setup_ns=100 cache_ns=40 instructions_static=7001 asm_bytes=1 cache=hit\nguest_status=0 stdout_bytes=36 host_events=10 sleep_ns=0 frames=0"
+    let valid = "$stats instructions=165483566"
+    assert checked(w, .Code(0), w.tags, valid, "hit", 950).is_some()
+    assert checked(w, .Code(0), w.tags, "$valid future_counter=90", "hit", 950).is_some()
+    assert checked(w, .Code(1), w.tags, valid, "hit", 950).is_none()
+    assert checked(w, .Signal(9), w.tags, valid, "hit", 950).is_none()
+    assert checked(w, .Code(0), w.tags, valid, "miss", 950).is_none()
+    assert checked(w, .Code(0), w.tags, valid, "hit", 850).is_none()
+    assert checked(w, .Code(0), w.tags, stats, "hit", 950).is_none()
+    assert checked(w, .Code(0), w.tags, "$stats instructions=165483567", "hit", 950).is_none()
+    assert checked(w, .Code(0), std.text.repeat("X", 36), valid, "hit", 950).is_none()
+    for extra in ["cache=hit", "frames=0", "bad", "key=-1", "future=text", "a=7=1", "key=18446744073709551616"] {
+        assert checked(w, .Code(0), w.tags, "$valid $extra", "hit", 950).is_none()
+    }
+}
+
+test "child command fixes the cache, enables counters and clears ambient game settings" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ARMARC_NATIVE_CACHE", "/Other")
+        std.sys.Env.Test.set("ARMARC_AFP", "0")
+        std.sys.Env.Test.set("ARMARC_MUTE", "0")
+        let cmd = command("/Private Space", "region", workloads()[1], "/Private Space/log")
+        let env = cmd.env ?? []
+        assert cmd.cwd == "/Private Space"
+        assert cmd.program == "/Private Space/bin/region"
+        assert cmd.args == ["run", "/Private Space/guests/aster.exe", "--logic"]
+        assert env.contains("ARMARC_STATS=1") && env.contains("ARMARC_MUTE=1")
+        assert env.contains("ARMARC_NATIVE_CACHE=/Private Space/cache-aster-region")
+        assert !env.contains("ARMARC_NATIVE_CACHE=/Other") && !env.contains("ARMARC_AFP=0")
+    }
+}
+
+test "median uses the two middle values and p95 the nearest rank" {
+    let values: Vec<u64> = []
+    for i in 0..20 { values.push(200 - i * 10) }
+    let d = distribution(mut values)
+    assert d.middle == 105 && d.minimum == 10 && d.maximum == 200 && d.p95 == 190
+    assert speedup(400, 100) == "4.000"
+    assert speedup(2, 3) == "0.667"
+    assert speedup(1, 16) == "0.063"
+}
+
+test "summaries exclude all zero-index launches and compare medians in the right direction" {
+    let rows: Vec<Sample> = []
+    let works = workloads()
+    for r in 0..3 {
+        for trial in 0..4 {
+            let n: u64 = if trial == 0 { 999999 } else { 100 * trial / (1u64 << r) }
+            let value = Measurement {
+                run: n, dispatch: n, setup: n, total: 2 * n, cache_ns: 1,
+                assembly: 2, static_ops: 3, clock: Clock {}
+            }
+            rows.push(Sample { work: 0, revision: r, trial, value: move value })
+        }
+    }
+    let report = summary(works[0..1], rows, 3)
+    assert report.contains("prism\trun_ns\t3\t200\t100\t300\t300\t100\t50\t150\t150\t50\t25\t75\t75\t2.000\t2.000\t4.000\n")
+    assert !report.contains("999999") && !report.contains("qpc_ns")
+}

@@ -1,0 +1,61 @@
+namespace runtime
+
+priv fn example_settings() -> CacheSettings {
+    CacheSettings { version: "v", flags: "f", host: "h", compiler: "c", sdk: "s" }
+}
+
+test "native key separates inputs, emitted code, compiler, ABI, host, link flags and SDK" {
+    let settings = example_settings()
+    let identity = cache_identity("PE", "asm", settings)
+    assert identity == cache_identity("PE", "asm", example_settings())
+    assert identity != cache_identity("Pe", "asm", settings)
+    assert identity != cache_identity("PE", "ASM", settings)
+    assert cache_identity("PE", "asm", settings) != cache_identity("PEa", "sm", settings)
+    for i in 0..5 {
+        let changed = example_settings()
+        match i {
+            0 => { changed.version = "other" }
+            1 => { changed.flags = "other" }
+            2 => { changed.host = "other" }
+            3 => { changed.compiler = "other" }
+            _ => { changed.sdk = "other" }
+        }
+        assert identity != cache_identity("PE", "asm", changed)
+    }
+}
+
+// MemFs has no executable permissions. Give just the fake binary the execute
+// bit so tests exercise the on-disk format without linking or running a file.
+priv layer ExecutableMetadata: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let info = std.sys.Fs.lstat(path)?
+        if path.ends_with("/program") { info.mode = 0o755 }
+        info
+    }
+    ..
+}
+
+test "cache accepts complete entries and rejects altered code, data and markers" {
+    provide { std.sys.MemFs, ExecutableMetadata } {
+        let identity = cache_identity("PE", "asm", example_settings())
+        std.sys.Fs.make_dir_all("slot")?
+        assert !cache_valid("slot", identity, "asm")
+        std.sys.Fs.write_atomic("slot/program.s", "asm")?
+        std.sys.Fs.write_atomic("slot/program", "bytes")?
+        assert !cache_valid("slot", identity, "asm")
+        let marker = artifact_record("slot", identity, "asm") ?? ""
+        assert !marker.is_empty()
+        std.sys.Fs.write_atomic("slot/ready", marker)?
+        assert cache_valid("slot", identity, "asm")
+        assert !cache_valid("slot", "other", "asm")
+        assert !cache_valid("slot", identity, "different")
+        std.sys.Fs.write_atomic("slot/program", "bytes!")?
+        assert !cache_valid("slot", identity, "asm")
+        std.sys.Fs.write_atomic("slot/program", "bytes")?
+        std.sys.Fs.write_atomic("slot/program.s", "xyz")?
+        assert !cache_valid("slot", identity, "asm")
+        std.sys.Fs.write_atomic("slot/program.s", "asm")?
+        std.sys.Fs.write_atomic("slot/ready", "broken")?
+        assert !cache_valid("slot", identity, "asm")
+    }
+}

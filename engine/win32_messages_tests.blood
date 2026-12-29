@@ -1,0 +1,107 @@
+namespace engine
+
+test "win32 mouse delivery preserves signed client coordinates and the logical screen position" {
+    let f = win_fixture()?
+    assert !win_post(mut f.state, 0x201, 1, 0)
+    assert wt_registered(mut f)
+    f.state.millis = 0x100000037
+    assert win_post(mut f.state, 0x200, 0, 0)
+    assert win_post(mut f.state, 0x200, 0, 0x0002fffd)
+    assert win_post(mut f.state, 0x201, 1, 0x0002fffd)
+    assert f.state.user.queue.len() == 2
+    win_test_arg(mut f, 4, 1)
+    assert wt_user(mut f, "PeekMessageA", WT_MSG, WIN_HWND, 0x201, 0x201) == .Ok(0)
+    assert f.regs[0] == 1
+    assert std.bytes.load_u64_le(f.bytes, 0x1800) == WIN_HWND
+    assert std.bytes.load_u32_le(f.bytes, 0x1808) == 0x201
+    assert std.bytes.load_u64_le(f.bytes, 0x1810) == 1
+    assert std.bytes.load_u64_le(f.bytes, 0x1818) == 0x0002fffd
+    assert std.bytes.load_u32_le(f.bytes, 0x1820) == 55
+    assert std.bytes.load_u32_le(f.bytes, 0x1824) == 72
+    assert std.bytes.load_u32_le(f.bytes, 0x1828) == 122
+    assert wt_user(mut f, "DispatchMessageA", WT_MSG, 0, 0, 0) == .Ok(8)
+    assert f.state.callback.msg == 0x201 && f.state.callback.wparam == 1
+    assert f.state.callback.lparam == 0x0002fffd
+    assert wt_user(mut f, "GetCursorPos", WT_BASE + 0x1ffc, 0, 0, 0) == .Ok(0)
+    assert std.bytes.load_u64_le(f.bytes, 0x1ffc) == 0x7a00000048
+    assert wt_user(mut f, "ScreenToClient", WIN_HWND, WT_BASE + 0x1ffc, 0, 0) == .Ok(0)
+    assert std.bytes.load_u64_le(f.bytes, 0x1ffc) == 0x2fffffffd
+    assert wt_user(mut f, "ClientToScreen", WIN_HWND, WT_BASE + 0x1ffc, 0, 0) == .Ok(0)
+    assert std.bytes.load_u64_le(f.bytes, 0x1ffc) == 0x7a00000048
+    f.perms[2] = 1
+    assert wt_user(mut f, "ScreenToClient", WIN_HWND, WT_BASE + 0x1ffc, 0, 0).is_err()
+    assert std.bytes.load_u64_le(f.bytes, 0x1ffc) == 0x7a00000048
+    assert wt_lresult(mut f, 91) == .Ok(0) && f.regs[0] == 91
+    assert wt_user(mut f, "PeekMessageW", WT_MSG, 0, 0, 0) == .Ok(0)
+    assert std.bytes.load_u32_le(f.bytes, 0x1808) == 0x200
+    assert f.state.user.queue.is_empty()
+    assert wt_user(mut f, "LoadCursorA", 0, 0x7f89, 0, 0) == .Ok(0)
+    let hand = f.regs[0]
+    assert hand != 0 && wt_user(mut f, "SetCursor", hand, 0, 0, 0) == .Ok(0)
+    assert f.state.cursor_id == 0x7f89
+    assert wt_user(mut f, "SetCursor", 0, 0, 0, 0) == .Ok(0)
+    assert f.regs[0] == hand && f.state.cursor_id == 0
+    assert wt_user(mut f, "GetSystemMetrics", 0, 0, 0, 0) == .Ok(0)
+    assert f.regs[0] == 1920
+}
+
+test "win32 blocking message resumes recheck permissions and preserve filters and keyboard input" {
+    let f = win_fixture()?
+    assert win_test_open(mut f, 10, 8)
+    assert wt_user(mut f, "GetMessageA", WT_MSG, 0, 0x100, 0x101) == .Ok(9)
+    assert win_invoke(mut f, "kernel32.dll", "GetTickCount").is_err()
+    assert win_post(mut f.state, 0x201, 1, 0x40002)
+    assert win_message_resume(mut f.state, mut f.regs, mut f.bytes, f.perms) == .Ok(9)
+    assert win_post(mut f.state, 0x100, 72, 1)
+    f.perms[1] = 1
+    assert win_message_resume(mut f.state, mut f.regs, mut f.bytes, f.perms).is_err()
+    assert f.state.user.queue.len() == 2
+    f.perms[1] = 3
+    assert win_message_resume(mut f.state, mut f.regs, mut f.bytes, f.perms) == .Ok(0)
+    assert f.regs[0] == 1 && std.bytes.load_u32_le(f.bytes, 0x1808) == 0x100
+    assert std.bytes.load_u64_le(f.bytes, 0x1810) == 72
+    assert win_message_resume(mut f.state, mut f.regs, mut f.bytes, f.perms).is_err()
+    assert wt_user(mut f, "TranslateMessage", WT_MSG, 0, 0, 0) == .Ok(0)
+    assert f.regs[0] == 1
+    assert wt_user(mut f, "GetMessageW", WT_MSG, WIN_HWND, 0, 0) == .Ok(0)
+    assert f.regs[0] == 1 && std.bytes.load_u32_le(f.bytes, 0x1808) == 0x201
+    assert wt_user(mut f, "GetMessageW", WT_MSG, WIN_HWND, 0, 0) == .Ok(0)
+    assert f.regs[0] == 1 && std.bytes.load_u32_le(f.bytes, 0x1808) == 0x102
+    assert std.bytes.load_u64_le(f.bytes, 0x1810) == 104
+    assert wt_user(mut f, "GetMessageA", WT_MSG, 0, 0x400, 0x401) == .Ok(9)
+    assert win_post(mut f.state, 0x12, 55, 0)
+    assert win_message_resume(mut f.state, mut f.regs, mut f.bytes, f.perms) == .Ok(0)
+    assert f.regs[0] == 0 && std.bytes.load_u32_le(f.bytes, 0x1808) == 0x12
+    assert std.bytes.load_u64_le(f.bytes, 0x1810) == 55
+    assert wt_user(mut f, "GetMessageA", WT_MSG, 42, 0, 0) == .Ok(0)
+    assert f.regs[0] == WIN_MASK && f.state.last_error == 1400
+}
+
+test "win32 queue limits, thread posts and bounded message-only waits" {
+    let f = win_fixture()?
+    assert win_test_open(mut f, 4, 4)
+    win_test_arg(mut f, 4, WIN_MASK)
+    assert wt_user(mut f, "MsgWaitForMultipleObjects", 0, 0, 0, 30) == .Ok(3)
+    assert f.regs[0] == 0x102 && f.state.sleep_ms == 30
+    assert wt_user(mut f, "MsgWaitForMultipleObjects", 0, 0, 0, 0) == .Ok(0)
+    assert f.regs[0] == 0x102
+    assert wt_user(mut f, "MsgWaitForMultipleObjects", 0, 0, 0, WIN_MASK).is_err()
+    assert wt_user(mut f, "MsgWaitForMultipleObjects", 1, 0, 0, 30).is_err()
+    assert wt_user(mut f, "PostMessageW", 0, 0x501, 7, 40) == .Ok(0)
+    assert f.regs[0] == 1
+    assert wt_user(mut f, "MsgWaitForMultipleObjects", 0, 0, 0, 30) == .Ok(0)
+    assert f.regs[0] == 0
+    assert wt_user(mut f, "GetMessageW", WT_MSG, std.u64.MAX, 0, 0) == .Ok(0)
+    assert std.bytes.load_u64_le(f.bytes, 0x1800) == 0
+    assert std.bytes.load_u32_le(f.bytes, 0x1808) == 0x501
+    assert std.bytes.load_u64_le(f.bytes, 0x1818) == 40
+    for i in 0..1024 { assert win_post(mut f.state, 0x400, i, 0) }
+    assert !win_post(mut f.state, 0x400, 0, 0)
+    assert wt_user(mut f, "PostMessageA", WIN_HWND, 0x400, 0, 0) == .Ok(0)
+    assert f.regs[0] == 0 && f.state.last_error == 1816
+    assert win_post(mut f.state, 0x12, 5, 0)
+    assert wt_user(mut f, "GetMessageA", WT_MSG, 0, 0x100, 0x101) == .Ok(0)
+    assert f.regs[0] == 0 && std.bytes.load_u32_le(f.bytes, 0x1808) == 0x12
+    assert wt_user(mut f, "DefWindowProcA", WIN_HWND, 0x10, 0, 0) == .Ok(0)
+    assert f.regs[0] == 0 && !f.state.open && f.state.user.queue.is_empty()
+}

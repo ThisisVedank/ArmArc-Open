@@ -1,0 +1,121 @@
+namespace engine
+
+// State is already quantized to the three DWORDs of an XINPUT_GAMEPAD.
+// Native object identities stay in the host and never enter guest memory.
+@derive(Copy)
+priv struct XiFrame {
+    buttons: u32 = 0
+    left: u32 = 0
+    right: u32 = 0
+}
+
+priv const XI_BUTTONS: u32 = 0xf3ff
+priv const XI_DISCONNECTED: u64 = 1167
+priv const XI_BAD_ARGUMENTS: u64 = 160
+priv const XI_UNSUPPORTED: u64 = 50
+
+@derive(Copy)
+priv struct XiSlot {
+    token: u64 = 0
+    packet: u32 = 0
+    supported: u32 = XI_BUTTONS
+    frame: XiFrame = XiFrame {}
+}
+
+pub struct XInput {
+    priv slots: [XiSlot; 4] = [XiSlot {}, XiSlot {}, XiSlot {}, XiSlot {}]
+    priv enabled: bool = true
+    priv source: u8 = 0
+    priv previous_poll: Option<u64> = .None
+}
+
+priv fn xinput_arity(dll: str, name: str) -> Option<u64> {
+    if dll != "xinput1_3.dll" && dll != "xinput1_4.dll" && dll != "xinput9_1_0.dll" { return .None }
+    match name {
+        "XInputGetState" | "XInputSetState" => .Some(2),
+        "XInputGetCapabilities" => .Some(3),
+        "XInputEnable" if dll != "xinput9_1_0.dll" => .Some(1),
+        _ => .None
+    }
+}
+
+priv fn xi_changed(a: XiFrame, b: XiFrame) -> bool {
+    a.buttons != b.buttons || a.left != b.left || a.right != b.right
+}
+
+priv fn xi_next(packet: u32) -> u32 {
+    if packet == 0xffffffff { 0 } else { packet + 1 }
+}
+
+// Disabled slots continue to sample the latest physical state. Packet numbers
+// describe changes visible to the guest, including a disconnect and reconnect.
+priv fn xi_update(mut pad: XInput, index: u64, token: u64, frame: XiFrame, supported: u32) {
+    let slot = pad.slots[index]
+    let changed = token != slot.token || (pad.enabled && xi_changed(slot.frame, frame))
+    let packet = if changed { xi_next(slot.packet) } else { slot.packet }
+    pad.slots[index] = XiSlot { token, packet, frame, supported: supported & XI_BUTTONS }
+}
+
+priv fn xi_enable(mut pad: XInput, enabled: bool) {
+    if pad.enabled == enabled { return }
+    pad.enabled = enabled
+    for i in 0..4 {
+        let slot = pad.slots[i]
+        if slot.token != 0 && xi_changed(slot.frame, XiFrame {}) {
+            pad.slots[i].packet = xi_next(slot.packet)
+        }
+    }
+}
+
+priv fn xi_store(mut memory: [u8], at: u64, frame: XiFrame) {
+    std.bytes.store_u32_le_slice(mut memory, at, frame.buttons)
+    std.bytes.store_u32_le_slice(mut memory, at + 4, frame.left)
+    std.bytes.store_u32_le_slice(mut memory, at + 8, frame.right)
+}
+
+// The guest dispatcher has validated the import name and saved the return
+// address. All supported calls use only the first three Win64 arguments.
+priv fn xinput_call(mut pad: XInput, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    if regs.len() < XSTATE { return .Err("Missing Win64 register state for XInput") }
+    let index = regs[1] & WIN_MASK
+    if name == "XInputEnable" {
+        xi_enable(mut pad, index != 0)
+        return .Ok(0)
+    }
+    let caps = name == "XInputGetCapabilities"
+    let rumble = name == "XInputSetState"
+    if !caps && !rumble && name != "XInputGetState" { return .Err("Unsupported XInput function $name") }
+    let ptr = if caps { regs[8] } else { regs[2] }
+    if index >= 4 || ptr == 0 || (caps && (regs[2] & WIN_MASK) > 1) {
+        regs[0] = XI_BAD_ARGUMENTS
+        return .Ok(0)
+    }
+    let slot = pad.slots[index]
+    if slot.token == 0 {
+        regs[0] = XI_DISCONNECTED
+        return .Ok(0)
+    }
+    let length: u64 = if caps { 20 } else if rumble { 4 } else { 16 }
+    let access: u8 = if rumble { 1 } else { 2 }
+    let .Some(at) = win_span(regs[XBASE], memory.len(), perms, ptr, length, access) else {
+        return .Err("Invalid $name guest buffer")
+    }
+    if rumble {
+        // Stopping already-silent motors succeeds. Never actuate hardware.
+        regs[0] = if std.bytes.load_u32_le(memory, at) == 0 { 0 } else { XI_UNSUPPORTED }
+        return .Ok(0)
+    }
+    if caps {
+        // Gamepad type and subtype, no headset, wireless or feedback flags.
+        win_put32(mut memory, at, 0x0101)
+        xi_store(mut memory, at + 4, XiFrame {
+            buttons: slot.supported | 0xffff0000, left: 0xffffffff, right: 0xffffffff
+        })
+        win_put32(mut memory, at + 16, 0)
+    } else {
+        win_put32(mut memory, at, slot.packet.to_u64())
+        xi_store(mut memory, at + 4, if pad.enabled { slot.frame } else { XiFrame {} })
+    }
+    regs[0] = 0
+    .Ok(0)
+}

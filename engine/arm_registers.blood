@@ -1,0 +1,57 @@
+namespace engine
+
+// Windows x64 argument/return registers, the stack and R10 stay in CPU
+// registers across guest branch targets. The native entry is a leaf except
+// for local page-check subroutines. They may only clobber x4, x5, x9, x10.
+// x14 remains available for SIMD alignment faults. Never touch Darwin x18.
+priv fn ax_pin(reg: u64) -> u64 {
+    match reg {
+        0 => 11,
+        1 => 12,
+        2 => 13,
+        4 => 28,
+        8 => 15,
+        9 => 16,
+        10 => 17,
+        _ => 0
+    }
+}
+
+priv fn ax_pins(mut s: str, store: bool) {
+    let pair = if store { "stp" } else { "ldp" }
+    let one = if store { "str" } else { "ldr" }
+    s.push("    $pair x11, x12, [x19]\n    $one x13, [x19, #16]\n    $one x28, [x19, #32]\n")
+    s.push("    $pair x15, x16, [x19, #64]\n    $one x17, [x19, #80]\n")
+}
+
+// Standalone SIMD and wide-integer emitters share a memory-backed adapter
+// with the eager engine. Synchronize exactly the operands they can touch.
+priv fn ax_sync(mut s: str, reg: u64, store: bool) {
+    let pin = ax_pin(reg)
+    if pin == 0 { return }
+    let op = if store { "str" } else { "ldr" }
+    s.push("    $op x$pin, [x19, #${reg * 8}]\n")
+}
+
+priv fn ax_get(mut s: str, host: u64, width: u64, offset: u64, live: bool) {
+    let pin = if live { ax_pin(offset / 8) } else { 0 }
+    if pin == 0 { ax_load(mut s, host, width, 19, offset)
+        return }
+    if width == 8 { s.push("    mov x$host, x$pin\n") }
+    else if width == 4 { s.push("    mov w$host, w$pin\n") }
+    else { s.push("    ubfx w$host, w$pin, #${(offset & 7) * 8}, #${width * 8}\n") }
+}
+
+priv fn ax_put(mut s: str, host: u64, width: u64, offset: u64, live: bool) {
+    let pin = if live { ax_pin(offset / 8) } else { 0 }
+    if pin == 0 {
+        if width == 4 {
+            s.push("    mov w$host, w$host\n")
+            ax_store(mut s, host, 8, 19, offset)
+        } else { ax_store(mut s, host, width, 19, offset) }
+        return
+    }
+    if width == 8 { s.push("    mov x$pin, x$host\n") }
+    else if width == 4 { s.push("    mov w$pin, w$host\n") }
+    else { s.push("    bfi x$pin, x$host, #${(offset & 7) * 8}, #${width * 8}\n") }
+}

@@ -1,0 +1,9 @@
+.tools/
+run-*/
+graphics/graphics-verify
+/build/
+/bin/
+.DS_Store
+/.setup-*/
+/desktop/run-local/
+/build-example/

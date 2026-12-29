@@ -1,0 +1,14 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+  CloseHandle
+  ExitProcess
+  GetFullPathNameA
+  GetStdHandle
+  GetTickCount64
+  OpenProcess
+  QueryFullProcessImageNameA
+  Sleep
+  WaitForSingleObject
+  WriteFile
+  lstrcmpiA
+  GetFileAttributesA

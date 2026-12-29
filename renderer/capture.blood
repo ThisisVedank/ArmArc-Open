@@ -1,0 +1,61 @@
+namespace renderer
+
+// Bounded text capture of the triangle-list subset. No host pointers,
+// shader code, file paths or identifiers are accepted in a command.
+priv fn read_capture(path: str) -> Vec<Command> needs { std.sys.Fs } fails { RenderError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536) catch {
+        std.sys.IoError { .. } => fail RenderError { step: "expected a readable trace file up to 64 KiB" }
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => fail RenderError { step: "expected UTF-8 commands" }
+    }
+    parse_capture(text)?
+}
+
+priv fn parse_capture(text: str) -> Vec<Command> fails { RenderError } {
+    let commands: Vec<Command> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if commands.len() >= 256 { fail RenderError { step: "trace exceeds 256 commands" } }
+        let fields = std.text.split_whitespace(line)
+        if fields.is_empty() { continue }
+        let args: Vec<u32> = []
+        for j in 1..fields.len() {
+            let value = std.num.parse_u64(fields[j]) ?? 256
+            if value > 255 {
+                fail RenderError { step: "line ${i + 1}: expected decimal argument 0..255" }
+            }
+            args.push(value.to_u32())
+        }
+        match fields[0] {
+            "ClearRenderTargetView" if args.len() == 3 => {
+                commands.push(.ClearRenderTargetView(Color { r: args[0].to_u8(), g: args[1].to_u8(), b: args[2].to_u8() }))
+            }
+            "UpdateSubresource" if args.len() == 7 => {
+                let color = Color { r: args[4].to_u8(), g: args[5].to_u8(), b: args[6].to_u8() }
+                commands.push(.UpdateSubresource(Constants { left: args[0], top: args[1], right: args[2], bottom: args[3], color }))
+            }
+            "Draw" if args.len() == 2 => {
+                commands.push(.Draw(DrawCall { count: args[0].to_u64(), start: args[1].to_u64() }))
+            }
+            _ => fail RenderError { step: "line ${i + 1}: unknown operation or wrong number of arguments" }
+        }
+    }
+    let _ = validate(commands)?
+    commands
+}
+
+priv fn capture_summary(commands: [Command]) -> str {
+    let updates: u64 = 0
+    let draws: u64 = 0
+    for item in commands {
+        match item {
+            .ClearRenderTargetView(_) => {}
+            .UpdateSubresource(_) => { updates += 1 }
+            .Draw(_) => { draws += 1 }
+        }
+    }
+    "clear=1 updates=$updates draws=$draws"
+}

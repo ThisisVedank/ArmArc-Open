@@ -1,0 +1,115 @@
+namespace runtime
+
+// Flipping the sign bit maps signed order to unsigned order without a
+// narrowing cast. Keeping the operands avoids emulating subtraction flags.
+priv fn branch_taken(kind: str, lhs: u32, rhs: u32) -> bool {
+    let a = lhs ^ 0x80000000
+    let b = rhs ^ 0x80000000
+    match kind {
+        "je" => lhs == rhs,
+        "jne" => lhs != rhs,
+        "jl" => a < b,
+        "jge" => a >= b,
+        "jle" => a <= b,
+        "jg" => a > b,
+        "jb" => lhs < rhs,
+        "jae" => lhs >= rhs,
+        "jbe" => lhs <= rhs,
+        "ja" => lhs > rhs,
+        _ => false
+    }
+}
+
+// Resolve sparse byte offsets once, outside the dispatch loop.
+priv fn link_targets(ops: [BlockOp]) -> Vec<u64> {
+    let offsets: Map<u64, u64> = Map.new()
+    for i in 0..ops.len() {
+        offsets.insert(ops[i].pc, i)
+    }
+    let targets: Vec<u64> = Vec.with_capacity(ops.len())
+    for item in ops {
+        let branches = item.op.kind.starts_with("j") || item.op.kind == "call"
+        targets.push(if branches { offsets.get(item.target) ?? ops.len() } else { 0 })
+    }
+    targets
+}
+
+// Return indices and guest values share one bounded stack. Their tags
+// prevent data operations from consuming control flow or vice versa.
+@derive(Copy)
+priv enum StackSlot {
+    ReturnTo(u64)
+    Value(u32)
+}
+
+/// Run a validated program from its first instruction. RET consumes one step.
+/// Return the complete 32-bit EAX on success or None on a step limit or stack fault.
+pub fn interpret(ops: [BlockOp], budget: u64) -> Option<u32> {
+    let targets = link_targets(ops)
+    let regs: Vec<u32> = Vec.filled(8, 0)
+    let stack: Vec<StackSlot> = Vec.with_capacity(128)
+    let lhs: u32 = 0
+    let rhs: u32 = 0
+    let index: u64 = 0
+    let steps: u64 = 0
+    while steps < budget && index < ops.len() {
+        let op = ops[index].op
+        steps += 1
+        if op.kind == "ret" {
+            if stack.is_empty() { return .Some(regs[0]) }
+            let .Ok(.ReturnTo(next)) = try stack.pop() else { return .None }
+            index = next
+            continue
+        }
+        if op.kind == "call" {
+            if stack.len() == 128 { return .None }
+            stack.push(.ReturnTo(index + 1))
+            index = targets[index]
+            continue
+        }
+        if op.kind.starts_with("j") {
+            index = if op.kind == "jmp" || branch_taken(op.kind, lhs, rhs) {
+                targets[index]
+            } else {
+                index + 1
+            }
+            continue
+        }
+        let d = op.dst
+        let a = regs[d]
+        let b = if op.src == 8 { op.imm } else { regs[op.src] }
+        match op.kind {
+            "push" => {
+                if stack.len() == 128 { return .None }
+                stack.push(.Value(a))
+            },
+            "pop" => {
+                let .Ok(.Value(value)) = try stack.pop() else { return .None }
+                regs[d] = value
+            },
+            "mov" => { regs[d] = b },
+            "add" => { regs[d] = a.wrapping_add(b) },
+            "sub" => { regs[d] = a.wrapping_sub(b) },
+            "inc" => { regs[d] = a.wrapping_add(1) },
+            "dec" => { regs[d] = a.wrapping_sub(1) },
+            "imul" => { regs[d] = a.wrapping_mul(b) },
+            "and" => { regs[d] = a & b },
+            "or" => { regs[d] = a | b },
+            "xor" => { regs[d] = a ^ b },
+            "cmp" => {
+                lhs = a
+                rhs = b
+            },
+            // TEST clears CF and OF. Comparing its result with zero
+            // reproduces the remaining conditions used by this subset.
+            "test" => {
+                lhs = a & b
+                rhs = 0
+            },
+            "nop" => {},
+            _ => { return .None }
+        }
+        index += 1
+    }
+    .None
+}

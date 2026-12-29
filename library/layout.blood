@@ -1,0 +1,319 @@
+namespace library
+
+priv const X: f64 = 284.0
+priv const WIDTH: f64 = 720.0
+priv const MINT_BG: u64 = 0x243c38
+priv const ALERT: u64 = 0xffc270
+
+@derive(Copy)
+priv struct Control {
+    obj: Obj
+    action: Action
+}
+
+priv struct Screen {
+    root: Obj
+    buttons: Vec<Control>
+    search: Option<Obj> = .None
+    shelf: Option<Obj> = .None
+}
+
+// The visible labels and symbols share one native button per hit target.
+// Its toggle state delivers one action to the Blood event loop, including
+// accessibility clicks. The next redraw rebuilds actions from current state.
+priv fn bind(mut screen: Screen, view: Obj, action: Action, title: str, tip: str, enabled: bool) needs { Kit } {
+    let obj = button(view, Kit.bounds(view), title, tip, enabled)
+    if enabled { screen.buttons.push(Control { obj, action }) }
+}
+
+priv fn pressed(screen: Screen) -> Action needs { Kit } {
+    for control in screen.buttons {
+        if Kit.state(control.obj) != 0 {
+            Kit.set_state(control.obj, 0)
+            return control.action
+        }
+    }
+    .None
+}
+
+priv fn sidebar(mut screen: Screen, state: Library) needs { Kit } {
+    let side = panel(screen.root, 0.0, 0.0, 248.0, WINDOW_H, SIDEBAR, 0.0)
+    let active = state.phase == .Ready && state.benchmark.phase != .Running
+    let _ = panel(side, 247.0, 0.0, 1.0, WINDOW_H, 0x252a32, 0.0)
+    brand(side)
+    label(side, "ArmArc", 59.0, 54.0, 153.0, 23.0, 0.43, TEXT)
+    label(side, "Library", 24.0, 120.0, 134.0, 14.0, 0.34, MUTED)
+    center_label(side, "${state.games.len()}", 201.0, 120.0, 23.0, 13.0, 0.2, MUTED)
+    let end = std.num.min(state.first + ROWS, state.games.len())
+    for i in state.first..end {
+        let game = state.games[i]
+        let selected = !state.steam.open && !state.benchmark.open && state.index == i
+        let top = 150.0 + (i - state.first).to_f64() * 60.0
+        let row = panel(side, 12.0, top, 223.0, 54.0, if selected { MINT_BG } else { SIDEBAR }, 10.0)
+        let thumb = panel(row, 10.0, 10.0, 60.0, 34.0, FILL, 5.0)
+        if !artwork(thumb, game.image, 0.0, 0.0, 60.0, 34.0) {
+            symbol(thumb, "gamecontroller.fill", 18.0, 5.0, 24.0, MUTED)
+        }
+        label(row, game.title, 82.0, 9.0, 133.0, 14.0, 0.3, if selected { ACCENT } else { TEXT })
+        label(row, game.genre, 82.0, 28.0, 133.0, 12.0, 0.0, MUTED)
+        bind(mut screen, row, .Pick(i), game.title, game.path, active)
+    }
+    if state.games.len() > ROWS {
+        center_label(side, "${state.first + 1} to $end of ${state.games.len()}", 60.0, 523.0, 128.0, 12.0, 0.1, MUTED)
+        let prev = panel(side, 18.0, 519.0, 32.0, 24.0, FILL, 6.0)
+        symbol(prev, "chevron.up", 8.0, 4.0, 16.0, MUTED)
+        bind(mut screen, prev, .Previous, "Previous game", "Previous game (↑)", active && state.index > 0)
+        let next = panel(side, 198.0, 519.0, 32.0, 24.0, FILL, 6.0)
+        symbol(next, "chevron.down", 8.0, 4.0, 16.0, MUTED)
+        bind(mut screen, next, .Next, "Next game", "Next game (↓)", active && state.index + 1 < state.games.len())
+    }
+    let _ = panel(side, 20.0, 558.0, 207.0, 1.0, LINE, 0.0)
+    let selected = state.benchmark.open
+    let tint = if selected { ACCENT } else { MUTED }
+    let bench = panel(side, 17.0, 574.0, 214.0, 39.0, if selected { MINT_BG } else { SIDEBAR }, 9.0)
+    symbol(bench, "speedometer", 12.0, 9.0, 21.0, tint)
+    label(bench, "Benchmark", 40.0, 11.0, 127.0, 14.0, 0.22, tint)
+    label(bench, "⌘B", 176.0, 12.0, 34.0, 13.0, 0.0, tint)
+    bind(mut screen, bench, .Benchmark, "Benchmark", "Compare the two built-in games on this CPU (⌘B)", active)
+    let steam = panel(side, 17.0, 629.0, 100.0, 39.0, if state.steam.open { MINT_BG } else { FILL }, 9.0)
+    let ink = if state.steam.open { ACCENT } else { TEXT }
+    symbol(steam, "gamecontroller", 11.0, 10.0, 19.0, ink)
+    label(steam, "Steam", 38.0, 11.0, 60.0, 14.0, 0.25, ink)
+    bind(mut screen, steam, .Steam, "Steam library", "Steam games and PC imports (⌘S)", active)
+    let add = panel(side, 125.0, 629.0, 106.0, 39.0, FILL, 9.0)
+    symbol(add, "plus", 13.0, 10.0, 19.0, if active { TEXT } else { MUTED })
+    label(add, "Add EXE", 36.0, 11.0, 67.0, 14.0, 0.25, if active { TEXT } else { MUTED })
+    bind(mut screen, add, .Add, "Add game", "Select a Windows executable (⌘O)", active)
+}
+
+priv fn launch_note(state: Library, route: Route) -> str {
+    if state.phase == .Checking { return "Inspecting game files…" }
+    if route == .Wine {
+        if state.wine.ok { return "Runs the EXE in a private Wine prefix." }
+        if state.wine.detail.contains("engine_state=missing") { return "Install Wine to try this option." }
+        return "Open game info for the Wine report."
+    }
+    if prior_failure(state) { return "Stopped during a previous session." }
+    if state.native.ok { return "Compiles on launch and caches the code." }
+    let result = state.native.detail
+    if result.contains("TLS initialization and callbacks") { return "Thread initialization is unsupported." }
+    if result.contains("Only AMD64 PE32+") { return "Requires a 64-bit x86 executable." }
+    if result.contains("Managed images require") { return "Requires the .NET runtime." }
+    if result.contains("Delay imports are unsupported") { return "Delayed DLL loading is unsupported." }
+    "Open game info for the translation report."
+}
+
+priv fn route_card(cover: Obj, state: Library, route: Route, x: f64) needs { Kit } {
+    let native = route == .Native
+    let chosen = route == state.route
+    let ok = if native { state.native.ok } else { state.wine.ok }
+    let active = ok && chosen
+    let tint = if active { ACCENT } else { MUTED }
+    let card = panel(cover, x, 157.0, 322.0, 152.0, if active { MINT_BG } else { SIDEBAR }, 12.0)
+    if active { edge(card, 0x397468, 1.0) }
+    symbol(card, if native { "cpu" } else { "shippingbox" }, 18.0, 17.0, 22.0, tint)
+    label(card, if native { "Compile to ARM64" } else { "Wine" }, 48.0, 19.0, 148.0, 16.0, 0.35, TEXT)
+    let status = if state.phase == .Checking { "Checking" } else if active { "Selected" } else if ok { "Available" } else { "Unavailable" }
+    right_label(card, status, 193.0, 21.0, 110.0, 13.0, 0.2, tint, false)
+    label(card, launch_note(state, route), 18.0, 62.0, 288.0, 13.0, 0.04, TEXT)
+    let rating = verdict(state, route)
+    let value = if !rating.is_empty() { "Your rating · $rating" } else if ok { "Gameplay unverified" } else { "Check failed" }
+    label(card, value, 18.0, 111.0, 285.0, 13.0, 0.15, if rating == "Broken" { ALERT } else { MUTED })
+}
+
+priv fn imported_cover(mut screen: Screen, cover: Obj, state: Library) needs { Kit } {
+    let game = state.games[state.index]
+    symbol(cover, "gamecontroller.fill", 31.0, 43.0, 47.0, 0xaac7de)
+    label(cover, std.path.file_name(game.path) ?? game.title.clone(), 100.0, 43.0, 585.0, 23.0, 0.34, TEXT)
+    label(cover, std.path.parent(game.path) ?? "", 100.0, 80.0, 585.0, 13.0, 0.05, MUTED)
+    label(cover, "Run the Windows EXE", 30.0, 121.0, 230.0, 14.0, 0.24, TEXT)
+    if state.phase != .Checking {
+        let elapsed = if state.check_ms == 0 { "under 1 ms" } else { "${state.check_ms} ms" }
+        right_label(cover, "Checked both in $elapsed", 325.0, 122.0, 365.0, 13.0, 0.08, MUTED, false)
+    }
+    route_card(cover, state, .Native, 30.0)
+    route_card(cover, state, .Wine, 368.0)
+    if state.index >= 2 {
+        let active = state.phase == .Ready
+        let linked = !game.linked.is_empty()
+        let link = panel(cover, 30.0, 335.0, 139.0, 38.0, BG, 9.0)
+        let caption = if linked { "Unlink app" } else { "Link Mac app…" }
+        center_label(link, caption, 0.0, 10.0, 139.0, 14.0, 0.25, TEXT)
+        bind(mut screen, link, .LinkApp, caption, "Attach or remove a Mac version or launcher shortcut", active)
+        if linked {
+            let open = panel(cover, 180.0, 335.0, 149.0, 38.0, MINT_BG, 9.0)
+            center_label(open, "Open Mac app", 0.0, 10.0, 149.0, 14.0, 0.25, ACCENT)
+            bind(mut screen, open, .OpenApp, "Open linked Mac app", game.linked, active)
+        }
+        if state.manual is .Some(target) {
+            let x = if linked { 340.0 } else { 180.0 }
+            let launch = panel(cover, x, 335.0, 154.0, 38.0, MINT_BG, 9.0)
+            center_label(launch, "Open in OneClick", 0.0, 10.0, 154.0, 14.0, 0.25, ACCENT)
+            bind(mut screen, launch, .OpenOneClick, "Open in OneClick", target.app, active)
+        }
+        if state.heroic is .Some(target) {
+            let x = if state.manual.is_some() { 505.0 } else if linked { 340.0 } else { 180.0 }
+            let launch = panel(cover, x, 335.0, 154.0, 38.0, MINT_BG, 9.0)
+            center_label(launch, "Open in Heroic", 0.0, 10.0, 154.0, 14.0, 0.25, ACCENT)
+            bind(mut screen, launch, .OpenHeroic, "Open in Heroic", target.app, active)
+        } else if linked && state.manual.is_none() {
+            label(cover, std.path.file_name(game.linked) ?? "", 347.0, 347.0, 344.0, 14.0, 0.1, MUTED)
+        } else if state.manual.is_none() {
+            label(cover, "Use a Mac version or a launcher shortcut you already have.", 187.0, 347.0, 510.0, 14.0, 0.06, MUTED)
+        }
+    }
+    Kit.tip(cover, ns(game.path))
+}
+
+priv fn heading(mut screen: Screen, state: Library) needs { Kit } {
+    let root = screen.root
+    let game = state.games[state.index]
+    let cover = panel(root, X, 41.0, WIDTH, 405.0, FILL, 14.0)
+    edge(cover, LINE, 1.0)
+    if !artwork(cover, game.image, 0.0, 0.0, WIDTH, 405.0) { imported_cover(mut screen, cover, state) }
+
+    label(root, game.title, X, 469.0, 476.0, 32.0, 0.47, TEXT)
+    let api = if state.index < 2 { "Windows x64   ·   ${game.api}" }
+        else if state.wine.detail.contains("architecture=x86") { "Windows x86" }
+        else if state.wine.detail.contains("architecture=x64") { "Windows x64" }
+        else { "Windows executable" }
+    label(root, "${game.genre}   ·   $api", X, 513.0, 485.0, 14.0, 0.05, MUTED)
+
+    let info = panel(root, X + 531.0, 480.0, 45.0, 45.0, FILL, 12.0)
+    symbol(info, "info.circle", 11.0, 11.0, 23.0, if state.phase == .Ready { TEXT } else { MUTED })
+    let help = if state.native.ok { "Game details, settings and Mac app export (⌘I)" } else { "Compatibility reports and file location (⌘I)" }
+    bind(mut screen, info, .Details, "Game details", help, state.phase == .Ready)
+    let can_play = ready(state)
+    let play = panel(root, X + 588.0, 480.0, 132.0, 45.0, if can_play { ACCENT } else { FILL }, 12.0)
+    if can_play {
+        symbol(play, "play.fill", 30.0, 13.0, 19.0, DARK)
+        center_label(play, "Play", 44.0, 12.0, 59.0, 17.0, 0.42, DARK)
+    } else {
+        let title = match state.phase {
+            .Playing => "Running"
+            .Exporting => "Exporting…"
+            .Checking => "Checking…"
+            .Ready => "Unavailable"
+        }
+        center_label(play, title, 0.0, 13.0, 132.0, 15.0, 0.26, MUTED)
+    }
+    let route = if state.route == .Native { "native ARM64" } else { "Wine" }
+    bind(mut screen, play, .Play, "Play ${game.title} with $route", "Play with $route (Return)", can_play)
+}
+
+priv fn engine_status(state: Library) -> str {
+    if state.phase == .Checking { return "Checking this executable…" }
+    if state.phase == .Exporting { return "Creating a local Mac app…" }
+    if state.phase == .Playing { return "Running in a separate window" }
+    if prior_failure(state) {
+        if state.route == .Native { return "Native failed before. Play to retry." }
+        if state.wine.ok { return "Native failed. Try Wine." }
+        return "Wine unavailable after native failure"
+    }
+    if state.route == .Native {
+        if state.native.ok { return "Ready for native compilation" }
+        return "Native translation unavailable"
+    }
+    if state.wine.ok { return "Wine available" }
+    if state.wine.detail.contains("engine_state=missing") { return "Wine isn’t installed" }
+    "Wine unavailable"
+}
+
+priv fn engine_row(mut screen: Screen, state: Library) needs { Kit } {
+    let root = screen.root
+    let _ = panel(root, X, 553.0, WIDTH, 1.0, LINE, 0.0)
+    label(root, "Run with", X, 582.0, 91.0, 14.0, 0.23, TEXT)
+    let strip = panel(root, X + 92.0, 572.0, 240.0, 37.0, SIDEBAR, 10.0)
+    edge(strip, LINE, 1.0)
+    for engine in [Route.Native, Route.Wine] {
+        let native = engine == .Native
+        let chosen = state.route == engine
+        let bg = if chosen { 0x343c47u64 } else { SIDEBAR }
+        let fg = if chosen { TEXT } else { MUTED }
+        let x = if native { 3.0 } else { 142.0 }
+        let w = if native { 139.0 } else { 95.0 }
+        let segment = panel(strip, x, 3.0, w, 31.0, bg, 7.0)
+        let name = if native { "Native ARM64" } else { "Wine" }
+        let help = if native { "Compile to Apple Silicon and reuse the cached build" }
+            else { "Use Wine in a separate prefix for this game" }
+        symbol(segment, if native { "cpu" } else { "shippingbox" }, 12.0, 7.0, 17.0, fg)
+        center_label(segment, name, 28.0, 7.0, w - 36.0, 13.0, 0.25, fg)
+        bind(mut screen, segment, .Select(engine), name, help, state.phase == .Ready)
+    }
+    let status = if state.phase != .Ready { MUTED } else if ready(state) { ACCENT } else { ALERT }
+    let _ = panel(root, X + 375.0, 587.0, 7.0, 7.0, status, 3.5)
+    label(root, engine_status(state), X + 392.0, 582.0, 285.0, 14.0, 0.1, MUTED)
+    let retry = panel(root, X + 689.0, 575.0, 31.0, 31.0, BG, 7.0)
+    symbol(retry, "arrow.clockwise", 6.0, 6.0, 19.0, MUTED)
+    bind(mut screen, retry, .Recheck, "Check compatibility again", "Check compatibility again (⌘R)", state.phase == .Ready)
+}
+
+priv fn keycap(root: Obj, x: f64, w: f64, key: str, meaning: str, label_width: f64) needs { Kit } {
+    let tile = panel(root, X + x, 634.0, w, 25.0, FILL, 6.0)
+    edge(tile, 0x3b424d, 1.0)
+    center_label(tile, key, 0.0, 5.0, w, 12.0, 0.3, TEXT)
+    label(root, meaning, X + x + w + 8.0, 638.0, label_width, 13.0, 0.0, MUTED)
+}
+
+priv fn spatial_switch(mut screen: Screen, state: Library) needs { Kit } {
+    let active = ready(state)
+    let spatial = state.games[state.index].spatial
+    let setting = panel(screen.root, X + 547.0, 620.0, 173.0, 55.0, BG, 7.0)
+    let track = panel(setting, 134.0, 4.0, 36.0, 21.0, if spatial { ACCENT } else { 0x434b56 }, 10.5)
+    let _ = panel(track, if spatial { 17.0 } else { 2.0 }, 2.0, 17.0, 17.0, if spatial { DARK } else { TEXT }, 8.5)
+    label(setting, "MetalFX 2×", 4.0, 6.0, 122.0, 14.0, 0.25, if active { TEXT } else { MUTED })
+    label(setting, "⌘1 Nearest    ⌘2 MetalFX", 4.0, 32.0, 169.0, 12.0, 0.0, MUTED)
+    let value = if spatial { "On" } else { "Off" }
+    bind(mut screen, setting, .Spatial, "MetalFX 2×, $value",
+        "Save the starting display mode for this game. While playing, use ⌘1 for nearest or ⌘2 for MetalFX 2×.", active)
+}
+
+priv fn controls(mut screen: Screen, state: Library) needs { Kit } {
+    let root = screen.root
+    if state.index == 0 {
+        keycap(root, 0.0, 54.0, "Space", "Start / pause", 87.0)
+        keycap(root, 158.0, 43.0, "← →", "Steer", 46.0)
+        keycap(root, 261.0, 26.0, "↑", "Boost", 49.0)
+        keycap(root, 350.0, 26.0, "↓", "Brake", 47.0)
+        keycap(root, 438.0, 37.0, "Esc", "Quit", 45.0)
+    } else if state.index == 1 {
+        keycap(root, 0.0, 58.0, "Space", "Launch / fire", 100.0)
+        keycap(root, 179.0, 73.0, "← ↑ ↓ →", "Move", 60.0)
+        keycap(root, 326.0, 28.0, "P", "Pause", 55.0)
+        keycap(root, 438.0, 37.0, "Esc", "Quit", 45.0)
+    } else {
+        let rated = verdict(state, state.route)
+        let rate = panel(root, X, 629.0, 129.0, 34.0, FILL, 8.0)
+        center_label(rate, "Rate this engine", 0.0, 9.0, 129.0, 13.0, 0.23, if ready(state) { TEXT } else { MUTED })
+        bind(mut screen, rate, .Rate, "Rate this engine", "Save a local gameplay rating for this game and engine", ready(state))
+        let value = if rated.is_empty() { "Unrated" } else { "You rated it $rated" }
+        label(root, value, X + 142.0, 638.0, 206.0, 13.0, 0.1, if rated == "Broken" { ALERT } else { MUTED })
+        let remove = panel(root, X + 357.0, 629.0, 155.0, 34.0, FILL, 8.0)
+        center_label(remove, "Remove from library", 0.0, 9.0, 155.0, 13.0, 0.2, MUTED)
+        bind(mut screen, remove, .Remove, "Remove from library", "Keep the executable on disk", state.phase == .Ready)
+    }
+    if state.route == .Native { spatial_switch(mut screen, state) }
+}
+
+priv fn draw_window(window: Obj, state: Library) -> Screen needs { Kit } {
+    let root = panel(Kit.content(window), 0.0, 0.0, WINDOW_W, WINDOW_H, BG, 0.0)
+    let screen = Screen { root, buttons: [] }
+    if !state.steam.open { sidebar(mut screen, state) }
+    if state.steam.open {
+        let search = view(root, c"NSSearchField", rect(root, X + 395.0, 46.0, 278.0, 30.0))
+        Kit.font(search, Kit.system_font(Kit.named(c"NSFont"), 15.0, 0.05))
+        Kit.placeholder(search, ns("Search Steam games      ⌘F"))
+        Kit.set_value(search, ns(state.steam.query))
+        Kit.accessibility_label(search, ns("Search by Steam title or ID"))
+        screen.search = .Some(search)
+        draw_library_shelf(mut screen, state)
+    } else if state.benchmark.open {
+        benchmark_view(mut screen, state)
+    } else {
+        heading(mut screen, state)
+        engine_row(mut screen, state)
+        controls(mut screen, state)
+    }
+    Kit.dirty(root, true)
+    screen
+}

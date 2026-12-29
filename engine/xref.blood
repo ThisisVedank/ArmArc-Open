@@ -1,0 +1,207 @@
+namespace engine
+
+priv fn xr_stack(address: u64, width: u64) -> XArg {
+    XArg { tag: 3, value: address, width }
+}
+
+priv fn xr_push(mut regs: [u64], mut memory: [u8], perms: [u8], width: u64, value: u64) fails { XrTrap } {
+    if width != 8 && width != 2 { fail XrTrap { code: XUNSUPPORTED } }
+    let rsp = regs[4].wrapping_sub(width)
+    let slot = xr_slot(xr_stack(rsp, width), regs, 0, memory.len(), perms, 2)?
+    xr_store(slot, mut regs, mut memory, value)
+    regs[4] = rsp
+}
+
+priv fn xr_pop(dst: XArg, next: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) fails { XrTrap } {
+    let width = dst.width
+    if width != 8 && width != 2 { fail XrTrap { code: XUNSUPPORTED } }
+    let rsp = regs[4]
+    let value = xr_read(xr_stack(rsp, width), regs, 0, memory, perms)?
+    // POP [rsp+disp] computes its effective address using the incremented
+    // stack pointer. Validate that write before committing the new RSP.
+    let out = dst
+    if dst.tag == 3 && dst.reg == 4 { out.value = out.value.wrapping_add(width) }
+    let slot = xr_slot(out, regs, next, memory.len(), perms, 2)?
+    regs[4] = rsp.wrapping_add(width)
+    xr_store(slot, mut regs, mut memory, value)
+}
+
+@inline(always)
+priv fn xr_step(op: XIns, mut regs: [u64], mut memory: [u8], perms: [u8]) -> u64 fails { XrTrap } {
+    let next = op.pc.wrapping_add(op.size)
+    let flags = regs[XFLAGS]
+    let dst = op.dst
+    let width = dst.width
+    match op.kind {
+        "jmp" | "jcc" => {
+            if op.kind == "jcc" && !xr_condition(op.cc, flags)? { return next }
+            if dst.tag == 2 && width == 8 { return dst.value }
+            return xr_read(dst, regs, next, memory, perms)?
+        },
+        "cmp" | "test" => {
+            let a = xr_read(dst, regs, next, memory, perms)?
+            let b = xr_read(op.src, regs, next, memory, perms)?
+            regs[XFLAGS] = if op.kind == "cmp" { xr_sub(width, a, b, 0, flags, false).flags }
+                else { xr_alu("test", width, a, b, flags)?.flags }
+            return next
+        },
+        "inc" | "dec" if dst.tag == 1 && dst.reg < 16 && xr_mask(width) != 0 => {
+            let a = regs[dst.reg] & xr_mask(width)
+            let result = if op.kind == "inc" { xr_add(width, a, 1, 0, flags, true) }
+                else { xr_sub(width, a, 1, 0, flags, true) }
+            xr_reg(mut regs, dst.reg, width, result.value)
+            regs[XFLAGS] = result.flags
+            return next
+        },
+        "nop" => return next,
+        "int3" => fail XrTrap { code: XFAULT },
+        "loop" => {
+            if dst.tag != 2 || width != 8 { fail XrTrap { code: XUNSUPPORTED } }
+            regs[1] = regs[1].wrapping_sub(1)
+            return if regs[1] == 0 { next } else { dst.value }
+        },
+        "cpuid" => {
+            xcpuid(mut regs)
+            return next
+        },
+        "rdrand" => {
+            if !xr_random_target(dst) { fail XrTrap { code: XUNSUPPORTED } }
+            fail XrTrap { code: XRANDOM }
+        },
+        "lods" | "stos" | "rep_stos" | "rep_movs" => {
+            return xr_string(op, next, mut regs, mut memory, perms)?
+        },
+        "push" | "call" => {
+            let value = xr_read(dst, regs, next, memory, perms)?
+            if op.kind == "call" {
+                xr_push(mut regs, mut memory, perms, 8, next)?
+                return value
+            }
+            xr_push(mut regs, mut memory, perms, width, value)?
+            return next
+        },
+        "pop" => {
+            xr_pop(dst, next, mut regs, mut memory, perms)?
+            return next
+        },
+        "ret" => {
+            let rsp = regs[4]
+            let target = xr_read(xr_stack(rsp, 8), regs, 0, memory, perms)?
+            regs[4] = rsp.wrapping_add(8 + (dst.value & 65535))
+            return target
+        },
+        "leave" => {
+            let rbp = regs[5]
+            let value = xr_read(xr_stack(rbp, 8), regs, 0, memory, perms)?
+            regs[4] = rbp.wrapping_add(8)
+            regs[5] = value
+            return next
+        },
+        "bt" => {
+            if dst.tag != 1 || width < 2 { fail XrTrap { code: XUNSUPPORTED } }
+            let field = xr_read(dst, regs, next, memory, perms)?
+            let bit = xr_read(op.src, regs, next, memory, perms)? & (width * 8 - 1)
+            regs[XFLAGS] = (flags & (std.u64.MAX ^ XR_CF)) | ((field >> bit) & 1)
+            return next
+        },
+        "cwd" | "cdq" | "cqo" => {
+            let bytes: u64 = if op.kind == "cwd" { 2 } else if op.kind == "cdq" { 4 } else { 8 }
+            let sign = (regs[0] >> (bytes * 8 - 1)) & 1
+            xr_reg(mut regs, 2, bytes, 0u64.wrapping_sub(sign))
+            return next
+        },
+        "mul" | "div" | "idiv" | "imul" if op.src.tag == 0 => {
+            let value = xr_read(dst, regs, next, memory, perms)?
+            xr_implicit(op.kind, width, value, mut regs)?
+            return next
+        },
+        "lea" | "mov" | "movzx" | "movsx" | "setcc" => {
+            let value = match op.kind {
+                "lea" => xr_address(op.src, regs, next)?,
+                "setcc" => if xr_condition(op.cc, flags)? { 1 } else { 0 },
+                "movsx" => xr_extend(xr_read(op.src, regs, next, memory, perms)?, op.src.width),
+                _ => xr_read(op.src, regs, next, memory, perms)?
+            }
+            if dst.tag == 1 && dst.reg < 16 && xr_mask(width) != 0 {
+                xr_reg(mut regs, dst.reg, width, value)
+            } else {
+                let slot = xr_slot(dst, regs, next, memory.len(), perms, 2)?
+                xr_store(slot, mut regs, mut memory, value)
+            }
+            return next
+        },
+        _ => {
+            if xsimd_operation(op) {
+                xr_simd(op, next, mut regs, mut memory, perms)?
+                return next
+            }
+        }
+    }
+    let slot = xr_slot(dst, regs, next, memory.len(), perms, 3)?
+    let a = xr_load(slot, regs, memory)
+    if op.kind == "xchg" {
+        let other = xr_slot(op.src, regs, next, memory.len(), perms, 3)?
+        let b = xr_load(other, regs, memory)
+        xr_store(slot, mut regs, mut memory, b)
+        xr_store(other, mut regs, mut memory, a)
+        return next
+    }
+    let b = if op.src.tag == 0 { 0 } else { xr_read(op.src, regs, next, memory, perms)? }
+    let c = if op.aux.tag == 0 { 0 } else { xr_read(op.aux, regs, next, memory, perms)? }
+    let result = match op.kind {
+        "cmovcc" => {
+            // CMOV reads its source even when the condition is false.
+            let value = if xr_condition(op.cc, flags)? { b } else { a }
+            XrValue { value, flags }
+        },
+        "imul" => {
+            let triple = op.aux.tag != 0
+            let status = flags
+            let product = xr_multiply(width, if triple { b } else { a }, if triple { c } else { b }, true, mut status)
+            XrValue { value: product.low, flags: status }
+        },
+        "shl" | "shr" | "sar" | "rol" | "ror" => xr_shift(op.kind, width, a, 0, b, flags)?,
+        "shld" | "shrd" => xr_shift(op.kind, width, a, b, c, flags)?,
+        _ => xr_alu(op.kind, width, a, b, flags)?
+    }
+    xr_store(slot, mut regs, mut memory, result.value)
+    regs[XFLAGS] = result.flags
+    next
+}
+
+/// Run already validated instructions until a trap, budget exhaustion, or
+/// transfer to an unknown PC. The host resolves imports and chooses whether
+/// to resume. A missing instruction consumes no budget. A faulting one does.
+pub fn xreference(ops: [XIns], pcmap: Map<u64, u64>, mut regs: [u64], mut memory: [u8], perms: [u8]) -> u64 {
+    if regs.len() <= XFAULT_PC { return XUNSUPPORTED }
+    let i = pcmap.lookup(regs[XRIP]) ?? ops.len()
+    let full = pcmap.len() == ops.len()
+    let previous = i
+    loop {
+        let pc = regs[XRIP]
+        if i >= ops.len() || ops[i].pc != pc { return XUNMAPPED }
+        if regs[XLEFT] == 0 { return XBUDGET }
+        regs[XLEFT] -= 1
+        let next = xr_step(ops[i], mut regs, mut memory, perms) catch {
+            XrTrap { code, address } => {
+                if code == XFAULT {
+                    regs[XFAULT_ADDR] = address
+                    regs[XFAULT_PC] = pc
+                }
+                return code
+            }
+        }
+        regs[XRIP] = next
+        // The lifter sorts the full map by address. Most instructions fall
+        // through to the next slot, so only taken transfers need a hash lookup.
+        i += 1
+        if !full || i >= ops.len() || ops[i].pc != next {
+            if previous < ops.len() && ops[previous].pc == next {
+                i = previous
+            } else {
+                i = pcmap.lookup(next) ?? ops.len()
+                previous = i
+            }
+        }
+    }
+}

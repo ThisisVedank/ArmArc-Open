@@ -1,0 +1,60 @@
+namespace engine
+
+priv const XR_DF: u64 = 1024
+
+/// Minimal synthetic CPU identity. Leaf 1 advertises only the host's
+/// RDRAND service. Unknown leaves return zero, including extended leaves.
+pub fn xcpuid(mut regs: [u64]) {
+    let leaf = regs[0] & 0xffffffff
+    regs[0] = 0
+    regs[1] = 0
+    regs[2] = 0
+    regs[3] = 0
+    if leaf == 0 {
+        regs[0] = 1
+        // EBX, EDX, ECX in little-endian order spell "ArmArcArmArc".
+        regs[3] = 0x416d7241
+        regs[2] = 0x72416372
+        regs[1] = 0x6372416d
+    } else if leaf == 1 {
+        regs[1] = 1u64 << 30
+    }
+}
+
+priv fn xr_random_target(dst: XArg) -> bool {
+    dst.tag == 1 && dst.reg < 16 && (dst.width == 2 || dst.width == 4 || dst.width == 8)
+}
+
+/// Finish an already charged RDRAND using host-supplied bits. The host
+/// resolves the PC through the validated instruction map before calling.
+pub fn xrandom_finish(mut regs: [u64], op: XIns, bits: u64) -> bool {
+    if regs.len() <= XFLAGS || regs[XRIP] != op.pc || op.kind != "rdrand" ||
+            !xr_random_target(op.dst) || op.size == 0 || op.size > 15 {
+        return false
+    }
+    xr_reg(mut regs, op.dst.reg, op.dst.width, bits)
+    regs[XFLAGS] = (regs[XFLAGS] & (std.u64.MAX ^ (XR_ALL | 16))) | XR_CF
+    regs[XRIP] = op.pc.wrapping_add(op.size)
+    true
+}
+
+// Execute one element at a time. A repeat keeps RIP at this instruction
+// until RCX reaches zero. Each retry therefore consumes one budget unit
+// and a fault leaves the current element's pointers and count untouched.
+priv fn xr_string(op: XIns, next: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) -> u64 fails { XrTrap } {
+    let repeated = op.kind == "rep_stos" || op.kind == "rep_movs"
+    if repeated && regs[1] == 0 { return next }
+    let width = op.dst.width
+    if width != op.src.width { fail XrTrap { code: XUNSUPPORTED } }
+    let value = xr_read(op.src, regs, next, memory, perms)?
+    let dst = xr_slot(op.dst, regs, next, memory.len(), perms, 2)?
+    xr_store(dst, mut regs, mut memory, value)
+    let delta = if (regs[XFLAGS] & XR_DF) != 0 { 0u64.wrapping_sub(width) } else { width }
+    if op.src.tag == 3 { regs[6] = regs[6].wrapping_add(delta) }
+    if op.dst.tag == 3 { regs[7] = regs[7].wrapping_add(delta) }
+    if repeated {
+        regs[1] -= 1
+        if regs[1] != 0 { return op.pc }
+    }
+    next
+}

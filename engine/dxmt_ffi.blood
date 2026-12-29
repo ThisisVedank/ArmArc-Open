@@ -1,0 +1,106 @@
+namespace engine
+
+// Native arm64 D3D11 ABI only. Every receiver comes from D3D11CreateDevice
+// or a successful call on that device. Slots are fixed by the host, never
+// copied from the guest's virtual COM tables.
+priv extern service Dxmt {
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(tok: u64) = "objc_autoreleasePoolPop"
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn sym(h: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(h: u64) -> i32 = "dlclose"
+    fn words(@ptr mut dst: [u64], src: u64, n: u64) -> u64 = "memcpy"
+    fn fetch(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn allocate(n: u64) -> u64 = "malloc"
+    fn free(p: u64) = "free"
+    fn dup(text: std.ffi.CStr) -> u64 = "strdup"
+    fn store(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memmove"
+    @indirect fn create(pc: u64, adapter: u64, driver: u32, soft: u64, flags: u32, @ptr levels: [u32], n: u32, sdk: u32, @ptr mut dev: [u64], @ptr mut level: [u32], @ptr mut ctx: [u64]) -> i32
+    @indirect fn release(pc: u64, obj: u64) -> u32
+    @indirect fn texture(pc: u64, obj: u64, @ptr desc: [u32], data: u64, @ptr mut out: [u64]) -> i32
+    @indirect fn upload(pc: u64, obj: u64, @ptr desc: [u32], @ptr data: [u64], @ptr mut out: [u64]) -> i32
+    @indirect fn view(pc: u64, obj: u64, tex: u64, desc: u64, @ptr mut out: [u64]) -> i32
+    @indirect fn sampler(pc: u64, obj: u64, @ptr desc: [u32], @ptr mut out: [u64]) -> i32
+    @indirect fn shader(pc: u64, obj: u64, @ptr code: [u8], len: u64, link: u64, @ptr mut out: [u64]) -> i32
+    @indirect fn layout(pc: u64, obj: u64, @ptr elements: [u64], n: u32, @ptr code: [u8], len: u64, @ptr mut out: [u64]) -> i32
+    @indirect fn set_targets(pc: u64, obj: u64, n: u32, @ptr views: [u64], depth: u64)
+    @indirect fn viewport(pc: u64, obj: u64, n: u32, @ptr desc: [u32])
+    @indirect fn set_layout(pc: u64, obj: u64, arg: u64)
+    @indirect fn vertices(pc: u64, obj: u64, slot: u32, n: u32, @ptr vbs: [u64], @ptr strides: [u32], @ptr offsets: [u32])
+    @indirect fn topology(pc: u64, obj: u64, mode: u32)
+    @indirect fn set_shader(pc: u64, obj: u64, shader: u64, classes: u64, n: u32)
+    @indirect fn set_slot(pc: u64, obj: u64, slot: u32, n: u32, @ptr views: [u64])
+    @indirect fn clear(pc: u64, obj: u64, target: u64, @ptr color: [u32])
+    @indirect fn draw(pc: u64, obj: u64, n: u32, start: u32)
+    @indirect fn copy_resource(pc: u64, obj: u64, dst: u64, src: u64)
+    @indirect fn map(pc: u64, obj: u64, src: u64, sub: u32, mode: u32, flags: u32, @ptr mut mapped: [u64]) -> i32
+    @indirect fn unmap(pc: u64, obj: u64, src: u64, sub: u32)
+    @indirect fn reset(pc: u64, obj: u64)
+}
+
+priv fn dxmt_method(obj: u64, index: u64) -> u64 needs { Dxmt } {
+    let pair: Vec<u64> = [0]
+    let _ = Dxmt.words(mut pair, obj, 8)
+    let entry = pair[0] + 8 * index
+    let _ = Dxmt.words(mut pair, entry, 8)
+    pair[0]
+}
+
+priv struct DxmtObjects {
+    refs: Vec<u64> = []
+    context: u64 = 0
+}
+
+// Track each owned reference once. The same shader may be returned by
+// multiple Create calls with an additional reference each time.
+priv fn dxmt_keep(mut objects: DxmtObjects, hr: i32, obj: u64, step: str) -> u64 fails { Gpu9Error } {
+    if hr < 0 || obj == 0 { fail Gpu9Error { step: "$step failed (HRESULT $hr)" } }
+    objects.refs.push(obj)
+    obj
+}
+
+priv fn dxmt_release(mut objects: DxmtObjects) -> bool needs { Dxmt } {
+    let ctx = objects.context
+    if ctx != 0 {
+        Dxmt.reset(dxmt_method(ctx, 110), ctx)
+        objects.context = 0
+    }
+    let clean = true
+    while !objects.refs.is_empty() {
+        let obj = objects.refs.pop() catch { std.NotFound { .. } => return false }
+        let count = Dxmt.release(dxmt_method(obj, 2), obj)
+        if count != 0 && !objects.refs.contains(obj) { clean = false }
+    }
+    clean
+}
+
+priv fn dxmt_upload(mut objects: DxmtObjects, dev: u64, slot: u64, desc: [u32], src: [u8], pitch: u64) -> u64 needs { Dxmt } fails { Gpu9Error } {
+    // D3D11_SUBRESOURCE_DATA contains an embedded pointer. Keep independent
+    // host storage alive for the whole CreateBuffer/CreateTexture2D call.
+    let copy = Dxmt.allocate(src.len())
+    if copy == 0 { fail Gpu9Error { step: "Upload allocation failed" } }
+    defer Dxmt.free(copy)
+    let _ = Dxmt.store(copy, src, src.len())
+    let out: Vec<u64> = [0]
+    let hr = Dxmt.upload(dxmt_method(dev, slot), dev, desc, [copy, pitch], mut out)
+    dxmt_keep(mut objects, hr, out[0], "Immutable upload")?
+}
+
+priv fn dxmt_layout(mut objects: DxmtObjects, dev: u64, vertex: [u8], stride: u64) -> u64 needs { Dxmt } fails { Gpu9Error } {
+    let position = Dxmt.dup(c"POSITION")
+    let color = Dxmt.dup(c"COLOR")
+    let uv = Dxmt.dup(c"TEXCOORD")
+    defer Dxmt.free(position)
+    defer Dxmt.free(color)
+    defer Dxmt.free(uv)
+    if position == 0 || color == 0 || uv == 0 {
+        fail Gpu9Error { step: "Input semantic allocation failed" }
+    }
+    // D3D11_INPUT_ELEMENT_DESC uses a pointer followed by six UINTs.
+    // The checked frame has a packed stride of 32 or 40, slot 0, index 0.
+    let elements: Vec<u64> = [position,2<<32,0,0, color,2<<32,16<<32,0, uv,16<<32,32<<32,0]
+    let n: u32 = if stride == 40 { 3 } else { 2 }
+    let out: Vec<u64> = [0]
+    let hr = Dxmt.layout(dxmt_method(dev, 11), dev, elements, n, vertex, vertex.len(), mut out)
+    dxmt_keep(mut objects, hr, out[0], "CreateInputLayout")?
+}

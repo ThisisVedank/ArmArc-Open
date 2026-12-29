@@ -1,0 +1,56 @@
+namespace engine
+
+// No transfer can enter the middle of a region. REP charges per iteration
+// and needs an independent reservation. Split very long straight-line runs
+// to bound the number of interpreter steps on a partial final reservation.
+priv fn ax_repeats(op: XIns) -> bool {
+    op.kind == "rep_stos" || op.kind == "rep_movs"
+}
+
+priv fn ax_region_end(graph: XGraph, start: u64) -> u64 {
+    let i = start + 1
+    if ax_repeats(graph.ops[start]) { return i }
+    while i < graph.ops.len() && i - start < 128 {
+        let op = graph.ops[i]
+        if graph.blocks.contains(op.pc) || ax_repeats(op) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn ax_can_trap(op: XIns) -> bool {
+    if op.kind == "lea" { return false }
+    if op.dst.tag == 3 || op.src.tag == 3 || op.aux.tag == 3 { return true }
+    match op.kind {
+        "div" | "idiv" | "push" | "pop" | "leave" | "ret" | "call" | "cpuid" | "rdrand" | "int3" => true,
+        _ => false
+    }
+}
+
+// A successful comparison reserves the whole region. Only debit instructions
+// that have actually been reached. At a trap, x24 includes every unattempted
+// instruction and x27 identifies the faulting instruction. With a short
+// nonzero budget, resume at the first instruction using the reference CPU.
+priv fn ax_reserve(mut s: str, pc: u64, n: u64) {
+    s.push("    cmp x24, #$n\n    b.hs 702f\n")
+    ax_const(mut s, 27, pc)
+    s.push("    cbz x24, 701f\n    mov x26, x27\n    mov x0, #$XDEFER\n    b Ldone\n701:\n    b Lbudget\n702:\n")
+}
+
+priv fn ax_cost(mut s: str, mut due: u64) {
+    if due != 0 {
+        s.push("    sub x24, x24, #$due\n")
+        due = 0
+    }
+}
+
+priv fn ax_pair(mut s: str, op: XIns, jump: XIns, mut due: u64, last: bool) -> bool {
+    let body = ""
+    if !fused_branch(mut body, op, jump) && !ax_select(mut body, op, jump, true) { return false }
+    ax_read(mut s, op.dst, 0, op.pc + op.size, 1, true)
+    ax_read(mut s, op.src, 1, op.pc + op.size, 1, true)
+    due += 1
+    if last || jump.kind == "jcc" { ax_cost(mut s, mut due) }
+    s.push(body)
+    true
+}

@@ -1,0 +1,169 @@
+namespace engine
+
+// One physical presentation target. Driver choice describes a requested
+// Windows device, the actual renderer is always the host Metal device.
+priv fn d11_create(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8], sp: u64) -> Result<u64, str> {
+    let driver = regs[2] & D11_MASK
+    let flags = regs[9] & D11_MASK
+    if s.width != 0 { return .Err("D3D11 permits a single device and swap chain") }
+    if regs[1] != 0 || regs[8] != 0 || (driver != 1 && driver != 5) {
+        return .Err("D3D11 expects the default adapter and a hardware or WARP device request")
+    }
+    if s.dxmt && driver != 1 { return .Err("DXMT requires a hardware device request") }
+    if (flags & 0xffffffde) != 0 || d11_uint(m, sp + 56) != 7 {
+        return .Err("D3D11 needs SDK version 7 with optional SINGLETHREADED and BGRA_SUPPORT flags")
+    }
+    let levels = d11_u64(m, sp + 40)
+    let n = d11_uint(m, sp + 48)
+    if levels != 0 || n != 0 {
+        if n == 0 || n > 16 { return .Err("Invalid D3D11 feature level count") }
+        let .Some(at) = d11_span(s, m, p, levels, n * 4, 1) else {
+            return .Err("D3D11 cannot read the requested feature levels")
+        }
+        let found = false
+        for i in 0..n {
+            if d11_uint(m, at + 4 * i) == 0xb000 { found = true }
+        }
+        if !found { return .Err("D3D11 needs feature level 11_0 among the requested levels") }
+    }
+    let desc = d11_u64(m, sp + 64)
+    let .Some(at) = d11_span(s, m, p, desc, 72, 1) else {
+        return .Err("D3D11 cannot read DXGI_SWAP_CHAIN_DESC")
+    }
+    let width = d11_uint(m, at)
+    let height = d11_uint(m, at + 4)
+    let format = std.bytes.load_u32_le(m, at + 16)
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return .Err("DXGI needs explicit back-buffer dimensions between 1 and 4096")
+    }
+    if (format != 28 && format != 87) || d11_u64(m, at + 28) != 1 ||
+       d11_uint(m, at + 36) != 0x20 || d11_uint(m, at + 40) != 1 {
+        return .Err("DXGI needs one RGBA8 or BGRA8 UNORM render target without multisampling")
+    }
+    // DXGI_MODE_DESC scanline/scaling fields are zero. The x64 HWND is
+    // aligned at offset 48 after four padding bytes, not at offset 44.
+    if d11_u64(m, at + 20) != 0 || d11_u64(m, at + 48) == 0 || d11_uint(m, at + 56) == 0 ||
+       d11_u64(m, at + 60) != 0 {
+        return .Err("DXGI expects a windowed discard swap chain without flags or display scaling")
+    }
+
+    // Read all four output locations before writing any. This also handles
+    // a caller that stores an output in a stack slot used for arguments.
+    let addresses: Vec<u64> = []
+    let sizes = [8u64, 8, 4, 8]
+    for i in 0..4 {
+        let address = d11_u64(m, sp + 72 + i * 8)
+        addresses.push(address)
+        if address == 0 && i != 0 { continue }
+        if d11_span(s, m, p, address, sizes[i], 2).is_none() {
+            return .Err("D3D11 device creation needs writable outputs and a swap-chain pointer")
+        }
+        if address < desc + 72 && desc < address + sizes[i] {
+            return .Err("D3D11 result overlaps the swap-chain descriptor")
+        }
+        for j in 0..i {
+            if addresses[j] != 0 && addresses[j] < address + sizes[i] && address < addresses[j] + sizes[j] {
+                return .Err("Overlapping D3D11 device outputs")
+            }
+        }
+    }
+    s.width = width
+    s.height = height
+    s.flags = flags
+    s.format = format
+    s.desc.resize_u8(72, 0)
+    s.desc.copy_from_slice(0, m, at, 72)
+    let ids = [D11_CHAIN, D11_DEVICE, D11_DEVICE, D11_CONTEXT]
+    for i in 0..4 {
+        if addresses[i] == 0 { continue }
+        let out = addresses[i] - s.base
+        if i == 2 {
+            std.bytes.store_u32_le_slice(mut m, out, 0xb000)
+        } else {
+            s.refs[ids[i]] = 1
+            std.bytes.store_u64_le_slice(mut m, out, d11_pointer(s, ids[i]))
+        }
+    }
+    d11_result(mut regs, 0)
+}
+
+priv fn d11_buffer(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    let .Some(at) = d11_span(s, m, p, regs[2], 24, 1) else {
+        return .Err("D3D11 cannot read D3D11_BUFFER_DESC")
+    }
+    let size = d11_uint(m, at)
+    let usage = std.bytes.load_u32_le(m, at + 4)
+    let step = std.bytes.load_u32_le(m, at + 20)
+    if size == 0 || size > 4194304 || usage > 1 || d11_uint(m, at + 8) != 1 ||
+       d11_u64(m, at + 12) != 0 {
+        return .Err("D3D11 needs a default or immutable vertex buffer up to 4 MiB without CPU access or flags")
+    }
+    let .Some(initial) = d11_span(s, m, p, regs[8], 16, 1) else {
+        return .Err("D3D11 vertex buffers need initial subresource data")
+    }
+    let .Some(src) = d11_span(s, m, p, d11_u64(m, initial), size, 1) else {
+        return .Err("D3D11 cannot read the complete vertex buffer")
+    }
+    if regs[9] == 0 { return d11_result(mut regs, 1) } // S_FALSE, validation only
+    let .Some(id) = d11_available(s, D11_VB, D11_LAYOUT) else {
+        return .Err("D3D11 supports four live vertex buffers")
+    }
+    if d11_span(s, m, p, regs[9], 8, 2).is_none() { return .Err("D3D11 needs a writable buffer pointer") }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    data.copy_from_slice(0, m, src, size)
+    s.buffers[id - D11_VB] = D11Buffer { data: move data, usage, step }
+    d11_acquire(mut s, id, mut regs, mut m, p, regs[9])
+}
+
+priv fn d11_texture(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    let .Some(at) = d11_span(s, m, p, regs[2], 44, 1) else {
+        return .Err("D3D11 cannot read D3D11_TEXTURE2D_DESC")
+    }
+    if d11_uint(m, at + 28) == 1 { return d11_image(mut s, mut regs, mut m, p, at) }
+    if s.width * s.height * 4 > D11_SIZE - D11_STAGING {
+        return .Err("D3D11 permits one live staging texture up to 262,144 pixels")
+    }
+    if regs[8] != 0 || d11_uint(m, at) != s.width || d11_uint(m, at + 4) != s.height ||
+       d11_uint(m, at + 8) != 1 || d11_uint(m, at + 12) != 1 ||
+       std.bytes.load_u32_le(m, at + 16) != s.format || d11_u64(m, at + 20) != 1 ||
+       d11_u64(m, at + 28) != 3 || d11_u64(m, at + 36) != 0x20000 {
+        return .Err("D3D11 CreateTexture2D expects an immutable RGBA8 texture or matching CPU_READ staging texture")
+    }
+    if regs[9] == 0 { return d11_result(mut regs, 1) }
+    if s.refs[D11_READ] != 0 { return .Err("D3D11 already has a live staging texture") }
+    d11_acquire(mut s, D11_READ, mut regs, mut m, p, regs[9])
+}
+
+priv fn d11_view(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    if !d11_is(s, regs[2], D11_TARGET) {
+        return .Err("D3D11 render-target views require the swap-chain back buffer")
+    }
+    if regs[8] != 0 {
+        let .Some(at) = d11_span(s, m, p, regs[8], 20, 1) else {
+            return .Err("D3D11 cannot read D3D11_RENDER_TARGET_VIEW_DESC")
+        }
+        let format = std.bytes.load_u32_le(m, at)
+        if (format != 0 && format != s.format) || d11_u64(m, at + 4) != 4 {
+            return .Err("D3D11 needs a matching Texture2D render-target view at mip zero")
+        }
+    }
+    if regs[9] == 0 { return d11_result(mut regs, 1) }
+    d11_acquire(mut s, D11_RTV, mut regs, mut m, p, regs[9])
+}
+
+priv fn d11_device(mut s: D11State, slot: u64, mut regs: [u64], mut m: [u8], p: [u8], sp: u64) -> Result<u64, str> {
+    match slot {
+        3 => d11_buffer(mut s, mut regs, mut m, p),
+        5 => d11_texture(mut s, mut regs, mut m, p),
+        7 => d11_srv(mut s, mut regs, mut m, p),
+        9 => d11_view(mut s, mut regs, mut m, p),
+        11 => d11_layout(mut s, mut regs, mut m, p, sp),
+        12 | 15 => d11_shader(mut s, mut regs, mut m, p, sp, slot == 12),
+        23 => d11_sampler(mut s, mut regs, mut m, p),
+        37 => d11_result(mut regs, 0xb000), // GetFeatureLevel
+        38 => d11_result(mut regs, s.flags),
+        39 => d11_result(mut regs, 0), // GetDeviceRemovedReason
+        40 => d11_acquire(mut s, D11_CONTEXT, mut regs, mut m, p, regs[2]),
+        _ => .Err("Unsupported ID3D11Device method slot $slot")
+    }
+}

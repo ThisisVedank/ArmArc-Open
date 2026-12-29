@@ -1,0 +1,92 @@
+namespace engine
+
+// Keep geometry and pipeline setup outside the timed loop.
+priv fn gpu9_workload(width: u64, height: u64, count: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(count * GPU9_TRIANGLE_BYTES)
+    // Reserve pixel (0,0) for an independent frame freshness check.
+    assert width > 1 && height > 1
+    for n in 0..count {
+        let x = (1 + (n * 499 + n / 7) % (width - 1)).to_f32()
+        let y = (1 + (n * 313 + n / 11) % (height - 1)).to_f32()
+        let size = (n % 21 + 7).to_f32()
+        gpu9_vertex(mut data, x, y, 1.0, 0xff0ed2a2)
+        gpu9_vertex(mut data, x + size, y, 1.0, 0xfffb8130)
+        gpu9_vertex(mut data, x, y + size, 1.0, 0xfff7d465)
+    }
+    data
+}
+
+priv fn gpu9_batch(mut gpu: Gpu9, data: [u8], mut pixels: [u8], count: u64, clear: u32, blit: bool) -> u64 needs { GpuKit } {
+    let start = std.perf.now_ns()
+    for i in 0..count {
+        let color = clear + i.to_u32()
+        if blit {
+            assert gpu9_draw(mut gpu, color, data, mut pixels)
+        } else {
+            // Same target and triangle stream, then synchronous getBytes.
+            assert gpu9_submit(mut gpu, color, data)
+            assert gpu9_readback(mut gpu, mut pixels)
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    assert std.bytes.load_u32_le(pixels, 0) == clear + count.to_u32() - 1
+    assert gpu.staged == blit
+    elapsed
+}
+
+priv fn gpu9_median(mut times: Vec<u64>) -> u64 {
+    times.sort()
+    let left = (times.len() - 1) / 2
+    let right = times.len() / 2
+    (times[left] + times[right]) / 2
+}
+
+priv fn gpu9_compare_downloads(w: u64, h: u64, frames: u64, report: bool) needs { GpuKit, std.sys.Stdio } fails { std.sys.IoError, Gpu9Error } {
+    let gpu = gpu9_prepare(w, h)?
+    defer gpu9_close(move gpu)
+    let a: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let b: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let triangles: u64 = if report { 2048 } else { 13 }
+    let data = gpu9_workload(w, h, triangles)
+    let direct: Vec<u64> = []
+    let blits: Vec<u64> = []
+    let ratios: Vec<u64> = []
+    let wins: u64 = 0
+    let pairs: u64 = if report { 12 } else { 3 }
+    for i in 0..pairs {
+        let blit_first = i % 2 == 1
+        let clear = 0xff143052 + i.to_u32()
+        let first = gpu9_batch(mut gpu, data, mut a, frames, clear, blit_first)
+        let second = gpu9_batch(mut gpu, data, mut b, frames, clear, !blit_first)
+        assert a == b
+        if report && i >= 2 {
+            let baseline = if blit_first { second } else { first }
+            let staged = if blit_first { first } else { second }
+            direct.push(baseline)
+            blits.push(staged)
+            ratios.push(baseline * 1000 / staged)
+            if staged < baseline { wins += 1 }
+            std.sys.Stdio.write_out("download,$w,$h,$frames,$i,$baseline,$staged\n")?
+        }
+    }
+    if report {
+        let baseline_ns = gpu9_median(mut direct) / frames
+        let staged_ns = gpu9_median(mut blits) / frames
+        let ratio = gpu9_median(mut ratios)
+        std.sys.Stdio.write_out("summary ${w}x$h get_bytes_ns=$baseline_ns blit_ns=$staged_ns paired_speedup_milli=$ratio blit_wins=$wins pairs=${pairs - 2}\n")?
+    }
+}
+
+test "D3D9 staged readback matches getBytes across alternating frame colors" {
+    provide { GpuKit, std.sys.Host } {
+        if (std.sys.Env.var("ARMARC_GPU9_BENCH") ?? "") == "1" {
+            std.sys.Stdio.write_out("kind,width,height,frames,pair,get_bytes_total_ns,blit_total_ns\n")?
+            gpu9_compare_downloads(768, 432, 96, true)?
+            gpu9_compare_downloads(1280, 720, 72, true)?
+            gpu9_compare_downloads(1920, 1080, 48, true)?
+            gpu9_compare_downloads(3840, 2160, 16, true)?
+        } else {
+            gpu9_compare_downloads(59, 43, 3, false)?
+        }
+    }
+}

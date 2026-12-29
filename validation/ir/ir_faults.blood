@@ -1,0 +1,46 @@
+namespace engine
+
+// Check selected faults against the fixture layout itself. All these
+// programs start with three instructions occupying ten bytes. At budget 3
+// the next operation has not run. A failed attempt consumes one unit.
+priv fn ir_fault_fixture(p: IrCorpus, key: IrKey, initial: IrState, want: IrState, status: u64) -> bool {
+    if key.budget < 3 { return true }
+    let spec = p.specs[key.program]
+    let trial = key.trial
+    let address: u64 = 0
+    let completed: u64 = 0
+    match spec.name {
+        "memory" | "vector" if trial == 8 || trial == 19 || (trial == 7 && spec.width > 1) => {
+            address = initial.regs[7]
+        },
+        "stack" if spec.mode == 0 && trial == 21 => {
+            // PUSH RAX from the bottom of the stack into the guard.
+            if initial.regs[4] != want.regs[4] { return false }
+            address = initial.regs[4] - 8
+        },
+        "divide" if spec.mode < 4 && trial % 16 == 0 => {
+            // Zero divisor, either in BX or in memory.
+            if initial.regs[0] != want.regs[0] || initial.regs[2] != want.regs[2] { return false }
+        },
+        "string" if (spec.mode == 0 && trial >= 32) || (spec.mode == 1 && trial >= 40) => {
+            completed = (trial / 2) % 4
+            let done = std.num.min(completed, key.budget - 3)
+            let advance = done * spec.width
+            let src = initial.regs[6]
+            let dst = initial.regs[7]
+            if spec.mode == 0 { src = if trial % 2 == 0 { src + advance } else { src - advance } }
+            dst = if trial % 2 == 0 { dst + advance } else { dst - advance }
+            if want.regs[1] != 8 - done || want.regs[6] != src || want.regs[7] != dst { return false }
+            address = if trial < 40 { src } else { dst }
+        },
+        _ => return true
+    }
+    let pc = p.roots[key.program] + 10
+    if want.regs[XRIP] != pc { return false }
+    if key.budget <= 3 + completed {
+        return status == XBUDGET && want.regs[XLEFT] == 0 &&
+            want.regs[XFAULT_ADDR] == initial.regs[XFAULT_ADDR] && want.regs[XFAULT_PC] == initial.regs[XFAULT_PC]
+    }
+    status == XFAULT && want.regs[XFAULT_ADDR] == address && want.regs[XFAULT_PC] == pc &&
+        want.regs[XLEFT] == key.budget - 4 - completed
+}

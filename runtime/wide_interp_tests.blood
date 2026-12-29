@@ -1,0 +1,162 @@
+namespace runtime
+
+test "wide memory crosses pages but cannot escape or splice regions" {
+    let regions: Vec<Region> = [
+        Region { start: 0x100000000, writable: true, bytes: Vec.filled(4100, 0) },
+        Region { start: 0x100001004, writable: false, bytes: [1,2,3,4] }
+    ]
+    let va: u64 = 0x100000ffc
+    assert put_word(mut regions, va, 8, 0xfedcba9876543210)
+    assert (read_word(regions, va, 8) ?? 0) == 0xfedcba9876543210
+    assert (read_word(regions, va, 4) ?? 0) == 0x76543210
+    assert !put_word(mut regions, va + 1, 8, 0)
+    assert read_word(regions, va + 1, 8).is_none()
+    assert read_word(regions, std.u64.MAX - 2, 8).is_none()
+    assert !put_word(mut regions, va + 8, 4, 0)
+    assert (read_word(regions, va + 8, 4) ?? 0) == 0x04030201
+}
+
+priv fn wi(pc: u64, kind: str, dst: u64, src: u64, imm: u64, width: u64) -> WideStep {
+    WideStep { pc, target: 0, op: WideOp { kind: kind.clone(), dst, src, imm, width, size: 1 } }
+}
+
+priv fn console_program() -> Vec<WideStep> {
+    [
+        wi(0, "sub", 4, 16, 40, 8),
+        wi(1, "mov", 1, 16, 0xfffffff5, 4),
+        wi(2, "GetStdHandle", 16, 16, 0, 8),
+        wi(3, "mov", 1, 0, 0, 8),
+        wi(4, "lea", 2, 17, 0x100000000 - 5, 8),
+        wi(5, "mov", 8, 16, 3, 4),
+        wi(6, "lea", 9, 4, 0, 8),
+        wi(7, "WriteFile", 16, 16, 0, 8),
+        wi(8, "load", 1, 9, 0, 4),
+        wi(9, "ExitProcess", 16, 16, 0, 8)
+    ]
+}
+
+priv fn test_layout() -> Layout {
+    Layout { regions: [Region { start: 0x100000000, writable: false, bytes: [97,98,99] }], imports: Map.new() }
+}
+
+test "console calls follow Win64 ABI and preserve committed output on timeout" {
+    let program = console_program()
+    let layout = test_layout()
+    let ok = eval_wide(program, layout, 10)
+    assert !ok.fault && ok.value == 3
+    assert std.text.from_utf8(ok.output)? == "abc"
+    let limited = eval_wide(program, layout, 8)
+    assert limited.fault && limited.value == 124 && limited.output == ok.output
+    assert eval_wide(program, layout, 7).output.is_empty()
+}
+
+test "console rejects misalignment invalid handles pointers and asynchronous requests" {
+    let program = console_program()
+    let layout = test_layout()
+    program[0].op.imm = 32
+    assert eval_wide(program, layout, 10).fault
+    program[0].op.imm = 8
+    assert eval_wide(program, layout, 10).fault
+    program[0].op.imm = 40
+    program[1].op.imm = 0
+    assert eval_wide(program, layout, 10).fault
+    program[1].op.imm = 0xfffffff5
+    program[5].op.imm = 4
+    let bad_read = eval_wide(program, layout, 10)
+    assert bad_read.fault && bad_read.output.is_empty()
+    program[5].op.imm = 3
+    program[6] = wi(6, "mov", 9, 2, 0, 8)
+    let bad_write = eval_wide(program, layout, 10)
+    assert bad_write.fault && bad_write.output.is_empty()
+    let async = console_program()
+    async[7] = wi(7, "store", 4, 8, 32, 8)
+    async[8] = wi(8, "WriteFile", 16, 16, 0, 8)
+    assert eval_wide(async, layout, 10).fault
+}
+
+test "wide arithmetic and stores honor register width and stack bounds" {
+    let code = [
+        wi(0, "mov", 15, 16, std.u64.MAX, 8),
+        wi(1, "add", 15, 16, 8, 8),
+        wi(2, "store", 4, 15, 8, 8),
+        wi(3, "load", 0, 4, 8, 8),
+        wi(4, "ret", 16, 16, 0, 8)
+    ]
+    let layout = test_layout()
+    let ok = eval_wide(code, layout, 5)
+    assert !ok.fault && ok.value == 7
+    code[2].op.imm = 33
+    assert eval_wide(code, layout, 5).fault
+    code[2].op.imm = 8
+    code[3] = wi(3, "mov", 4, 16, 0, 8)
+    assert eval_wide(code, layout, 5).fault
+}
+
+test "output is capped across calls and copied before the byte count is stored" {
+    let program = console_program()
+    let layout = Layout {
+        regions: [Region { start: 0x100000000, writable: true, bytes: Vec.filled(65536, 97) }],
+        imports: Map.new()
+    }
+    program[5].op.imm = 65536
+    program[6] = wi(6, "mov", 9, 2, 0, 8)
+    let ok = eval_wide(program, layout, 10)
+    assert !ok.fault && ok.value == 65536
+    assert ok.output == layout.regions[0].bytes && ok.output[0] == 97
+    program[8] = wi(8, "mov", 8, 16, 1, 4)
+    program[9] = wi(9, "WriteFile", 16, 16, 0, 8)
+    program.push(wi(10, "ExitProcess", 16, 16, 0, 8))
+    let full = eval_wide(program, layout, 11)
+    assert full.fault && full.output == ok.output
+}
+
+test "wide branches use absolute destinations and loops consume budget" {
+    let loop_code = [
+        wi(100, "mov", 0, 16, 2, 8),
+        wi(101, "sub", 0, 16, 1, 8),
+        wi(102, "cmp", 0, 16, 0, 8),
+        wi(103, "jne", 16, 16, 0, 8),
+        wi(104, "test", 0, 0, 0, 4),
+        wi(105, "je", 16, 16, 0, 8),
+        wi(106, "mov", 0, 16, 9, 8),
+        wi(107, "ret", 16, 16, 0, 8)
+    ]
+    loop_code[3].target = 101
+    loop_code[5].target = 107
+    let layout = test_layout()
+    let result = eval_wide(loop_code, layout, 10)
+    assert !result.fault && result.value == 0
+    assert eval_wide(loop_code, layout, 9).fault
+    loop_code[3].op.kind = "jmp"
+    assert eval_wide(loop_code, layout, 64).fault
+}
+
+test "wide interpreter matches console fixture statuses and raw output" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read("../winfixtures/cases.tsv")?
+        let lines = std.text.from_utf8(manifest)?.lines()
+        assert !lines.is_empty()
+        for line in lines {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            assert fields.len() == 3
+            let bytes = std.sys.Fs.read("../winfixtures/${fields[0]}")?
+            let .Some(image) = parse_pe(bytes) else {
+                assert false
+                return
+            }
+            let .Some(layout) = load_layout(bytes, image) else {
+                assert false
+                return
+            }
+            let graph = lift_wide(image, layout)
+            assert graph.reason.is_empty()
+            let result = eval_wide(graph.steps, layout, STEP_LIMIT)
+            let fault = fields[1] == "fault"
+            let expected = if fault { 124 } else { std.num.parse_u64(fields[1])? }
+            assert result.value.to_u64() == expected && result.fault == fault
+            let actual = if result.output.is_empty() { "-" } else { std.enc.hex_str(result.output) }
+            assert actual == fields[2]
+        }
+    }
+}

@@ -1,0 +1,49 @@
+namespace moonmoth
+
+test "delta records preserve alpha and subtract one from exactly one RGB channel" {
+    let .Some(red) = strip("209,184,199,F41D28FF,F51D28FF") else { assert false; return }
+    assert red.x == 209 && red.channel == 0 && red.warp[0] == 245
+    for row in [
+        "288,184,199,F41D28FF,F51D28FF", "376,184,199,F41D28FF,F51D28FF",
+        "209,183,199,F41D28FF,F51D28FF", "209,184,200,F41D28FF,F51D28FF",
+        "209,184,199,F41D28FF,F41D28FF", "209,184,199,F41D28FF,F31D28FF",
+        "209,184,199,F41D28FF,F61D28FF", "209,184,199,F41D28FF,F51E28FF",
+        "209,184,199,F41D28FE,F41D28FF", "209,184,199,FF1D28FF,001D28FF",
+        "209,184,199,F41D28FF,F51D28", "209,184,199,F41D28GG,F51D28FF", ""
+    ] { assert strip(row).is_none() }
+}
+
+test "all 352 recorded pixels must agree before the default image can be reconstructed" {
+    provide { std.sys.Host } {
+        let report = std.sys.Fs.read_text("../windows-default-delta.csv")?
+        let rows = report.lines()
+        assert rows.len() == 23
+        let input: Vec<u8> = Vec.filled(FRAME_BYTES, 0)
+        let target = input.clone()
+        for i in 1..rows.len() {
+            let fields = rows[i].split(",")
+            let x = std.num.parse_u64(fields[0])?
+            let device = std.enc.hex_decode_vec(fields[3])?
+            let warp = std.enc.hex_decode_vec(fields[4])?
+            for y in 184..=199 {
+                for c in 0..4 {
+                    let offset = 4 * (y * 384 + x) + c
+                    input[offset] = warp[c]
+                    target[offset] = device[c]
+                }
+            }
+        }
+        let result = input.clone()
+        assert reconstruct(mut result, report)
+        assert result == target
+        let missing = input.clone()
+        missing[4 * (199 * 384 + 374) + 3] = 0
+        assert !reconstruct(mut missing, report)
+        let malformed = input.clone()
+        assert !reconstruct(mut malformed, report.replace("212,", "209,"))
+        assert !reconstruct(mut input, report.replace("x,y0", "x,y1"))
+        assert !reconstruct(mut input, report.replace("374,184,199,F41D28FF,F51D28FF\n", ""))
+        input.resize_u8(FRAME_BYTES - 1, 0)
+        assert !reconstruct(mut input, report)
+    }
+}

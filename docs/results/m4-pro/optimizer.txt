@@ -1,0 +1,13 @@
+name                                      median ns/iter  p95 ns/iter  peak RSS
+-------------------------------------------------------------------------------
+optimizer.bench_branchy_block_linked               25380        30496   1.6 MiB
+optimizer.bench_branchy_indexed_dispatch           25846        31639   1.6 MiB
+optimizer.bench_branchy_map_dispatch              133816       136100   1.6 MiB
+optimizer.bench_cold_oneshot_linked               2537.9       3615.0   1.6 MiB
+optimizer.bench_cold_oneshot_map                  6971.6       7033.1   1.6 MiB
+optimizer.bench_medium_block_linked                24752        28700   1.6 MiB
+optimizer.bench_medium_indexed_dispatch            26393        28540   1.6 MiB
+optimizer.bench_medium_map_dispatch               107083       112743   1.6 MiB
+optimizer.bench_prepare_blocks                     800.1        852.4   1.6 MiB
+optimizer.bench_prepare_map                        460.4        481.2   1.6 MiB
+bench: 10 benchmarks (-O3)

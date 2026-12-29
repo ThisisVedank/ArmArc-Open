@@ -1,0 +1,101 @@
+namespace library
+
+// OneClick owns the game settings. Read only the fields needed to match a
+// selected local executable. The deep link never carries paths or arguments.
+@derive(std.Json)
+priv struct ManualEntry {
+    id: str
+    executablePath: str
+}
+
+@derive(std.Json)
+priv struct ManualList {
+    manualGames: Vec<ManualEntry>
+}
+
+priv struct ManualTarget {
+    app: str
+    id: str
+    revision: str
+}
+
+priv fn oneclick_app(home: str) -> str needs { std.sys.Fs } {
+    for path in ["/Applications/OneClick.app", "$home/Applications/OneClick.app"] {
+        if !app_bundle(path) { continue }
+        if (try std.sys.Fs.lstat("$path/Contents/MacOS/OneClick")) is .Ok(info) && info.kind == .File {
+            return path.clone()
+        }
+    }
+    ""
+}
+
+priv fn manual_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !(c >= 48 && c <= 57) && !(c >= 65 && c <= 70) && !(c >= 97 && c <= 102) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn manual_target(app: str, config: str, file_url: str) -> Option<ManualTarget> needs { std.sys.Fs } {
+    if !shortcut_path(app) || !file_url.starts_with("file:///") { return .None }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(config, 4194304) else { return .None }
+    let hash = std.crypto.Sha256.new()
+    hash.update(raw.view_of())
+    let .Ok(data) = try raw.to_str() else { return .None }
+    let .Ok(list) = try std.json.decode<ManualList>(data) else { return .None }
+    let id = ""
+    let seen: Set<str> = Set.new()
+    for record in list.manualGames {
+        if !manual_id(record.id) || !seen.insert(std.text.ascii_lower_str(record.id)) { return .None }
+        if record.executablePath == file_url {
+            if !id.is_empty() { return .None }
+            id = record.id.clone()
+        }
+    }
+    if id.is_empty() { return .None }
+    .Some(ManualTarget { app: app.clone(), id: move id, revision: std.enc.hex_32(hash.finish()) })
+}
+
+priv fn discover_manual(path: str) -> Option<ManualTarget> needs { Kit, std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") || !executable_path(path) { return .None }
+    let app = oneclick_app(home)
+    if app.is_empty() { return .None }
+    let uri = native_text(Kit.absolute_url_string(Kit.url(Kit.named(c"NSURL"), ns(path))))
+    manual_target(app, "$home/Library/Application Support/OneClick/config.json", uri)
+}
+
+priv fn manual_command(original: ManualTarget, current: ManualTarget) -> Option<std.sys.Command> {
+    if original.app != current.app || original.id != current.id || original.revision != current.revision
+        || !shortcut_path(current.app) || !manual_id(current.id) { return .None }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = ["-a", current.app.clone(), "oneclick://play/manual/${current.id}"]
+    cmd.timeout_ns = 12000000000
+    .Some(move cmd)
+}
+
+priv fn open_manual(session: Session, mut state: Library) -> bool needs { Kit, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if session.hidden || state.index < 2 || state.index >= state.games.len() { return true }
+    let .Some(expected) = state.manual else { return true }
+    let path = state.games[state.index].path.clone()
+    if !alert(Dialog { header: "Open in OneClick?", first: "Cancel", second: "Open",
+        body: "${display_path(path)}\n\n${display_path(expected.app)} will use its own profile, launch arguments and saves. Continue only if you trust this profile." }) { return true }
+    if discover_manual(path) is .Some(target) && !state.inspected.is_empty() && state.inspected == current_digest(path) {
+        if manual_command(expected, target) is .Some(cmd) {
+            cmd.env = .Some(child_env(.Native, false, false))
+            let job = run_job(session, cmd, .Inspect)
+            if !job.quit && !job.check.ok { notice("Could not open OneClick", job.check.detail) }
+            return !job.quit
+        }
+    }
+    notice("OneClick launch canceled", "The game or OneClick profile changed. ArmArc will check the game again.")
+    let index = state.index
+    select_game(mut state, index)
+    true
+}

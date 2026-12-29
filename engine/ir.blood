@@ -1,0 +1,29 @@
+namespace engine
+
+// tag 0 = absent, 1 = integer register, 2 = immediate, 3 = memory,
+// 4 = AH/CH/DH/BH (reg 0..3), 5 = XMM register. Width is in bytes.
+// Addresses use base + index*scale + value modulo 2^64. Register 16
+// means absent, 17 means RIP after this instruction. Displacements and
+// signed immediate fields are sign-extended into value.
+@derive(Copy)
+pub struct XArg {
+    pub tag: u64 = 0
+    pub reg: u64 = 16
+    pub index: u64 = 16
+    pub scale: u64 = 1
+    pub value: u64 = 0
+    pub width: u64 = 0
+}
+
+// All PCs and branch targets are absolute guest VAs. Branch/call target
+// is dst, an immediate for a direct branch. CC uses x86 condition nibble.
+// Normal binary form dst = dst OP src. Ternary form dst = src OP aux.
+pub struct XIns {
+    pub pc: u64
+    pub size: u64
+    pub kind: str
+    pub dst: XArg = XArg {}
+    pub src: XArg = XArg {}
+    pub aux: XArg = XArg {}
+    pub cc: u64 = 16
+}

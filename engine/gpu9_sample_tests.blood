@@ -1,0 +1,129 @@
+namespace engine
+
+// Integer sampler for a 2x2 BGRA image. Coordinates use sixteenths of
+// a texel. The four bilinear weights sum to 256. Keep that denominator
+// through modulation and blending to round each channel only once.
+priv fn tex9_address(index: i64, mode: u64) -> u64 {
+    if mode == 3 { return std.num.clamp(index, 0, 1).to_u64() }
+    if index % 2 == 0 { 0 } else { 1 }
+}
+
+priv fn tex9_fetch(texture: [u8], b: D9Batch, x: i64, y: i64, channel: u64) -> u64 {
+    let col = tex9_address(x, b.address_u)
+    let row = tex9_address(y, b.address_v)
+    texture[b.texture + (2 * row + col) * 4 + channel].to_u64()
+}
+
+priv fn tex9_sample(texture: [u8], b: D9Batch, u: i64, v: i64, channel: u64, linear: bool) -> u64 {
+    // Shift all test coordinates into the positive range before division
+    // so the integer quotient rounds down even near a negative wrap seam.
+    let x = u + 1024
+    let y = v + 1024
+    if !linear { return tex9_fetch(texture, b, x / 16 - 64, y / 16 - 64, channel) * 256 }
+    let left = (x - 8) / 16 - 64
+    let top = (y - 8) / 16 - 64
+    let fx = ((x - 8) % 16).to_u64()
+    let fy = ((y - 8) % 16).to_u64()
+    let a = tex9_fetch(texture, b, left, top, channel)
+    let c = tex9_fetch(texture, b, left, top + 1, channel)
+    let right = tex9_fetch(texture, b, left + 1, top, channel)
+    let bottom = tex9_fetch(texture, b, left + 1, top + 1, channel)
+    ((16 - fx) * a + fx * right) * (16 - fy) + ((16 - fx) * c + fx * bottom) * fy
+}
+
+priv const TEX9_SCALE: u64 = 256 * 255
+priv const TEX9_FULL: u64 = TEX9_SCALE * 255
+
+priv fn tex9_stage(sample: u64, diffuse: u64, op: u64) -> u64 {
+    match op {
+        2 => sample * 255,
+        3 => diffuse * TEX9_SCALE,
+        _ => sample * diffuse
+    }
+}
+
+priv fn tex9_blend(source: u64, alpha: u64, dest: u64, mode: u64) -> u64 {
+    let src = if mode == 1 || mode == 3 { alpha } else { TEX9_FULL }
+    let dst = if mode == 0 { 0 } else if mode < 3 { TEX9_FULL - alpha } else { TEX9_FULL }
+    let scale = TEX9_SCALE * TEX9_FULL
+    std.num.min((source * src + dest * TEX9_SCALE * dst + scale / 2) / scale, 255)
+}
+
+priv fn tex9_compare(frame: [u8], texture: [u8], b: D9Batch, clear: u32, tint: u32, minify: bool) -> u64 {
+    let failures: u64 = 0
+    let linear = (if minify { b.min_filter } else { b.mag_filter }) == 2
+    for y in 0..8 {
+        for x in 0..8 {
+            let u = if minify { 4 + 32 * x.to_i64() } else { 8 * x.to_i64() - 12 }
+            let v = if minify { 20 + 32 * y.to_i64() } else { 8 * y.to_i64() - 4 }
+            let alpha = tex9_stage(tex9_sample(texture, b, u, v, 3, linear), (tint >> 24).to_u64(), b.alpha_op)
+            let at = 4 * (8 * y + x)
+            if frame[at + 3] != 255 { failures += 1 }
+            let factor: u32 = 1
+            for k in 0..3 {
+                let diffuse = ((tint / factor) & 255).to_u64()
+                let dest = ((clear / factor) & 255).to_u64()
+                let source = tex9_stage(tex9_sample(texture, b, u, v, k, linear), diffuse, b.color_op)
+                let expected = tex9_blend(source, alpha, dest, b.blend)
+                let error = frame[at + k].to_i64() - expected.to_i64()
+                if error < -1 || error > 1 { failures += 1 }
+                factor *= 256
+            }
+        }
+    }
+    failures
+}
+
+priv fn tex9_check(mut gpu: Gpu9, batches: [D9Batch], minify: bool) needs { GpuKit } {
+    let data = tex9_pixels()
+    let clear: u32 = 0xff405826
+    let tint: u32 = 0x99b4d9a8
+    let vertices: Vec<u8> = []
+    if minify {
+        tex9_quad(mut vertices, 8, 8, -0.375, 0.125, 7.625, 8.125, tint)
+    } else {
+        tex9_quad(mut vertices, 8, 8, -0.5, -0.25, 1.5, 1.75, tint)
+    }
+    let output: Vec<u8> = Vec.filled(8 * 8 * 4, 0)
+    assert gpu9_draw_batches(mut gpu, clear, vertices, batches, data, mut output)
+    assert tex9_compare(output, data, batches[0], clear, tint, minify) == 0
+    let direct: Vec<u8> = Vec.filled(output.len(), 0)
+    assert gpu9_submit_batches(mut gpu, clear, vertices, batches, data)
+    assert gpu9_readback(mut gpu, mut direct)
+    assert direct == output
+}
+
+test "D3D9 wrap and clamp match point and bilinear reference under minification and magnification" {
+    provide { GpuKit } {
+        let gpu = gpu9_prepare(8, 8)?
+        defer gpu9_close(move gpu)
+        for u in [1u64, 3] {
+            for v in [1u64, 3] {
+                for min in 1..3 {
+                    for mag in 1..3 {
+                        let b = [D9Batch { count: 6, textured: true, width: 2, height: 2, color_op: 2,
+                            address_u: u, address_v: v, min_filter: min, mag_filter: mag }]
+                        tex9_check(mut gpu, b, false)
+                        tex9_check(mut gpu, b, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "D3D9 texture and diffuse stage operations match all supported blend equations" {
+    provide { GpuKit } {
+        let gpu = gpu9_prepare(8, 8)?
+        defer gpu9_close(move gpu)
+        for blend in 0..5 {
+            for color in 2..5 {
+                for alpha in 2..5 {
+                    let b = [D9Batch { count: 6, textured: true, width: 2, height: 2,
+                        color_op: color, alpha_op: alpha, mag_filter: 2, blend }]
+                    tex9_check(mut gpu, b, false)
+                }
+            }
+        }
+    }
+}

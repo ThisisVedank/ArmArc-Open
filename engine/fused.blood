@@ -1,0 +1,149 @@
+namespace engine
+
+// Emit a compare/test and conditional branch directly to Lb<target> using
+// private 8xx numeric labels so the branch reaches +/-128 MiB targets.
+//
+// Caller contract:
+//   - op is contiguous with jump and graph.blocks does not contain jump.pc
+//   - x86 flags are dead after jump
+//   - instruction budget has already been charged for both op and jump
+//   - zero-extended operands dst and src are in x0 and x1
+//
+// Register contract:
+//   - preserves x8, x16..x30, SP (including x25 guest flags)
+//   - clobbers at most x2/w2 and NZCV (subset of x0..x7, x9..x15, NZCV)
+//   - emits nothing and returns false on any unsupported input
+
+priv fn fb_valid_width(width: u64) -> bool {
+    width == 1 || width == 2 || width == 4 || width == 8
+}
+
+// Inverted ARM64 condition after CMP/SUBS: branches to 800f when the x86
+// condition is false so execution falls through; otherwise executes `b Lb<target>`.
+// ARM64 SUBS sets C = !borrow, so x86 CF corresponds to ARM !C (lo/hs).
+priv fn fb_cmp_inv_cond(cc: u64) -> str {
+    match cc {
+        0 => "vc",
+        1 => "vs",
+        2 => "hs",
+        3 => "lo",
+        4 => "ne",
+        5 => "eq",
+        6 => "hi",
+        7 => "ls",
+        8 => "pl",
+        9 => "mi",
+        12 => "ge",
+        13 => "lt",
+        14 => "gt",
+        15 => "le",
+        _ => ""
+    }
+}
+
+priv fn fb_emit_cond_branch(mut s: str, inv_cond: str, target: u64) {
+    s.push("    b.$inv_cond 800f\n    b Lb$target\n800:\n")
+}
+
+// Bit 0 of w2 after folding equals the XOR of original bits 0..7 (odd parity = !PF).
+// Bits >= 8 shift right by at most 4+2+1=7 and never reach bit 0.
+priv fn fb_emit_parity_branch(mut s: str, is_test: bool, cc: u64, target: u64) {
+    let op = if is_test { "and" } else { "sub" }
+    let skip = if cc == 10 { "tbnz" } else { "tbz" }
+    s.push("    $op w2, w0, w1\n")
+    s.push("    eor w2, w2, w2, lsr #4\n")
+    s.push("    eor w2, w2, w2, lsr #2\n")
+    s.push("    eor w2, w2, w2, lsr #1\n")
+    s.push("    $skip w2, #0, 800f\n    b Lb$target\n800:\n")
+}
+
+priv fn fb_emit_cmp(mut s: str, w: u64, cc: u64, target: u64) {
+    if cc == 10 || cc == 11 {
+        fb_emit_parity_branch(mut s, false, cc, target)
+        return
+    }
+    if w == 8 {
+        s.push("    cmp x0, x1\n")
+    } else if w == 4 || (cc >= 2 && cc <= 7) {
+        // For w in {1, 2}, zero-extended operands in w0/w1 yield exact Z and C
+        // for equality and unsigned ordering (JB/JAE/JE/JNE/JBE/JA).
+        s.push("    cmp w0, w1\n")
+    } else {
+        // Align narrow sign bits with bit 31 for exact 8/16-bit N, Z, C and V.
+        let pad = 32 - w * 8
+        s.push("    lsl w2, w0, #$pad\n    cmp w2, w1, lsl #$pad\n")
+    }
+    fb_emit_cond_branch(mut s, fb_cmp_inv_cond(cc), target)
+}
+
+priv fn fb_emit_test(mut s: str, w: u64, cc: u64, target: u64) {
+    // x86 TEST always clears CF = 0 and OF = 0.
+    if cc == 0 || cc == 2 {
+        // JO (OF=1) and JB (CF=1) are always false: fall through without emitting.
+        return
+    }
+    if cc == 1 || cc == 3 {
+        // JNO (OF=0) and JAE (CF=0) are always true: direct unconditional branch.
+        s.push("    b Lb$target\n")
+        return
+    }
+    if cc == 10 || cc == 11 {
+        fb_emit_parity_branch(mut s, true, cc, target)
+        return
+    }
+    // JE (4) and JBE (6, CF=0 => ZF=1) check (dst & src) == 0.
+    // JNE (5) and JA (7, CF=0 => ZF=0) check (dst & src) != 0.
+    if cc == 4 || cc == 5 || cc == 6 || cc == 7 {
+        if w == 8 { s.push("    tst x0, x1\n") }
+        else { s.push("    tst w0, w1\n") }
+        let inv = if cc == 4 || cc == 6 { "ne" } else { "eq" }
+        fb_emit_cond_branch(mut s, inv, target)
+        return
+    }
+    // JS (8) / JL (12, OF=0 => SF=1) and JNS (9) / JGE (13, OF=0 => SF=0).
+    if cc == 8 || cc == 9 || cc == 12 || cc == 13 {
+        let want_sign = cc == 8 || cc == 12
+        if w == 8 {
+            s.push("    tst x0, x1\n")
+            fb_emit_cond_branch(mut s, if want_sign { "pl" } else { "mi" }, target)
+        } else if w == 4 {
+            s.push("    tst w0, w1\n")
+            fb_emit_cond_branch(mut s, if want_sign { "pl" } else { "mi" }, target)
+        } else {
+            let bit = w * 8 - 1
+            let skip = if want_sign { "tbz" } else { "tbnz" }
+            s.push("    and w2, w0, w1\n    $skip w2, #$bit, 800f\n    b Lb$target\n800:\n")
+        }
+        return
+    }
+    // JLE (14, OF=0 => ZF=1 || SF=1) and JG (15, OF=0 => ZF=0 && SF=0).
+    // AArch64 TST (ANDS) sets N, Z and clears C=0, V=0, so gt/le match !Z&!N and Z|N.
+    if w == 8 {
+        s.push("    tst x0, x1\n")
+    } else if w == 4 {
+        s.push("    tst w0, w1\n")
+    } else if w == 2 {
+        s.push("    and w2, w0, w1\n    sxth w2, w2\n    cmp w2, #0\n")
+    } else {
+        s.push("    and w2, w0, w1\n    sxtb w2, w2\n    cmp w2, #0\n")
+    }
+    let inv = if cc == 14 { "gt" } else { "le" }
+    fb_emit_cond_branch(mut s, inv, target)
+}
+
+/// Fuse adjacent x86 CMP/TEST and direct Jcc into an ARM64 compare/test +
+/// conditional branch when x86 flags are dead after the branch.
+pub fn fused_branch(mut s: str, op: XIns, jump: XIns) -> bool {
+    if op.kind != "cmp" && op.kind != "test" { return false }
+    if jump.kind != "jcc" || jump.dst.tag != 2 || jump.cc > 15 { return false }
+    let w = op.dst.width
+    if !fb_valid_width(w) { return false }
+    if op.src.width != 0 && op.src.width != w { return false }
+    let target = jump.dst.value
+    if op.kind == "cmp" {
+        fb_emit_cmp(mut s, w, jump.cc, target)
+    } else {
+        fb_emit_test(mut s, w, jump.cc, target)
+    }
+    true
+}

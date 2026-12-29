@@ -1,0 +1,185 @@
+namespace engine
+
+priv const XR_TEST_BASE: u64 = 0x140000000
+
+priv fn xr_state(memory_size: u64, steps: u64) -> Vec<u64> {
+    let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+    regs[XBASE] = XR_TEST_BASE
+    regs[XLIMIT] = XR_TEST_BASE + memory_size
+    regs[XRIP] = XR_TEST_BASE
+    regs[XLEFT] = steps
+    regs[4] = regs[XLIMIT]
+    regs
+}
+
+priv fn xr_run(code: [u8], mut regs: [u64], mut memory: [u8], perms: [u8]) -> u64 {
+    let ops: Vec<XIns> = []
+    let map: Map<u64, u64> = Map.new()
+    let i: u64 = 0
+    while i < code.len() {
+        let pc = XR_TEST_BASE + i
+        let .Some(op) = xdecode(code[i..code.len()], pc) else { return XUNSUPPORTED }
+        map.insert(pc, ops.len())
+        i += op.size
+        ops.push(move op)
+    }
+    xreference(ops, map, mut regs, mut memory, perms)
+}
+
+test "reference charges each executed instruction including taken branches" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 9)
+    // MOV ECX,3 / DEC ECX / CMP ECX,0 / JNE -7
+    let code: Vec<u8> = [0xb9,3,0,0,0, 0xff,0xc9, 0x83,0xf9,0, 0x75,0xf9]
+    assert xr_run(code, mut regs, mut memory, []) == XBUDGET
+    assert regs[1] == 0 && regs[XRIP] == XR_TEST_BASE + 10 && regs[XLEFT] == 0
+    regs[XLEFT] = 1
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[XRIP] == XR_TEST_BASE + code.len() && regs[XLEFT] == 0
+    regs[XLEFT] = 3
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[XLEFT] == 3 && regs[XFLAGS] == (XR_ZF | XR_PF)
+}
+
+test "reference byte high-byte word and dword writes honor register aliasing" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 4)
+    regs[0] = 0xcafe000000000000
+    // MOV AH,0x82 / MOV AL,0x34 / MOVSX R10,AX / XCHG AL,AH
+    let code: Vec<u8> = [0xb4,0x82,0xb0,0x34,0x4c,0x0f,0xbf,0xd0,0x86,0xc4]
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[10] == 0xffffffffffff8234
+    assert regs[0] == 0xcafe000000003482
+    regs[XRIP] = XR_TEST_BASE
+    regs[XLEFT] = 2
+    // MOV AX, 0x8000 / MOVZX EAX, AX
+    let zero: Vec<u8> = [0x66,0xb8,0x00,0x80,0x0f,0xb7,0xc0]
+    assert xr_run(zero, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[0] == 0x8000
+}
+
+test "reference checks both pages before a store and blocks writable code" {
+    let memory: Vec<u8> = Vec.filled(8192, 0)
+    let regs = xr_state(memory.len(), 4)
+    regs[0] = 0xfeedface00112233
+    regs[8] = XR_TEST_BASE + 4088
+    regs[9] = 3
+    // MOV [R8+R9*2-2],RAX / MOV RCX,[R8+4]
+    let code: Vec<u8> = [0x4b,0x89,0x44,0x48,0xfe,0x49,0x8b,0x48,0x04]
+    for second in [1u8, 5, 7] {
+        let perms: Vec<u8> = [3, second]
+        assert xr_run(code, mut regs, mut memory, perms) == XFAULT
+        assert regs[XFAULT_ADDR] == XR_TEST_BASE + 4092
+        assert regs[XFAULT_PC] == XR_TEST_BASE && regs[XRIP] == XR_TEST_BASE
+        assert std.bytes.load_u64_le(memory, 4092) == 0
+    }
+    regs[XLEFT] = 2
+    assert xr_run(code, mut regs, mut memory, [3,3]) == XUNMAPPED
+    assert regs[1] == regs[0] && std.bytes.load_u64_le(memory, 4092) == regs[0]
+    assert memory[4092] == 0x33 && memory[4099] == 0xfe
+}
+
+test "reference checks virtual range and backing length separately" {
+    let memory: Vec<u8> = Vec.filled(8, 0)
+    let regs = xr_state(0x10000, 8)
+    let code: Vec<u8> = [0x48,0x8b,0x08]
+    regs[1] = 1234567
+    for address in [0u64, XR_TEST_BASE - 1, XR_TEST_BASE + 1, std.u64.MAX - 3] {
+        regs[0] = address
+        assert xr_run(code, mut regs, mut memory, [3]) == XFAULT
+        assert regs[XFAULT_ADDR] == address && regs[1] == 1234567
+    }
+    regs[0] = XR_TEST_BASE
+    assert xr_run(code, mut regs, mut memory, []) == XFAULT
+    regs[XLIMIT] = XR_TEST_BASE + 7
+    assert xr_run(code, mut regs, mut memory, [3]) == XFAULT
+    assert regs[XLEFT] == 2 && regs[XRIP] == XR_TEST_BASE
+}
+
+test "reference resolves RIP-relative LEA without reading inaccessible memory" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 2)
+    // LEA RAX,[RIP-16] / CMOVZ RCX,[RAX] with ZF clear
+    let code: Vec<u8> = [0x48,0x8d,0x05,0xf0,0xff,0xff,0xff, 0x48,0x0f,0x44,0x08]
+    assert xr_run(code, mut regs, mut memory, []) == XFAULT
+    assert regs[0] == XR_TEST_BASE - 9 && regs[XRIP] == XR_TEST_BASE + 7
+    assert regs[XFAULT_ADDR] == regs[0] && regs[XLEFT] == 0
+}
+
+test "reference call gate and return use guest stack and preserve budget" {
+    let memory: Vec<u8> = Vec.filled(64, 0)
+    let regs = xr_state(memory.len(), 5)
+    regs[0] = XIMPORT
+    let code: Vec<u8> = [0xff,0xd0,0xc2,0x08,0x00]
+    assert xr_run(code, mut regs, mut memory, [3]) == XUNMAPPED
+    assert regs[XRIP] == XIMPORT && regs[XLEFT] == 4
+    assert regs[4] == XR_TEST_BASE + 56
+    assert std.bytes.load_u64_le(memory, 56) == XR_TEST_BASE + 2
+    regs[XRIP] = XR_TEST_BASE + 2
+    regs[XLEFT] = 1
+    assert xr_run(code, mut regs, mut memory, [3]) == XBUDGET
+    assert regs[4] == XR_TEST_BASE + 72 && regs[XRIP] == XR_TEST_BASE + 2
+}
+
+test "reference POP addresses use incremented RSP and do not commit on faults" {
+    let memory: Vec<u8> = Vec.filled(16, 0)
+    let regs = xr_state(memory.len(), 5)
+    let code: Vec<u8> = [0x6a,0xff, 0x8f,0x04,0x24]
+    assert xr_run(code, mut regs, mut memory, [3]) == XFAULT
+    assert regs[4] == XR_TEST_BASE + 8 && regs[XRIP] == XR_TEST_BASE + 2
+    assert regs[XFAULT_ADDR] == XR_TEST_BASE + 16
+    memory[0] = 42
+    regs[4] = XR_TEST_BASE
+    assert xr_run(code, mut regs, mut memory, [3]) == XUNMAPPED
+    assert regs[4] == XR_TEST_BASE + 8 && std.bytes.load_u64_le(memory, 8) == 42
+}
+
+test "reference honors sparse PC maps and rejects unknown operations" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 3)
+    let code: Vec<XIns> = [
+        XIns { pc: XR_TEST_BASE, size: 1, kind: "nop" },
+        XIns { pc: XR_TEST_BASE + 1, size: 1, kind: "nop" },
+        XIns { pc: XR_TEST_BASE + 2, size: 1, kind: "unknown" }
+    ]
+    let pcmap: Map<u64,u64> = Map.new()
+    pcmap.insert(XR_TEST_BASE, 0)
+    pcmap.insert(XR_TEST_BASE + 2, 2)
+    assert xreference(code, pcmap, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[XRIP] == XR_TEST_BASE + 1 && regs[XLEFT] == 2
+    regs[XRIP] = XR_TEST_BASE + 2
+    assert xreference(code, pcmap, mut regs, mut memory, []) == XUNSUPPORTED
+    assert regs[XRIP] == XR_TEST_BASE + 2 && regs[XLEFT] == 1
+}
+
+test "reference differentiates store compare and read-modify-write permissions" {
+    let memory: Vec<u8> = Vec.filled(4, 0)
+    let regs = xr_state(memory.len(), 5)
+    regs[0] = XR_TEST_BASE
+    regs[1] = 72
+    // MOV [RAX],ECX / CMP [RAX],ECX / INC dword [RAX]
+    let code: Vec<u8> = [0x89,0x08, 0x39,0x08, 0xff,0x00]
+    assert xr_run(code, mut regs, mut memory, [2]) == XFAULT
+    assert regs[XRIP] == XR_TEST_BASE + 2 && memory[0] == 72
+    assert xr_run(code, mut regs, mut memory, [1]) == XFAULT
+    assert regs[XRIP] == XR_TEST_BASE + 4 && memory[0] == 72
+    assert regs[XFLAGS] == (XR_ZF | XR_PF)
+    assert xr_run(code, mut regs, mut memory, [3]) == XUNMAPPED
+    assert memory[0] == 73 && regs[XLEFT] == 0
+}
+
+test "reference POP RSP overwrites its post-increment and LEAVE faults atomically" {
+    let memory: Vec<u8> = Vec.filled(16,0)
+    let regs = xr_state(memory.len(), 3)
+    memory[0] = 91
+    memory[8] = 33
+    regs[4] = XR_TEST_BASE
+    regs[5] = XR_TEST_BASE + 9
+    let code: Vec<u8> = [0x5c,0xc9]
+    assert xr_run(code, mut regs, mut memory, [1]) == XFAULT
+    assert regs[4] == 91 && regs[5] == XR_TEST_BASE + 9
+    assert regs[XRIP] == XR_TEST_BASE + 1 && regs[XFAULT_ADDR] == regs[5]
+    regs[5] = XR_TEST_BASE + 8
+    assert xr_run(code, mut regs, mut memory, [1]) == XUNMAPPED
+    assert regs[4] == XR_TEST_BASE + 16 && regs[5] == 33
+}

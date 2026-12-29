@@ -1,0 +1,220 @@
+namespace engine
+
+priv const VM_LIMIT: u64 = 67108864
+priv const VM_PAGE: u64 = 4096
+priv const VM_ALIGN: u64 = 65536
+
+@derive(Copy)
+priv struct VmRange {
+    start: u64
+    end: u64
+}
+
+priv struct VirtualState {
+    start: u64 = 0
+    size: u64 = 0
+    regions: Vec<VmRange> = []
+}
+
+priv fn virtual_supported(dll: str, name: str) -> bool {
+    match dll {
+        "kernel32.dll" => name == "VirtualAlloc" || name == "VirtualFree",
+        "msvcrt.dll" => name == "memset" || name == "memcpy" || name == "memmove" || name == "memcmp",
+        _ => false
+    }
+}
+
+// Both spans have been checked. Move complete words in the safe direction,
+// including unaligned and overlapping buffers. Only the tail is bytewise.
+@overflow(wrap)
+priv fn vm_copy(mut bytes: [u8], dst: u64, src: u64, count: u64)
+    requires count <= VM_LIMIT && dst <= bytes.len() && count <= bytes.len() - dst &&
+        src <= bytes.len() && count <= bytes.len() - src {
+    if src == dst { return }
+    if src < dst && dst < src + count {
+        let remaining = count
+        while remaining >= 8 {
+            remaining -= 8
+            let word = std.bytes.load_u64_le(bytes, src + remaining)
+            std.bytes.store_u64_le_slice(mut bytes, dst + remaining, word)
+        }
+        while remaining > 0 {
+            remaining -= 1
+            bytes[dst + remaining] = bytes[src + remaining]
+        }
+    } else {
+        let i: u64 = 0
+        while i + 8 <= count {
+            let word = std.bytes.load_u64_le(bytes, src + i)
+            std.bytes.store_u64_le_slice(mut bytes, dst + i, word)
+            i += 8
+        }
+        while i < count {
+            bytes[dst + i] = bytes[src + i]
+            i += 1
+        }
+    }
+}
+
+priv fn vm_crt(name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    let count = regs[8]
+    let compare = name == "memcmp"
+    if count == 0 {
+        regs[0] = if compare { 0 } else { regs[1] }
+        return .Ok(0)
+    }
+    if count > VM_LIMIT { return .Err("$name exceeds the 64 MiB operation limit") }
+    let access: u8 = if compare { 1 } else { 2 }
+    let .Some(dst) = win_span(regs[XBASE], memory.len(), perms, regs[1], count, access) else {
+        return .Err("$name has an invalid first span")
+    }
+    if !compare {
+        for page in dst / VM_PAGE..(dst + count - 1) / VM_PAGE + 1 {
+            if perms[page] & 4 != 0 { return .Err("$name cannot write executable pages") }
+        }
+    }
+    if name == "memset" {
+        std.slice.fill(mut memory[dst..dst + count], (regs[2] & 255).to_u8())
+    } else {
+        let .Some(src) = win_span(regs[XBASE], memory.len(), perms, regs[2], count, 1) else {
+            return .Err("$name has an invalid second span")
+        }
+        if compare {
+            let i = std.bytes.common_prefix_len(memory[dst..dst + count], memory[src..src + count])
+            regs[0] = if i == count { 0 } else if memory[dst + i] < memory[src + i] { 0xffffffff } else { 1 }
+            return .Ok(0)
+        }
+        if name == "memcpy" && dst < src + count && src < dst + count {
+            return .Err("memcpy requires disjoint source and destination spans")
+        }
+        vm_copy(mut memory, dst, src, count)
+    }
+    regs[0] = regs[1]
+    .Ok(0)
+}
+
+priv fn vm_configured(state: VirtualState, base: u64, length: u64, pages: u64) -> bool {
+    if state.start == 0 || state.start % VM_ALIGN != 0 || state.size == 0 ||
+        state.size > VM_LIMIT || state.size % VM_PAGE != 0 || state.start < base ||
+        state.size > std.u64.MAX - state.start || base % VM_PAGE != 0 { return false }
+    let end = state.start + state.size - base
+    end <= length && end / VM_PAGE <= pages
+}
+
+// Sorted, disjoint reservations allow a first-fit search with at most
+// 1024 intervals. Page accessibility is recorded only in the guest table.
+priv fn vm_first_fit(state: VirtualState, size: u64) -> Option<u64> {
+    let offset: u64 = 0
+    for item in state.regions {
+        if offset + size <= item.start - state.start { return .Some(state.start + offset) }
+        offset = ((item.end - state.start + VM_ALIGN - 1) / VM_ALIGN) * VM_ALIGN
+    }
+    if offset + size > state.size { return .None }
+    .Some(state.start + offset)
+}
+
+priv fn vm_range(state: VirtualState, address: u64, count: u64, align: u64) -> Option<VmRange> {
+    let limit = state.start + state.size
+    if address < state.start || address >= limit || count == 0 || count > limit - address { return .None }
+    let first = address - address % align
+    let offset = address - first + count
+    .Some(VmRange { start: first, end: first + ((offset + VM_PAGE - 1) / VM_PAGE) * VM_PAGE })
+}
+
+priv fn vm_containing(state: VirtualState, range: VmRange) -> Option<u64> {
+    for i in 0..state.regions.len() {
+        let block = state.regions[i]
+        if range.start >= block.start && range.end <= block.end { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vm_alloc(mut state: VirtualState, mut regs: [u64], mut memory: [u8], mut perms: [u8]) -> Result<u64, str> {
+    let kind = regs[8] & 0xffffffff
+    let protect = regs[9] & 0xffffffff
+    if kind != 0x1000 && kind != 0x2000 && kind != 0x3000 {
+        return .Err("Unsupported VirtualAlloc allocation type")
+    }
+    let reserve = (kind & 0x2000) != 0 || regs[1] == 0
+    let commit = (kind & 0x1000) != 0
+    if protect != 4 && protect != 2 && !(protect == 1 && !commit) {
+        return .Err("VirtualAlloc permits only data pages")
+    }
+    if regs[2] == 0 { return .Err("VirtualAlloc requires a nonempty range") }
+    let addr = regs[1]
+    if addr == 0 {
+        if regs[2] > state.size {
+            regs[0] = 0
+            return .Ok(0)
+        }
+        let .Some(found) = vm_first_fit(state, regs[2]) else {
+            regs[0] = 0
+            return .Ok(0)
+        }
+        addr = found
+    }
+    let align = if reserve { VM_ALIGN } else { VM_PAGE }
+    let .Some(range) = vm_range(state, addr, regs[2], align) else {
+        return .Err("VirtualAlloc range outside guest arena")
+    }
+    let first = (range.start - regs[XBASE]) / VM_PAGE
+    let end = (range.end - regs[XBASE]) / VM_PAGE
+    for p in first..end {
+        if perms[p] != 0 && (reserve || (perms[p] != 1 && perms[p] != 3)) {
+            return .Err("VirtualAlloc conflicts with an existing mapping")
+        }
+    }
+    if reserve {
+        let index: u64 = 0
+        while index < state.regions.len() && state.regions[index].end <= range.start { index += 1 }
+        if index < state.regions.len() && state.regions[index].start < range.end {
+            return .Err("VirtualAlloc overlaps another reservation")
+        }
+        state.regions.insert(index, range) catch { _ => return .Err("Invalid reservation position") }
+    } else if vm_containing(state, range).is_none() {
+        return .Err("VirtualAlloc commit must fit one reservation")
+    }
+    if commit {
+        // Recommitting an accessible page must preserve its contents.
+        for p in first..end {
+            if perms[p] == 0 { std.slice.fill(mut memory[p * VM_PAGE..(p + 1) * VM_PAGE], 0u8) }
+            perms[p] = if protect == 4 { 3 } else { 1 }
+        }
+    }
+    regs[0] = range.start
+    .Ok(0)
+}
+
+priv fn vm_free(mut state: VirtualState, mut regs: [u64], mut perms: [u8]) -> Result<u64, str> {
+    let kind = regs[8] & 0xffffffff
+    let whole = regs[2] == 0
+    if kind != 0x4000 && !(kind == 0x8000 && whole) {
+        return .Err("VirtualFree needs decommit or a zero-size release")
+    }
+    let count = if whole { 1 } else { regs[2] }
+    let .Some(range) = vm_range(state, regs[1], count, VM_PAGE) else {
+        return .Err("VirtualFree range outside guest arena")
+    }
+    let .Some(index) = vm_containing(state, range) else { return .Err("VirtualFree needs a live reservation") }
+    if whole && regs[1] != state.regions[index].start { return .Err("VirtualFree needs the reservation base") }
+    let block = if whole { state.regions[index] } else { range }
+    let first = (block.start - regs[XBASE]) / VM_PAGE
+    let end = (block.end - regs[XBASE]) / VM_PAGE
+    for p in first..end {
+        if perms[p] != 0 && perms[p] != 1 && perms[p] != 3 { return .Err("VirtualFree found a non-data page") }
+    }
+    if kind == 0x8000 {
+        let _ = state.regions.remove(index) catch { _ => return .Err("Invalid release index") }
+    }
+    std.slice.fill(mut perms[first..end], 0u8)
+    regs[0] = 1
+    .Ok(0)
+}
+
+priv fn virtual_call(mut state: VirtualState, dll: str, name: str, mut regs: [u64], mut memory: [u8], mut perms: [u8]) -> Result<u64, str> {
+    if regs.len() < XSTATE || !virtual_supported(dll, name) { return .Err("Unsupported memory import $dll!$name or missing register state") }
+    if dll == "msvcrt.dll" { return vm_crt(name, mut regs, mut memory, perms) }
+    if !vm_configured(state, regs[XBASE], memory.len(), perms.len()) { return .Err("Missing or invalid guest allocation arena") }
+    if name == "VirtualAlloc" { return vm_alloc(mut state, mut regs, mut memory, mut perms) }
+    vm_free(mut state, mut regs, mut perms)
+}

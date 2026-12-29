@@ -1,0 +1,207 @@
+namespace engine
+
+// XMM0..15 occupy 16 bytes each from slot 24. Within one native tick,
+// map them to Darwin caller-saved NEON v16..31. Generated code never
+// calls out to the host before spilling the used registers on exit.
+pub fn arm_simd_mask(op: XIns) -> u64 {
+    let mask: u64 = 0
+    if simd_xmm(op.dst) { mask |= 1u64 << op.dst.reg }
+    if simd_xmm(op.src) { mask |= 1u64 << op.src.reg }
+    mask
+}
+
+pub fn arm_simd_state(mut s: str, mask: u64, store: bool) {
+    let i: u64 = 0
+    while i < 16 {
+        let at = 192 + 16 * i
+        let bits = (mask >> i) & 3
+        if bits == 3 && i < 15 {
+            let opcode = if store { "stp" } else { "ldp" }
+            s.push("    $opcode q${16 + i}, q${17 + i}, [x19, #$at]\n")
+            i += 2
+            continue
+        }
+        if (bits & 1) != 0 {
+            let opcode = if store { "str" } else { "ldr" }
+            s.push("    $opcode q${16 + i}, [x19, #$at]\n")
+        }
+        i += 1
+    }
+}
+
+priv fn simd_xmm(a: XArg) -> bool {
+    a.tag == 5 && a.reg < 16
+}
+
+priv fn simd_gpr(a: XArg) -> bool {
+    a.tag == 1 && a.reg < 16 && (a.width == 4 || a.width == 8)
+}
+
+priv fn simd_address(a: XArg) -> str {
+    if a.tag == 3 { return "[x8]" }
+    "[x19, #${a.reg * 8}]"
+}
+
+priv fn simd_type(width: u64) -> str {
+    if width == 4 { "s" } else if width == 8 { "d" } else { "q" }
+}
+
+// Reject a bad operand shape before emitting any memory operation. Only
+// shuffle and extraction controls use a third operand. All scalar widths are bytes touched.
+priv fn simd_shape(op: XIns) -> bool {
+    let dst = op.dst
+    let src = op.src
+    let dx = simd_xmm(dst)
+    let sx = simd_xmm(src)
+    let dw = dst.width
+    let sw = src.width
+    let k = op.kind.clone()
+    if !dx && !sx && k != "cvttss2si" && k != "cvttsd2si" { return false }
+    if k == "pshufd" || k == "shufps" || k == "pshuflw" || k == "pshufhw" || k == "pextrw" {
+        if op.aux.tag != 2 || op.aux.width != 1 || op.aux.value > 255 { return false }
+    } else if op.aux.tag != 0 { return false }
+    match k {
+        "psrad" => {
+            return dx && dw == 16 && ((src.tag == 2 && sw == 1 && src.value <= 255) ||
+                ((sx || src.tag == 3) && sw == 16))
+        },
+        "pextrw" => return simd_gpr(dst) && dw == 4 && sx && sw == 16,
+        "movd" | "movq" => {
+            if dw != sw || dw != (if k == "movd" { 4 } else { 8 }) { return false }
+            return (dx && (simd_gpr(src) || src.tag == 3 || (sx && dw == 8))) ||
+                   (sx && (simd_gpr(dst) || dst.tag == 3))
+        },
+        "movaps" | "movapd" | "movups" | "movupd" | "movdqa" | "movdqu" | "movss" | "movsd" => {
+            let width: u64 = if k == "movss" { 4 } else if k == "movsd" { 8 } else { 16 }
+            return dw == width && sw == width && (dx || dst.tag == 3) && (sx || src.tag == 3)
+        },
+        "cvtsi2ss" | "cvtsi2sd" => {
+            return dx && dw == (if k == "cvtsi2ss" { 4 } else { 8 }) &&
+                (simd_gpr(src) || (src.tag == 3 && (sw == 4 || sw == 8)))
+        },
+        "cvttss2si" | "cvttsd2si" => {
+            return simd_gpr(dst) && sw == (if k == "cvttss2si" { 4 } else { 8 }) && (sx || src.tag == 3)
+        },
+        _ => {}
+    }
+    if !dx || (!sx && src.tag != 3) { return false }
+    match k {
+        "cvtss2sd" => dw == 8 && sw == 4,
+        "cvtsd2ss" => dw == 4 && sw == 8,
+        "addss" | "subss" | "mulss" | "divss" | "sqrtss" | "minss" | "maxss" |
+        "ucomiss" | "comiss" => dw == 4 && sw == 4,
+        "addsd" | "subsd" | "mulsd" | "divsd" | "sqrtsd" | "minsd" | "maxsd" |
+        "ucomisd" | "comisd" => dw == 8 && sw == 8,
+        "addps" | "subps" | "mulps" | "divps" | "sqrtps" | "minps" | "maxps" |
+        "addpd" | "subpd" | "mulpd" | "divpd" | "sqrtpd" | "minpd" | "maxpd" |
+        "xorps" | "xorpd" | "pxor" | "andps" | "andpd" | "andnps" | "andnpd" |
+        "orps" | "orpd" | "pand" | "pandn" | "por" | "cvtdq2ps" | "cvttps2dq" |
+        "pcmpgtd" | "paddq" | "punpcklbw" | "pshuflw" | "pshufhw" | "packssdw" | "packsswb" |
+        "shufps" | "pshufd" | "punpckldq" | "punpcklqdq" | "pcmpeqd" | "psubd" | "paddd" =>
+            dw == 16 && sw == 16,
+        _ => false
+    }
+}
+
+priv fn simd_move(mut s: str, op: XIns, a: u64, b: u64) {
+    let r = simd_type(op.src.width)
+    if op.src.tag != 5 {
+        // LDR S/D clears the rest of the vector, as required for scalar
+        // memory loads and integer transfers into XMM.
+        s.push("    ldr $r$a, ${simd_address(op.src)}\n")
+    } else if op.dst.tag == 1 && op.dst.width == 4 {
+        // A 32-bit GPR write also clears bits 32..63.
+        s.push("    fmov w0, s$b\n    str x0, ${simd_address(op.dst)}\n")
+    } else if op.dst.tag != 5 {
+        s.push("    str $r$b, ${simd_address(op.dst)}\n")
+    } else if op.kind == "movq" {
+        s.push("    fmov d$a, d$b\n")
+    } else if r == "q" {
+        s.push("    mov v$a.16b, v$b.16b\n")
+    } else {
+        // Unlike a memory load, MOVSS/SD from another XMM preserves the
+        // unmodified lanes. Scalar ARM FP instructions do not.
+        s.push("    mov v$a.$r[0], v$b.$r[0]\n")
+    }
+}
+
+// The caller already checked the full memory range and page permissions.
+// x8 is its host pointer, x14 the guest VA. Keep the conditional branch
+// local so Lbadmem can be farther than one MiB from this instruction.
+priv fn simd_body(mut s: str, op: XIns, flags: u64, afp: bool) {
+    let k = op.kind.clone()
+    let a: u64 = if op.dst.tag == 5 { 16 + op.dst.reg } else { 0 }
+    let b: u64 = if op.src.tag == 5 { 16 + op.src.reg } else { 1 }
+    if op.dst.width == 16 && (op.dst.tag == 3 || op.src.tag == 3) &&
+        k != "movups" && k != "movupd" && k != "movdqu" {
+        s.push("    tst x14, #15\n    b.eq 681f\n    mov x8, x14\n    b Lbadmem\n681:\n")
+    }
+    let alias = op.dst.tag == 5 && a == b
+    if alias && simd_alias(mut s, op, a, afp) { return }
+    if k.starts_with("mov") {
+        simd_move(mut s, op, a, b)
+        return
+    }
+    let compare = k == "comiss" || k == "comisd" || k == "ucomiss" || k == "ucomisd"
+    if compare && (flags & 0x8c5) == 0 { return }
+    if op.src.tag == 3 && k != "cvtsi2ss" && k != "cvtsi2sd" {
+        s.push("    ldr ${simd_type(op.src.width)}1, [x8]\n")
+    }
+    if compare {
+        // MI = less, EQ = equal, VS = unordered. Unordered sets CF|PF|ZF.
+        let r = simd_type(op.dst.width)
+        s.push("    fcmp $r$a, $r$b\n    cset w1, mi\n    mov w0, #64\n")
+        s.push("    csel w1, w0, w1, eq\n    mov w0, #69\n    csel w1, w0, w1, vs\n")
+        // Keep DF and any status bits outside CF, PF, ZF, SF and OF.
+        s.push("    mov w0, #0x8c5\n    bic x25, x25, x0\n    orr x25, x25, x1\n")
+        return
+    }
+    if k.starts_with("cvt") {
+        simd_convert(mut s, op, a, b)
+        return
+    }
+    match k {
+        "shufps" | "pshufd" => simd_shuffle(mut s, op, a, b),
+        "xorps" | "xorpd" | "pxor" => s.push("    eor v$a.16b, v$a.16b, v$b.16b\n"),
+        "andps" | "andpd" | "pand" => s.push("    and v$a.16b, v$a.16b, v$b.16b\n"),
+        "andnps" | "andnpd" | "pandn" => s.push("    bic v$a.16b, v$b.16b, v$a.16b\n"),
+        "orps" | "orpd" | "por" => s.push("    orr v$a.16b, v$a.16b, v$b.16b\n"),
+        "pshuflw" | "pshufhw" => simd_shuffle_words(mut s, op, a, b),
+        "pextrw" => {
+            s.push("    umov w0, v$b.h[${op.aux.value & 7}]\n    str x0, ${simd_address(op.dst)}\n")
+        },
+        "psrad" => simd_shift_signed(mut s, op, a, b),
+        "packssdw" | "packsswb" => simd_pack_signed(mut s, k == "packssdw", a, b),
+        "punpcklbw" => s.push("    zip1 v$a.16b, v$a.16b, v$b.16b\n"),
+        "pcmpgtd" => s.push("    cmgt v$a.4s, v$a.4s, v$b.4s\n"),
+        "paddq" => s.push("    add v$a.2d, v$a.2d, v$b.2d\n"),
+        "punpckldq" => s.push("    zip1 v$a.4s, v$a.4s, v$b.4s\n"),
+        "punpcklqdq" => s.push("    zip1 v$a.2d, v$a.2d, v$b.2d\n"),
+        "pcmpeqd" => s.push("    cmeq v$a.4s, v$a.4s, v$b.4s\n"),
+        "paddd" => s.push("    add v$a.4s, v$a.4s, v$b.4s\n"),
+        "psubd" => s.push("    sub v$a.4s, v$a.4s, v$b.4s\n"),
+        _ => simd_float(mut s, k, op.dst.width, a, b, afp)
+    }
+}
+
+// Native entry and all exits must load and spill the union of the used
+// XMM registers with arm_simd_state, including exits for budget or faults.
+// afp requires FEAT_AFP and FPCR=6. The portable path requires FPCR=0.
+pub fn arm_simd_target(mut s: str, op: XIns, flags: u64, afp: bool) -> bool {
+    if !simd_shape(op) { return false }
+    simd_body(mut s, op, flags, afp)
+    true
+}
+
+pub fn arm_simd_live(mut s: str, op: XIns, flags: u64) -> bool {
+    arm_simd_target(mut s, op, flags, false)
+}
+
+// Standalone emission with a complete state boundary per instruction.
+pub fn arm_simd(mut s: str, op: XIns, flags: u64) -> bool {
+    if !simd_shape(op) { return false }
+    arm_simd_state(mut s, arm_simd_mask(op), false)
+    simd_body(mut s, op, flags, false)
+    if op.dst.tag == 5 { arm_simd_state(mut s, 1u64 << op.dst.reg, true) }
+    true
+}

@@ -1,0 +1,260 @@
+namespace library
+
+priv const MAX_GAMES: u64 = 128
+priv const MAX_OUTPUT: u64 = 16384
+priv const ROWS: u64 = 6
+priv const PRISM_KEY: str = "games/skyline/prism.exe"
+priv const ASTER_KEY: str = "games/aster/aster.exe"
+
+@derive(std.Json)
+priv struct GameOptions {
+    controller: str = "0"
+    muted: bool = false
+    assets: str = ""
+}
+
+priv struct Game {
+    path: str
+    title: str
+    genre: str
+    api: str
+    image: str
+    linked: str = ""
+    spatial: bool = false
+    options: GameOptions = GameOptions {}
+}
+
+priv fn examples(root: str) -> Vec<Game> {
+    [
+        Game { path: std.path.join(root, PRISM_KEY), title: "Prism Run", genre: "Racing", api: "GDI",
+            image: std.path.join(root, "library/art/prism.png") },
+        Game { path: std.path.join(root, ASTER_KEY), title: "Aster", genre: "Arcade", api: "Direct3D 9",
+            image: std.path.join(root, "library/art/aster.png") }
+    ]
+}
+
+priv fn short(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let n = s.floor_char_boundary(max_bytes)
+    let value = s[0..n].clone()
+    value.push("…")
+    value
+}
+
+priv fn display_path(path: str) -> str {
+    if path.len() <= 460 { return path.clone() }
+    let first = path.floor_char_boundary(220)
+    let last = path.floor_char_boundary(path.len() - 220)
+    "${path[0..first]}…${path[last..]}"
+}
+
+// Remove formatting controls from diagnostics before displaying child output.
+// The original file path goes into argv verbatim, never the shortened label.
+priv fn display_text(s: str) -> str {
+    let result = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch >= 32 && ch != 127) || ch == 10 { result.push_byte(ch) }
+        else if ch == 9 { result.push_byte(32) }
+    }
+    result.into_str_lossy().trim()
+}
+
+priv fn safe_path(path: str) -> bool {
+    if path.len() > 4096 || !path.starts_with("/") || path.ends_with("/") { return false }
+    for control in ["\u{85}", "\u{2028}", "\u{2029}", "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}",
+            "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"] {
+        if path.contains(control) { return false }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn executable_path(path: str) -> bool {
+    safe_path(path) && std.text.ascii_lower_str(std.path.extension(path) ?? "") == "exe"
+}
+
+priv fn valid_options(options: GameOptions) -> bool {
+    if options.controller != "0" && options.controller != "1" && options.controller != "keyboard" { return false }
+    let root = options.assets
+    root.is_empty() || (safe_path(root) && !root.contains("//") && !root.contains("/../")
+        && !root.ends_with("/..") && !root.contains("/./") && !root.ends_with("/."))
+}
+
+priv fn customized(options: GameOptions) -> bool {
+    options.controller != "0" || options.muted || !options.assets.is_empty()
+}
+
+priv fn imported(path: str) -> Game {
+    let filename = std.path.file_name(path) ?? "Application"
+    let title = std.path.with_extension(filename, "") ?? filename.clone()
+    Game {
+        path: path.clone(),
+        title: short(title, 144),
+        genre: "Imported",
+        api: "Windows",
+        image: ""
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Route { Native, Wine }
+@derive(Copy, Eq)
+priv enum Phase { Checking, Ready, Playing, Exporting }
+@derive(Copy, Eq)
+priv enum Action {
+    None
+    Quit
+    Add
+    Remove
+    Details
+    Play
+    Recheck
+    Spatial
+    Benchmark
+    RunBenchmark
+    Steam
+    ImportSteam
+    SteamSearch
+    SteamFavorite
+    SteamFilter { mode: u64 }
+    SteamConnect
+    SteamOwned
+    SteamPick { index: u64 }
+    SteamApp
+    SteamClear
+    SteamStore
+    RemotePlay
+    WindowsOptions
+    MacInstall
+    OpenHeroic
+    LinkApp
+    OpenApp
+    OpenOneClick
+    Rate
+    Back
+    Next
+    Previous
+    Pick { index: u64 }
+    Select { engine: Route }
+}
+
+priv struct Check {
+    ok: bool = false
+    detail: str = ""
+}
+
+priv struct Library {
+    root: str
+    games: Vec<Game>
+    failures: Vec<NativeFailure> = []
+    check_ms: u64 = 0
+    inspected: str = ""
+    engine: str = ""
+    helper: str = ""
+    loader: str = ""
+    ratings: Vec<Rating> = []
+    index: u64 = 0
+    first: u64 = 0
+    route: Route = .Native
+    phase: Phase = .Checking
+    native: Check = Check {}
+    wine: Check = Check {}
+    last: str = ""
+    benchmark: Benchmark = Benchmark {}
+    heroic: Option<HeroicTarget> = .None
+    manual: Option<ManualTarget> = .None
+    return_to_steam: bool = false
+    steam: SteamPane = SteamPane {}
+}
+
+priv fn catalogue(root: str, paths: [str]) -> Library {
+    let games = examples(root)
+    for path in paths { games.push(imported(path)) }
+    Library { root: root.clone(), games: move games }
+}
+
+priv fn user_paths(state: Library, removed: Option<u64>) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 2..state.games.len() {
+        if removed != .Some(i) { result.push(state.games[i].path.clone()) }
+    }
+    result
+}
+
+priv fn find_game(state: Library, path: str) -> Option<u64> {
+    for i in 0..state.games.len() {
+        if state.games[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn select_game(mut state: Library, index: u64) {
+    if index >= state.games.len() { return }
+    state.index = index
+    state.heroic = .None
+    state.manual = .None
+    if index < state.first { state.first = index }
+    if index >= state.first + ROWS { state.first = index + 1 - ROWS }
+    if state.first + ROWS > state.games.len() {
+        state.first = if state.games.len() > ROWS { state.games.len() - ROWS } else { 0 }
+    }
+    state.phase = .Checking
+    state.native = Check {}
+    state.wine = Check {}
+    state.check_ms = 0
+    state.inspected = ""
+    state.engine = ""
+    state.helper = ""
+    state.loader = ""
+    state.last = ""
+    state.route = .Native
+}
+
+priv fn checked(mut state: Library, move native: Check, move wine: Check) {
+    state.route = if prior_failure(state) || (wine.ok && (!native.ok || score(state, .Wine) > score(state, .Native))) { Route.Wine } else { Route.Native }
+    state.native = move native
+    state.wine = move wine
+    state.phase = .Ready
+}
+
+priv fn ready(state: Library) -> bool {
+    if state.phase != .Ready { return false }
+    if state.route == .Native { return state.native.ok }
+    state.wine.ok
+}
+
+priv fn next_selection(state: Library, action: Action) -> Option<u64> {
+    match action {
+        .Next if state.index + 1 < state.games.len() => .Some(state.index + 1)
+        .Previous if state.index > 0 => .Some(state.index - 1)
+        .Pick(i) if i < state.games.len() && i != state.index => .Some(i)
+        .Recheck => .Some(state.index)
+        _ => .None
+    }
+}
+
+priv fn preflight(state: Library, route: Route) -> std.sys.Command {
+    let native = route == .Native
+    let cmd = engine_command(state.root, route)
+    cmd.args = [if native { "inspect" } else { "status" }, state.games[state.index].path.clone()]
+    cmd.timeout_ns = 20000000000
+    cmd
+}
+
+priv fn engine_command(root: str, route: Route) -> std.sys.Command {
+    let tool = if route == .Native { "bin/armarc-engine" } else { "bin/armarc-compat" }
+    let cmd = std.sys.command(std.path.join(root, tool))
+    cmd.cwd = root.clone()
+    cmd
+}
+
+priv fn launch_command(state: Library) -> Option<std.sys.Command> {
+    if !ready(state) { return .None }
+    let native = state.route == .Native
+    let cmd = engine_command(state.root, state.route)
+    cmd.args = [if native { "play" } else { "run" }, state.games[state.index].path.clone()]
+    .Some(move cmd)
+}

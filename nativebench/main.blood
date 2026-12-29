@@ -1,0 +1,80 @@
+namespace nativebench
+
+priv extern service Native {
+    fn linked() -> u32 = "armarc_linked"
+    fn reference() -> u32 = "armarc_reference"
+}
+
+// The fixture returns the low 32 bits of 120000 * 120001 / 2 in W0.
+// Read the register via the ABI rather than the 8-bit process status.
+priv const EXPECTED: u32 = 2905092704
+priv const CALLS: u64 = 128
+priv const PAIRS: u64 = 20
+
+priv fn timed(linked: bool) -> u64 needs { Native } {
+    let mismatch: u32 = 0
+    let start = std.perf.now_ns()
+    if linked {
+        for _ in 0..CALLS {
+            mismatch = mismatch | (Native.linked() ^ EXPECTED)
+        }
+    } else {
+        for _ in 0..CALLS {
+            mismatch = mismatch | (Native.reference() ^ EXPECTED)
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    assert mismatch == 0 && elapsed > 0
+    elapsed
+}
+
+priv fn summary(name: str, mut times: Vec<u64>) -> str {
+    times.sort()
+    let n = times.len()
+    let median = (times[n / 2 - 1] + times[n / 2]) / (2 * CALLS)
+    let p95 = times[n * 95 / 100 - 1] / CALLS
+    "$name median_ns_per_call=$median p95_ns_per_call=$p95\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Native } {
+        assert Native.reference() == EXPECTED
+        assert Native.linked() == EXPECTED
+        let _ = timed(false)
+        let _ = timed(true)
+        let reference: Vec<u64> = []
+        let linked: Vec<u64> = []
+        for pair in 0..PAIRS {
+            if pair % 2 == 0 {
+                reference.push(timed(false))
+                linked.push(timed(true))
+            } else {
+                linked.push(timed(true))
+                reference.push(timed(false))
+            }
+        }
+        let output = "verified_u32=$EXPECTED pairs=$PAIRS calls_per_batch=$CALLS\n"
+        output.push("pair,reference_batch_ns,linked_batch_ns\n")
+        for i in 0..PAIRS {
+            output.push("${i + 1},${reference[i]},${linked[i]}\n")
+        }
+        output.push(summary("reference", mut reference))
+        output.push(summary("linked", mut linked))
+        std.sys.Stdio.write_out(output)?
+    }
+}
+
+test "both generated functions return the full wrapping sum" {
+    provide { Native } {
+        let sum: u64 = 120000 * 120001 / 2
+        assert EXPECTED.to_u64() == sum % 4294967296
+        assert Native.reference() == EXPECTED
+        assert Native.linked() == EXPECTED
+    }
+}
+
+test "timings report median and nearest-rank p95 per invocation" {
+    let sample: Vec<u64> = []
+    for i in 0..20 { sample.push((20 - i) * CALLS * 10) }
+    assert summary("unit", mut sample) == "unit median_ns_per_call=105 p95_ns_per_call=190\n"
+}

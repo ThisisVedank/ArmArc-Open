@@ -1,0 +1,118 @@
+namespace engine
+
+priv const WIN_HWND: u64 = 0x10001
+priv const WIN_DC: u64 = 0x20001
+priv const WIN_AREA: u64 = 16777216
+
+priv fn win_window_size(value: u64, fallback: u64) -> u64 {
+    let n = value & WIN_MASK
+    if n == 0x80000000 { fallback } else { n }
+}
+
+priv fn win_dimensions(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= WIN_AREA
+}
+
+priv fn win_label(base: u64, memory: [u8], perms: [u8], ptr: u64, wide: bool) -> Option<str> {
+    if wide { win_text_w(base, memory, perms, ptr) } else { win_text(base, memory, perms, ptr) }
+}
+
+priv fn win_user_arity(name: str) -> Option<u64> {
+    match name {
+        "CreateWindowExA" | "CreateWindowExW" => .Some(12),
+        "PeekMessageA" | "PeekMessageW" | "MsgWaitForMultipleObjects" => .Some(5),
+        "AdjustWindowRectEx" | "GetMessageA" | "GetMessageW" | "PostMessageA" | "PostMessageW" |
+            "DefWindowProcA" | "DefWindowProcW" | "SendMessageA" | "SendMessageW" => .Some(4),
+        "AdjustWindowRect" | "InvalidateRect" | "SetWindowLongPtrA" | "SetWindowLongPtrW" | "FillRect" | "FrameRect" => .Some(3),
+        "ReleaseDC" | "GetClientRect" | "BeginPaint" | "EndPaint" | "UnregisterClassA" | "UnregisterClassW" |
+            "GetWindowLongPtrA" | "GetWindowLongPtrW" | "SetWindowTextA" | "SetWindowTextW" |
+            "LoadCursorA" | "LoadCursorW" | "ScreenToClient" | "ClientToScreen" => .Some(2),
+        "GetDC" | "IsWindow" | "GetAsyncKeyState" | "GetKeyState" | "DestroyWindow" | "PostQuitMessage" |
+            "TranslateMessage" | "DispatchMessageA" | "DispatchMessageW" | "UpdateWindow" |
+            "RegisterClassA" | "RegisterClassW" | "RegisterClassExA" | "RegisterClassExW" |
+            "GetSystemMetrics" | "SetCursor" | "GetCursorPos" => .Some(1),
+        _ => .None,
+    }
+}
+
+priv fn win_user_fail(mut win: WinState, mut regs: [u64], error: u64) -> Result<u64, str> {
+    win.last_error = error
+    regs[0] = 0
+    .Ok(0)
+}
+
+priv fn win_user(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    let hwnd = regs[1]
+    let open = win.open && hwnd == WIN_HWND
+    match name {
+        "RegisterClassA" | "RegisterClassW" | "RegisterClassExA" | "RegisterClassExW" => {
+            return win_register(mut win, name, mut regs, memory, perms)
+        },
+        "UnregisterClassA" | "UnregisterClassW" => return win_unregister(mut win, name.ends_with("W"), mut regs, memory, perms),
+        "CreateWindowExA" | "CreateWindowExW" => return win_create(mut win, name.ends_with("W"), mut regs, mut memory, perms),
+        "IsWindow" => { regs[0] = if open { 1 } else { 0 } },
+        "DestroyWindow" => return win_destroy(mut win, mut regs, hwnd, 1),
+        "SetWindowTextA" | "SetWindowTextW" => {
+            if !open { return win_user_fail(mut win, mut regs, 1400) }
+            let .Some(title) = win_label(regs[XBASE], memory, perms, regs[2], name.ends_with("W")) else {
+                return .Err("Invalid $name text")
+            }
+            win.title = move title
+            regs[0] = 1
+        },
+        "SetWindowLongPtrA" | "SetWindowLongPtrW" | "GetWindowLongPtrA" | "GetWindowLongPtrW" => {
+            if !open { return win_user_fail(mut win, mut regs, 1400) }
+            if win_signed(regs[2]) != -21 { return win_user_fail(mut win, mut regs, 1413) }
+            regs[0] = win.user.data
+            if name.starts_with("Set") { win.user.data = regs[8] }
+        },
+        "GetSystemMetrics" | "LoadCursorA" | "LoadCursorW" | "SetCursor" | "GetCursorPos" | "ScreenToClient" | "ClientToScreen" => {
+            return win_position(mut win, name, mut regs, mut memory, perms)
+        },
+        "BeginPaint" | "EndPaint" | "InvalidateRect" | "UpdateWindow" => {
+            return win_paint(mut win, name, mut regs, mut memory, perms)
+        },
+        "FillRect" | "FrameRect" => return win_draw_rect(mut win, name, mut regs, mut memory, perms),
+        "AdjustWindowRect" | "AdjustWindowRectEx" => {
+            // Host chrome sits outside the guest client area.
+            if win_span(regs[XBASE], memory.len(), perms, regs[1], 16, 3).is_none() {
+                return .Err("Invalid $name RECT")
+            }
+            if (regs[8] & WIN_MASK) != 0 { return .Err("$name menu bars are unavailable") }
+            regs[0] = 1
+        },
+        "GetClientRect" => {
+            if !open { return .Err("Invalid GetClientRect window") }
+            let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[2], 16, 2) else { return .Err("Invalid GetClientRect RECT") }
+            win_put64(mut memory, at, 0)
+            win_put32(mut memory, at + 8, win.client_width)
+            win_put32(mut memory, at + 12, win.client_height)
+            regs[0] = 1
+        },
+        "GetDC" => {
+            if !open { return .Err("GetDC requires a live window") }
+            if win.dc_refs >= 65536 { return .Err("Outstanding DC count exceeds 65536") }
+            win.dc_refs += 1
+            regs[0] = WIN_DC
+        },
+        "ReleaseDC" => {
+            if !open || regs[2] != WIN_DC || win.dc_refs == 0 { return .Err("Invalid ReleaseDC pair") }
+            win.dc_refs -= 1
+            regs[0] = 1
+        },
+        "GetAsyncKeyState" | "GetKeyState" => {
+            let key = regs[1] & WIN_MASK
+            regs[0] = 0
+            if key < 256 && key < win.keys.len() {
+                let down = win.keys[key] != 0
+                if down { regs[0] = 0x8000 }
+                if name == "GetAsyncKeyState" {
+                    if down && win.latched[key] == 0 { regs[0] |= 1 }
+                    win.latched[key] = if down { 1 } else { 0 }
+                }
+            }
+        },
+        _ => return win_messages(mut win, name, mut regs, mut memory, perms)
+    }
+    .Ok(0)
+}

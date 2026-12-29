@@ -1,0 +1,235 @@
+namespace engine
+
+// Coordinates are signed Win32 LONGs even when the argument slot is wider.
+priv fn win_signed(value: u64) -> i64 {
+    let word = value & WIN_MASK
+    if word >= 0x80000000 { word.to_i64() - 4294967296 } else { word.to_i64() }
+}
+
+priv struct WinBlit {
+    start: u64
+    stride: u64
+    channels: u64
+    top_down: bool
+    x: i64
+    y: i64
+    dw: u64
+    dh: u64
+    sx: u64
+    sy: u64
+    sw: u64
+    sh: u64
+}
+
+priv fn win_read_bitmap(base: u64, memory: [u8], perms: [u8], info: u64) -> Result<WinBitmap, str> {
+    let .Some(at) = win_span(base, memory.len(), perms, info, 40, 1) else { return .Err("Invalid BITMAPINFOHEADER pointer") }
+    let size = std.bytes.load_u32_le(memory, at).to_u64()
+    if (size != 40 && size != 108 && size != 124) || win_span(base, memory.len(), perms, info, size, 1).is_none() {
+        return .Err("Unsupported DIB header")
+    }
+    let width = std.bytes.load_u32_le(memory, at + 4).to_u64()
+    let raw_height = std.bytes.load_u32_le(memory, at + 8).to_u64()
+    let top_down = raw_height >= 0x80000000
+    let height = if top_down { 4294967296 - raw_height } else { raw_height }
+    if !win_dimensions(width, height) { return .Err("Invalid DIB dimensions") }
+    let planes = std.bytes.load_u16_le(memory, at + 12)
+    let depth = std.bytes.load_u16_le(memory, at + 14)
+    let compression = std.bytes.load_u32_le(memory, at + 16)
+    if planes != 1 || (depth != 24 && depth != 32) || compression != 0 {
+        return .Err("GDI requires a 24-bit or 32-bit BI_RGB bitmap")
+    }
+    let channels = depth.to_u64() / 8
+    let stride = (width * channels + 3) / 4 * 4
+    let n = stride * height
+    let declared = std.bytes.load_u32_le(memory, at + 20).to_u64()
+    if declared != 0 && declared < n { return .Err("DIB allocation is too short") }
+    .Ok(WinBitmap { width, height, channels, stride, top_down })
+}
+
+priv fn win_blit_args(name: str, win: WinState, regs: [u64], memory: [u8], perms: [u8]) -> Result<WinBlit, str> {
+    let base = regs[XBASE]
+    let x = win_signed(regs[2])
+    let y = win_signed(regs[8])
+    let dw = regs[9] & WIN_MASK
+    let dh = win_arg(regs, memory, 4) & WIN_MASK
+    if dw == 0 || dh == 0 || dw > 32768 || dh > 32768 {
+        return .Err("Invalid $name destination extent")
+    }
+    let from_dc = name == "BitBlt" || name == "StretchBlt"
+    let set_only = name == "SetDIBitsToDevice"
+    let sx = win_arg(regs, memory, if from_dc { 6 } else { 5 }) & WIN_MASK
+    let sy = win_arg(regs, memory, if from_dc { 7 } else { 6 }) & WIN_MASK
+    let sw = dw
+    let sh = dh
+    if name == "StretchBlt" || name == "StretchDIBits" {
+        sw = win_arg(regs, memory, if from_dc { 8 } else { 7 }) & WIN_MASK
+        sh = win_arg(regs, memory, if from_dc { 9 } else { 8 }) & WIN_MASK
+    }
+    let bmp = if from_dc {
+        let src = win_arg(regs, memory, 5)
+        let rop = win_arg(regs, memory, if name == "StretchBlt" { 10 } else { 8 }) & WIN_MASK
+        if rop != 0xcc0020 { return .Err("$name requires SRCCOPY") }
+        let .Some(selected) = win_selected(win, src) else { return .Err("$name requires a source bitmap selected into a memory DC") }
+        selected
+    } else {
+        let bits = win_arg(regs, memory, 9)
+        let info = win_arg(regs, memory, 10)
+        let usage = win_arg(regs, memory, 11) & WIN_MASK
+        if usage != 0 { return .Err("$name requires DIB_RGB_COLORS") }
+        if !set_only && (win_arg(regs, memory, 12) & WIN_MASK) != 0xcc0020 {
+            return .Err("StretchDIBits requires SRCCOPY")
+        }
+        let header = match win_read_bitmap(base, memory, perms, info) {
+            .Ok(data) => data,
+            .Err(message) => return .Err(message.clone())
+        }
+        if set_only {
+            let first = win_arg(regs, memory, 7) & WIN_MASK
+            let lines = win_arg(regs, memory, 8) & WIN_MASK
+            if first != 0 || lines != header.height || dw != header.width || dh != header.height {
+                return .Err("SetDIBitsToDevice expects all scan lines")
+            }
+        }
+        header.bits = bits
+        header
+    }
+    let .Some(start) = win_span(base, memory.len(), perms, bmp.bits, bmp.stride * bmp.height, 1) else {
+        return .Err("Invalid DIB pixel span")
+    }
+    if sw == 0 || sh == 0 || sx + sw > bmp.width || sy + sh > bmp.height {
+        return .Err("$name source outside the bitmap")
+    }
+    // DC coordinates use the upper-left even for a bottom-up source DIB.
+    if from_dc && !bmp.top_down { sy = bmp.height - sy - sh }
+    .Ok(WinBlit { start, stride: bmp.stride, channels: bmp.channels, top_down: bmp.top_down, x, y, dw, dh, sx, sy, sw, sh })
+}
+
+priv fn win_row(blit: WinBlit, row: u64) -> u64 {
+    let sy = if blit.top_down { row } else { blit.sh - 1 - row }
+    blit.start + (blit.sy + sy) * blit.stride + blit.sx * blit.channels
+}
+
+// An untouched area of a partial first frame starts opaque black.
+priv fn win_opaque(mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 { pixels[i * 4 + 3] = 255 }
+}
+
+// Fill the X channel while copying BGR so the host sees an opaque frame
+// without another pass over the buffer.
+priv fn win_copy_row32(mut pixels: [u8], dst: u64, memory: [u8], src: u64, count: u64) {
+    for i in 0..count / 4 {
+        let from = src + 4 * i
+        let to = dst + 4 * i
+        pixels[to] = memory[from]
+        pixels[to + 1] = memory[from + 1]
+        pixels[to + 2] = memory[from + 2]
+        pixels[to + 3] = 255
+    }
+}
+
+priv fn win_copy32(mut pixels: [u8], memory: [u8], blit: WinBlit) {
+    let row_bytes = blit.sw * 4
+    if blit.top_down && row_bytes == blit.stride {
+        win_copy_row32(mut pixels, 0, memory, win_row(blit, 0), row_bytes * blit.sh)
+    } else {
+        for row in 0..blit.sh {
+            win_copy_row32(mut pixels, row * row_bytes, memory, win_row(blit, row), row_bytes)
+        }
+    }
+}
+
+priv fn win_sample(at: u64, canvas: u64, logical: u64, origin: i64, extent: u64, source: u64) -> Option<u64> {
+    // Round once, after converting client coordinates into source pixels.
+    // Two integer divisions can lose rows even for a full-canvas blit.
+    let relative = (at * logical).to_i64() - origin * canvas.to_i64()
+    let size = extent * canvas
+    if relative < 0 || relative >= size.to_i64() { return .None }
+    .Some(relative.to_u64() * source / size)
+}
+
+priv fn win_composite(mut win: WinState, memory: [u8], blit: WinBlit) {
+    let cols: Vec<u64> = Vec.filled(win.width, std.u64.MAX)
+    for x in 0..win.width {
+        if win_sample(x, win.width, win.client_width, blit.x, blit.dw, blit.sw) is .Some(sx) {
+            cols[x] = sx * blit.channels
+        }
+    }
+    for y in 0..win.height {
+        let .Some(sy) = win_sample(y, win.height, win.client_height, blit.y, blit.dh, blit.sh) else { continue }
+        let row = win_row(blit, sy)
+        let dst = y * win.width * 4
+        for x in 0..win.width {
+            if cols[x] == std.u64.MAX { continue }
+            let off = row + cols[x]
+            win.pixels[dst + x * 4] = memory[off]
+            win.pixels[dst + x * 4 + 1] = memory[off + 1]
+            win.pixels[dst + x * 4 + 2] = memory[off + 2]
+            win.pixels[dst + x * 4 + 3] = 255
+        }
+    }
+}
+
+priv fn win_present_blit(mut win: WinState, memory: [u8], blit: WinBlit) {
+    let full = blit.x == 0 && blit.y == 0 && blit.dw == win.client_width && blit.dh == win.client_height
+    // A complete first frame can be scaled by Metal without duplicating
+    // source pixels. Keep the same canvas dimensions for later updates.
+    if win.width == 0 {
+        win.width = if full { blit.sw } else { win.client_width }
+        win.height = if full { blit.sh } else { win.client_height }
+        win.pixels.resize_u8(win.width * win.height * 4, 0)
+        if !full { win_opaque(mut win.pixels) }
+    }
+    if full && blit.channels == 4 && win.width == blit.sw && win.height == blit.sh {
+        win_copy32(mut win.pixels, memory, blit)
+    } else {
+        win_composite(mut win, memory, blit)
+    }
+    win.frames = win.frames.wrapping_add(1)
+}
+
+priv fn win_gdi_arity(name: str) -> Option<u64> {
+    match name {
+        "StretchDIBits" => .Some(13),
+        "SetDIBitsToDevice" => .Some(12),
+        "StretchBlt" => .Some(11),
+        "BitBlt" => .Some(9),
+        "GetDIBits" => .Some(7),
+        "CreateDIBSection" => .Some(6),
+        "GdiFlush" => .Some(0),
+        "CreateCompatibleBitmap" => .Some(3),
+        "SelectObject" => .Some(2),
+        "CreateCompatibleDC" | "DeleteObject" | "DeleteDC" | "CreateSolidBrush" => .Some(1),
+        _ => .None,
+    }
+}
+
+priv fn win_gdi(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    match name {
+        // The service processes every memory operation synchronously.
+        "CreateSolidBrush" => return win_new_brush(mut win, mut regs),
+        "GdiFlush" => return win_gdi_status(mut regs, 1),
+        "GetDIBits" => return win_get_dib(mut regs, mut memory, perms, win),
+        "CreateCompatibleDC" | "DeleteDC" | "DeleteObject" | "SelectObject" => return win_dc_ops(mut win, name, mut regs),
+        "CreateCompatibleBitmap" | "CreateDIBSection" => return win_new_bitmap(mut win, mut regs, mut memory, perms, name == "CreateDIBSection"),
+        _ => {}
+    }
+    let handle = regs[1]
+    if !win_active_dc(win, handle) { return win_gdi_status(mut regs, 0) }
+    let blit = match win_blit_args(name, win, regs, memory, perms) {
+        .Ok(data) => data,
+        .Err(message) => return .Err(message.clone())
+    }
+    let success = if name == "StretchBlt" || name == "BitBlt" { 1 } else { blit.sh }
+    if handle == WIN_DC {
+        win_present_blit(mut win, memory, blit)
+        win.paint.drawn = false
+        regs[0] = success
+        return .Ok(1)
+    }
+    let .Some(dest) = win_selected(win, handle) else { return win_gdi_status(mut regs, 0) }
+    let .Some(at) = win_span(regs[XBASE], memory.len(), perms, dest.bits, dest.stride * dest.height, 2) else {
+        return .Err("Invalid output bitmap span")
+    }
+    win_blit_memory(mut memory, at, dest, blit)
+    win_gdi_status(mut regs, success)
+}

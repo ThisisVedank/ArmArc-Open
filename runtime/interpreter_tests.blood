@@ -1,0 +1,135 @@
+namespace runtime
+
+priv fn ins(pc: u64, kind: str, dst: u64, src: u64, imm: u32) -> BlockOp {
+    BlockOp { pc, target: 0, op: Op { kind: kind.clone(), dst, src, imm, size: 1 } }
+}
+
+priv fn branch_at(pc: u64, kind: str, target: u64) -> BlockOp {
+    BlockOp { pc, target, op: Op { kind: kind.clone(), dst: 0, src: 8, imm: 0, size: 1 } }
+}
+
+test "interpreter wraps register arithmetic and returns all 32 bits" {
+    let ops = [
+        ins(0, "dec", 0, 8, 0),
+        ins(1, "mov", 1, 8, 2),
+        ins(2, "imul", 0, 1, 0),
+        ins(3, "add", 0, 8, 3),
+        ins(4, "sub", 0, 1, 0),
+        ins(5, "ret", 0, 8, 0)
+    ]
+    assert (interpret(ops, 6) ?? 0) == 0xffffffff
+    assert interpret(ops, 5).is_none()
+}
+
+test "interpreter follows sparse forward and backward edges" {
+    let ops = [
+        branch_at(0, "jmp", 42),
+        ins(42, "inc", 0, 8, 0),
+        ins(43, "cmp", 0, 8, 3),
+        branch_at(44, "jne", 42),
+        ins(45, "ret", 0, 8, 0)
+    ]
+    assert (interpret(ops, 11) ?? 0) == 3
+    assert interpret(ops, 10).is_none()
+    let spin = [branch_at(0, "jmp", 0)]
+    assert interpret(spin, 100).is_none()
+}
+
+test "interpreter distinguishes signed, unsigned and TEST conditions" {
+    let ops = [
+        ins(0, "mov", 0, 8, 0x80000000),
+        ins(1, "cmp", 0, 8, 1),
+        branch_at(2, "jl", 4),
+        ins(3, "ret", 0, 8, 0),
+        ins(4, "cmp", 0, 8, 1),
+        branch_at(5, "ja", 7),
+        ins(6, "ret", 0, 8, 0),
+        ins(7, "test", 0, 8, 1),
+        branch_at(8, "je", 10),
+        ins(9, "ret", 0, 8, 0),
+        ins(10, "xor", 0, 8, 0x80000001),
+        ins(11, "ret", 0, 8, 0)
+    ]
+    assert (interpret(ops, 9) ?? 0) == 1
+}
+
+test "interpreter branch truth tables for extreme and equal operands" {
+    let kinds = ["je", "jne", "jl", "jge", "jle", "jg", "jb", "jae", "jbe", "ja"]
+    let equal = [true, false, false, true, true, false, false, true, true, false]
+    let below = [false, true, true, false, true, false, false, true, false, true]
+    let above = [false, true, false, true, false, true, true, false, true, false]
+    for i in 0..kinds.len() {
+        assert branch_taken(kinds[i], 0, 0) == equal[i]
+        assert branch_taken(kinds[i], 0x80000000, 0x7fffffff) == below[i]
+        assert branch_taken(kinds[i], 0x7fffffff, 0x80000000) == above[i]
+    }
+}
+
+test "interpreter consumes decoded register operations" {
+    // mov eax, 7; mov ecx, 5; and eax, ecx; or eax, 8; xor eax, 1; nop; ret
+    let bytes: Vec<u8> = [
+        0xb8, 7, 0, 0, 0, 0xb9, 5, 0, 0, 0,
+        0x21, 0xc8, 0x83, 0xc8, 8, 0x83, 0xf0, 1, 0x90, 0xc3
+    ]
+    let graph = lift(bytes)
+    assert (interpret(graph.ops, 7) ?? 0) == 12
+    assert interpret(graph.ops, 0).is_none()
+}
+
+test "interpreter nested calls save a register across a call" {
+    let ops = [
+        ins(0, "mov", 1, 8, 40),
+        branch_at(1, "call", 20),
+        ins(2, "add", 0, 1, 0),
+        ins(3, "ret", 0, 8, 0),
+        ins(20, "push", 1, 8, 0),
+        branch_at(21, "call", 30),
+        ins(22, "pop", 1, 8, 0),
+        ins(23, "ret", 0, 8, 0),
+        ins(30, "mov", 1, 8, 99),
+        ins(31, "mov", 0, 8, 2),
+        ins(32, "ret", 0, 8, 0)
+    ]
+    assert (interpret(ops, 11) ?? 0) == 42
+    assert interpret(ops, 10).is_none()
+}
+
+test "interpreter rejects stack underflow and mixed return and data slots" {
+    let underflow = [ins(0, "pop", 0, 8, 0), ins(1, "ret", 0, 8, 0)]
+    let unbalanced = [ins(0, "push", 0, 8, 0), ins(1, "ret", 0, 8, 0)]
+    let bad_pop = [
+        branch_at(0, "call", 10),
+        ins(1, "ret", 0, 8, 0),
+        ins(10, "pop", 0, 8, 0),
+        ins(11, "ret", 0, 8, 0)
+    ]
+    assert interpret(underflow, 10).is_none()
+    assert interpret(unbalanced, 10).is_none()
+    assert interpret(bad_pop, 10).is_none()
+}
+
+test "interpreter limits the combined depth of data and calls to 128" {
+    for count in [127u64, 128] {
+        let ops: Vec<BlockOp> = []
+        for i in 0..count { ops.push(ins(i, "push", 0, 8, 0)) }
+        ops.push(branch_at(count, "call", 300))
+        for i in 0..count { ops.push(ins(count + 1 + i, "pop", 1, 8, 0)) }
+        ops.push(ins(2 * count + 1, "ret", 0, 8, 0))
+        ops.push(ins(300, "inc", 0, 8, 0))
+        ops.push(ins(301, "ret", 0, 8, 0))
+        let value = interpret(ops, 300)
+        if count == 127 {
+            assert (value ?? 0) == 1
+        } else {
+            assert value.is_none()
+        }
+    }
+}
+
+test "interpreter rejects a push past the last slot even if balanced" {
+    let ops: Vec<BlockOp> = []
+    for i in 0..129 { ops.push(ins(i, "push", 1, 8, 0)) }
+    for i in 0..129 { ops.push(ins(129 + i, "pop", 0, 8, 0)) }
+    ops.push(ins(258, "ret", 0, 8, 0))
+    assert interpret(ops, 259).is_none()
+}

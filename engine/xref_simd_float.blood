@@ -1,0 +1,69 @@
+namespace engine
+
+// Legacy SSE2 uses default round-to-nearest, masked exceptions, and
+// gradual underflow. Keep payload bits on NaN inputs and use the x86
+// indefinite result for invalid operations with ordinary inputs.
+priv fn xr_float32(kind: str, a: u64, b: u64) -> u64 fails { XrTrap } {
+    let left = std.f32.from_bits(a.to_u32())
+    let right = std.f32.from_bits(b.to_u32())
+    if kind == "minss" || kind == "minps" { return if left < right { a } else { b } }
+    if kind == "maxss" || kind == "maxps" { return if left > right { a } else { b } }
+    let result = match kind {
+        "addss" | "addps" => left + right,
+        "subss" | "subps" => left - right,
+        "mulss" | "mulps" => left * right,
+        "divss" | "divps" => left / right,
+        "sqrtss" | "sqrtps" => right.sqrt(),
+        _ => fail XrTrap { code: XUNSUPPORTED }
+    }
+    if !result.is_nan() { return result.to_bits().to_u64() }
+    if left.is_nan() && kind != "sqrtss" && kind != "sqrtps" { return a | 0x00400000 }
+    if right.is_nan() { return b | 0x00400000 }
+    0xffc00000
+}
+
+priv fn xr_float64(kind: str, a: u64, b: u64) -> u64 fails { XrTrap } {
+    let left = std.f64.from_bits(a)
+    let right = std.f64.from_bits(b)
+    if kind == "minsd" || kind == "minpd" { return if left < right { a } else { b } }
+    if kind == "maxsd" || kind == "maxpd" { return if left > right { a } else { b } }
+    let result = match kind {
+        "addsd" | "addpd" => left + right,
+        "subsd" | "subpd" => left - right,
+        "mulsd" | "mulpd" => left * right,
+        "divsd" | "divpd" => left / right,
+        "sqrtsd" | "sqrtpd" => right.sqrt(),
+        _ => fail XrTrap { code: XUNSUPPORTED }
+    }
+    if !result.is_nan() { return result.to_bits() }
+    if left.is_nan() && kind != "sqrtsd" && kind != "sqrtpd" { return a | 0x0008000000000000 }
+    if right.is_nan() { return b | 0x0008000000000000 }
+    0xfff8000000000000
+}
+
+priv fn xr_floating(value: u64, width: u64) -> f64 {
+    if width == 4 { std.f32.from_bits(value.to_u32()).to_f64() } else { std.f64.from_bits(value) }
+}
+
+priv fn xr_compare_fp(a: u64, b: u64, width: u64, flags: u64) -> u64 {
+    let left = xr_floating(a, width)
+    let right = xr_floating(b, width)
+    let status = flags & (std.u64.MAX ^ XR_ALL)
+    if left.is_nan() || right.is_nan() { return status | XR_ZF | XR_PF | XR_CF }
+    if left == right { return status | XR_ZF }
+    if left < right { return status | XR_CF }
+    status
+}
+
+// CVTT converts by rounding toward zero. NaN and both overflow directions
+// yield the signed integer indefinite value rather than saturating.
+priv fn xr_truncate(x: f64, width: u64) -> u64 {
+    if width == 4 {
+        if x.is_nan() || x >= 2147483648.0 || x <= -2147483648.0 { return 0x80000000 }
+        return x.to_i64().to_u64() & 0xffffffff
+    }
+    if x.is_nan() || x >= 9223372036854775808.0 || x <= -9223372036854775808.0 {
+        return 0x8000000000000000
+    }
+    x.to_i64().to_u64()
+}

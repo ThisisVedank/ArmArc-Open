@@ -1,0 +1,81 @@
+namespace engine
+
+// Rows contain a zero-based presentation index and a complete set of held
+// Win32 virtual keys. No synthetic events are sent to other applications.
+priv struct KeyChange {
+    frame: u64
+    held: Vec<u8>
+}
+
+priv fn parse_replay(text: str) -> Result<Vec<KeyChange>,str> {
+    let list: Vec<KeyChange> = []
+    if text.len() > 1048576 { return .Err("Keyboard replay exceeds one MiB") }
+    for line in std.text.lines(text) {
+        if line.is_empty() { continue }
+        if list.len() >= 16384 { return .Err("Keyboard replay exceeds 16384 transitions") }
+        let fields = line.split("\t")
+        if fields.len() != 2 { return .Err("Each keyboard row needs a frame number, a tab and a key list") }
+        let frame = std.num.parse_u64(fields[0]) ?? std.u64.MAX
+        if frame >= 1000000 || (!list.is_empty() && frame <= list[list.len() - 1].frame) {
+            return .Err("Replay frame numbers must be increasing integers from 0 to 999999")
+        }
+        let held: Vec<u8> = []
+        if fields[1] != "-" {
+            for key in fields[1].split(",") {
+                let n = std.num.parse_u64(key) ?? 0
+                if n == 0 || n > 254 || held.contains(n.to_u8()) {
+                    return .Err("Expected unique Win32 keys from 1 to 254, or a dash to release all keys")
+                }
+                held.push(n.to_u8())
+            }
+        }
+        list.push(KeyChange { frame, held: move held })
+    }
+    if list.is_empty() { return .Err("Empty keyboard replay") }
+    .Ok(move list)
+}
+
+priv fn update_replay(changes: [KeyChange], mut cursor: u64, frame: u64, mut keys: [u8]) {
+    if cursor == changes.len() || changes[cursor].frame != frame { return }
+    for i in 0..keys.len() { keys[i] = 0 }
+    for key in changes[cursor].held { keys[key.to_u64()] = 1 }
+    cursor += 1
+}
+
+// FNV-1a over little-endian 32-bit words, matching the original guests.
+// GDI traces use the visible bitmap. D3D9 traces record the vertex stream.
+// This checksum is for replay diagnostics, never integrity or cache security.
+priv fn frame_tag(data: [u8]) -> str {
+    let h: u32 = 2166136261
+    for i in 0..data.len() / 4 {
+        h = (h ^ std.bytes.load_u32_le(data, 4 * i)).wrapping_mul(16777619)
+    }
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(h)
+    std.enc.hex_str(b.view_of())
+}
+
+test "keyboard changes persist across presentations and release explicitly" {
+    let .Ok(events) = parse_replay("0\t37,38\n4\t-\n5\t27\n") else { assert false
+        return }
+    let cursor: u64 = 0
+    let keys: Vec<u8> = Vec.filled(256, 0)
+    for frame in 0..6 {
+        update_replay(events, mut cursor, frame, mut keys)
+        assert (keys[37] == 1) == (frame < 4)
+        assert (keys[38] == 1) == (frame < 4)
+        assert (keys[27] == 1) == (frame == 5)
+    }
+    assert cursor == 3
+}
+
+test "invalid keyboard changes never reach a running program" {
+    for text in ["", "1\t32\n1\t-\n", "1 41", "1\t42,42", "0\t255", "0\t0", "0\t", "4\t-\n2\t-", "1000000\t-"] {
+        assert parse_replay(text) is .Err(_)
+    }
+}
+
+test "the frame checksum uses little-endian words" {
+    assert frame_tag([]) == "811c9dc5"
+    assert frame_tag([0, 0, 0, 0]) == "050c5d1f"
+}

@@ -1,0 +1,140 @@
+namespace engine
+
+// SSE's default masked invalid result is a *negative* quiet NaN.
+// ARM's default invalid result has a positive sign. When an input was
+// already a NaN, preserve its sign and payload and quiet any signaling bit.
+priv fn simd_scalar_nan(mut s: str, r: str, unary: bool, a: u64, b: u64) {
+    s.push("    fcmp ${r}2, ${r}2\n    b.vc 682f\n")
+    if !unary {
+        s.push("    fcmp $r$a, $r$a\n    b.vc 683f\n")
+        s.push("    fadd ${r}2, $r$a, $r$a\n    b 682f\n683:\n")
+    }
+    s.push("    fcmp $r$b, $r$b\n    b.vc 684f\n")
+    s.push("    fadd ${r}2, $r$b, $r$b\n    b 682f\n684:\n")
+    if r == "s" {
+        s.push("    mov w0, #0xffc00000\n    fmov s2, w0\n")
+    } else {
+        s.push("    mov x0, #0xfff8000000000000\n    fmov d2, x0\n")
+    }
+    s.push("682:\n")
+}
+
+priv fn simd_packed_nan(mut s: str, lanes: str, unary: bool, a: u64, b: u64) {
+    let sign: u64 = if lanes == "4s" { 31 } else { 63 }
+    // All comparison masks have identical bytes within their lane.
+    // The cold path runs only when a result is NaN.
+    s.push("    fcmeq v3.$lanes, v2.$lanes, v2.$lanes\n")
+    s.push("    uminv b4, v3.16b\n    umov w0, v4.b[0]\n    cbnz w0, 682f\n")
+    s.push("    mvn v3.16b, v3.16b\n    shl v3.$lanes, v3.$lanes, #$sign\n")
+    s.push("    orr v2.16b, v2.16b, v3.16b\n")
+    let operands = [b, a]
+    let count: u64 = if unary || a == b { 1 } else { 2 }
+    for i in 0..count {
+        let operand = operands[i]
+        s.push("    fcmeq v3.$lanes, v$operand.$lanes, v$operand.$lanes\n")
+        s.push("    fadd v4.$lanes, v$operand.$lanes, v$operand.$lanes\n")
+        s.push("    bif v2.16b, v4.16b, v3.16b\n")
+    }
+    s.push("682:\n")
+}
+
+// With FPCR.AH, the default NaN sign, two-NaN priority and FMIN/FMAX
+// match legacy SSE. FPCR.NEP merges the first input's untouched lanes.
+// SQRT reads *only* the second input, so an out-of-place scalar SQRT
+// must still insert that result into the original destination.
+priv fn simd_afp_float(mut s: str, k: str, width: u64, a: u64, b: u64, op: str) {
+    let unary = k.starts_with("sqrt")
+    if width < 16 {
+        let r = simd_type(width)
+        if unary && a != b { s.push("    fsqrt ${r}2, $r$b\n    mov v$a.$r[0], v2.$r[0]\n") }
+        else if unary { s.push("    fsqrt $r$a, $r$b\n") }
+        else { s.push("    $op $r$a, $r$a, $r$b\n") }
+        return
+    }
+    let lanes = if k.ends_with("ps") { "4s" } else { "2d" }
+    if unary { s.push("    fsqrt v$a.$lanes, v$b.$lanes\n") }
+    else { s.push("    $op v$a.$lanes, v$a.$lanes, v$b.$lanes\n") }
+}
+
+priv fn simd_float(mut s: str, k: str, width: u64, a: u64, b: u64, afp: bool) {
+    let unary = k.starts_with("sqrt")
+    let min = k.starts_with("min")
+    let select = min || k.starts_with("max")
+    let op = if k.starts_with("add") { "fadd" } else if k.starts_with("sub") { "fsub" }
+        else if k.starts_with("mul") { "fmul" } else if min { "fmin" }
+        else if select { "fmax" } else { "fdiv" }
+    if afp {
+        simd_afp_float(mut s, k, width, a, b, op)
+        return
+    }
+    if width < 16 {
+        let r = simd_type(width)
+        if select {
+            // Both signed-zero ties and unordered comparisons return the
+            // exact bits of operand two, unlike ARM FMIN/FMAX.
+            let condition = if min { "mi" } else { "gt" }
+            s.push("    fcmp $r$a, $r$b\n    fcsel ${r}2, $r$a, $r$b, $condition\n")
+        } else {
+            if unary { s.push("    fsqrt ${r}2, $r$b\n") }
+            else { s.push("    $op ${r}2, $r$a, $r$b\n") }
+            simd_scalar_nan(mut s, r, unary, a, b)
+        }
+        s.push("    mov v$a.$r[0], v2.$r[0]\n")
+        return
+    }
+    let lanes = if k.ends_with("ps") { "4s" } else { "2d" }
+    if select {
+        if min { s.push("    fcmgt v2.$lanes, v$b.$lanes, v$a.$lanes\n") }
+        else { s.push("    fcmgt v2.$lanes, v$a.$lanes, v$b.$lanes\n") }
+        s.push("    bif v$a.16b, v$b.16b, v2.16b\n")
+        return
+    }
+    if unary { s.push("    fsqrt v2.$lanes, v$b.$lanes\n") }
+    else { s.push("    $op v2.$lanes, v$a.$lanes, v$b.$lanes\n") }
+    simd_packed_nan(mut s, lanes, unary, a, b)
+    s.push("    mov v$a.16b, v2.16b\n")
+}
+
+// FCVTZS saturates on overflow and emits zero for NaN. x86 CVTT emits
+// the most negative integer for all masked invalid conversions. ARM's
+// negative overflow already saturates to that value. Compare against
+// 2^(bits-1) to repair positive overflow and unordered results.
+priv fn simd_truncate(mut s: str, op: XIns, b: u64) {
+    let narrow = op.dst.width == 4
+    let integer = if narrow { "w" } else { "x" }
+    let fp = simd_type(op.src.width)
+    if op.src.width == 4 {
+        let limit = if narrow { "0x4f000000" } else { "0x5f000000" }
+        s.push("    mov w0, #$limit\n    fmov s2, w0\n")
+    } else {
+        let limit = if narrow { "0x41e0000000000000" } else { "0x43e0000000000000" }
+        s.push("    mov x0, #$limit\n    fmov d2, x0\n")
+    }
+    let indefinite = if narrow { "0x80000000" } else { "0x8000000000000000" }
+    s.push("    fcmp $fp$b, ${fp}2\n")
+    s.push("    fcvtzs ${integer}1, $fp$b\n    mov ${integer}2, #$indefinite\n")
+    s.push("    csel ${integer}1, ${integer}1, ${integer}2, mi\n    str x1, ${simd_address(op.dst)}\n")
+}
+
+priv fn simd_convert(mut s: str, op: XIns, a: u64, b: u64) {
+    let sw = simd_type(op.src.width)
+    let dw = simd_type(op.dst.width)
+    match op.kind {
+        "cvtsi2ss" | "cvtsi2sd" => {
+            let input = if op.src.width == 4 { "w" } else { "x" }
+            s.push("    ldr ${input}0, ${simd_address(op.src)}\n    scvtf ${dw}2, ${input}0\n")
+            s.push("    mov v$a.$dw[0], v2.$dw[0]\n")
+        },
+        "cvtss2sd" | "cvtsd2ss" => {
+            s.push("    fcvt ${dw}2, $sw$b\n    mov v$a.$dw[0], v2.$dw[0]\n")
+        },
+        "cvttss2si" | "cvttsd2si" => simd_truncate(mut s, op, b),
+        "cvtdq2ps" => s.push("    scvtf v$a.4s, v$b.4s\n"),
+        "cvttps2dq" => {
+            s.push("    movi v3.4s, #0x4f, lsl #24\n    fcmgt v2.4s, v3.4s, v$b.4s\n")
+            s.push("    fcvtzs v$a.4s, v$b.4s\n    movi v4.4s, #0x80, lsl #24\n")
+            s.push("    bif v$a.16b, v4.16b, v2.16b\n")
+        },
+        _ => {}
+    }
+}

@@ -1,0 +1,100 @@
+namespace engine
+
+@derive(Copy)
+priv struct XrPair {
+    high: u64
+    low: u64
+}
+
+// Exact unsigned high half from four 32-bit partial products. No wider
+// integer type or host-specific multiply intrinsic is required.
+priv fn xr_mulhi(a: u64, b: u64) -> u64 {
+    let left = a >> 32
+    let right = b >> 32
+    let x = a & 0xffffffff
+    let y = b & 0xffffffff
+    let mid = left * y + ((x * y) >> 32)
+    let next = x * right + (mid & 0xffffffff)
+    left * right + (mid >> 32) + (next >> 32)
+}
+
+priv fn xr_multiply(width: u64, a: u64, b: u64, signed: bool, mut flags: u64) -> XrPair {
+    let mask = xr_mask(width)
+    let sign = 1u64 << (width * 8 - 1)
+    let product = a.wrapping_mul(b)
+    let low = product & mask
+    let high = if width == 8 { xr_mulhi(a, b) } else { product >> (width * 8) }
+    if signed {
+        if (a & sign) != 0 { high = high.wrapping_sub(b) & mask }
+        if (b & sign) != 0 { high = high.wrapping_sub(a) & mask }
+    }
+    let expected = if signed && (low & sign) != 0 { mask } else { 0 }
+    let status = XR_CF | XR_OF
+    flags &= std.u64.MAX ^ status
+    if high != expected { flags |= status }
+    XrPair { high, low }
+}
+
+priv fn xr_unsigned_div(width: u64, hi: u64, lo: u64, divisor: u64) -> XrPair fails { XrTrap } {
+    // The quotient fits in one word iff the high word is below the
+    // divisor. This also catches a zero divisor before any host division.
+    if hi >= divisor { fail XrTrap { code: XFAULT } }
+    if hi == 0 || width < 8 {
+        let n = if hi == 0 { lo } else { (hi << (width * 8)) | lo }
+        return XrPair { high: n % divisor, low: n / divisor }
+    }
+    let quotient: u64 = 0
+    let rem = hi
+    for i in 0..64 {
+        let overflow = (rem >> 63) != 0
+        rem = (rem << 1) | ((lo >> (63 - i)) & 1)
+        quotient <<= 1
+        if overflow || rem >= divisor {
+            rem = rem.wrapping_sub(divisor)
+            quotient |= 1
+        }
+    }
+    XrPair { high: rem, low: quotient }
+}
+
+priv fn xr_divide(width: u64, pair: XrPair, operand: u64, signed: bool) -> XrPair fails { XrTrap } {
+    if !signed { return xr_unsigned_div(width, pair.high, pair.low, operand)? }
+    let sign = 1u64 << (width * 8 - 1)
+    let mask = xr_mask(width)
+    let neg_n = (pair.high & sign) != 0
+    let neg_d = (operand & sign) != 0
+    let high = pair.high
+    let low = pair.low
+    if neg_n {
+        low = 0u64.wrapping_sub(low) & mask
+        high ^= mask
+        if low == 0 { high = high.wrapping_add(1) & mask }
+    }
+    let divisor = if neg_d { 0u64.wrapping_sub(operand) & mask } else { operand }
+    let result = xr_unsigned_div(width, high, low, divisor)?
+    if neg_n != neg_d {
+        if result.low > sign { fail XrTrap { code: XFAULT } }
+        result.low = 0u64.wrapping_sub(result.low) & mask
+    } else if result.low >= sign {
+        fail XrTrap { code: XFAULT }
+    }
+    if neg_n { result.high = 0u64.wrapping_sub(result.high) & mask }
+    result
+}
+
+priv fn xr_implicit(kind: str, width: u64, operand: u64, mut regs: [u64]) fails { XrTrap } {
+    let mask = xr_mask(width)
+    let low = regs[0] & mask
+    let high = if width == 1 { (regs[0] >> 8) & 255 } else { regs[2] & mask }
+    let result = if kind == "mul" || kind == "imul" {
+        xr_multiply(width, low, operand, kind == "imul", mut regs[XFLAGS])
+    } else {
+        xr_divide(width, XrPair { high, low }, operand, kind == "idiv")?
+    }
+    if width == 1 {
+        xr_reg(mut regs, 0, 2, (result.high << 8) | result.low)
+    } else {
+        xr_reg(mut regs, 0, width, result.low)
+        xr_reg(mut regs, 2, width, result.high)
+    }
+}

@@ -1,0 +1,106 @@
+namespace engine
+
+test "DXMT opt-in rejects WARP and the built-in path retains no extra shader bytes" {
+    provide { std.sys.Host } {
+        let t = d11t_rig()
+        t.r[2] = 5
+        t.s.dxmt = true
+        assert d11t_send(mut t, XD11_GATE).is_err()
+        assert t.s.width == 0 && d11t_obj(t, 0) == 0
+        t.s.dxmt = false
+        assert d11t_views(mut t)
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        assert d11t_shaders(mut t, vs, ps, ps)
+        assert d11t_buffer(mut t, 32, 0, false) && d11t_scene(mut t)
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert t.s.programs.is_empty()
+        for slot in t.s.shaders {
+            if slot is .Some(shader) { assert shader.dxbc.is_empty() }
+        }
+    }
+}
+
+test "DXMT distinct guest shaders survive guest writes, release and ClearState until a new clear" {
+    provide { std.sys.Host } {
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let other = std.sys.Fs.read_regular_bounded("../validation/d11/swizzle.dxbc", 4096)?
+        let t = d11t_rig()
+        t.s.dxmt = true
+        assert d11t_views(mut t) && d11t_shaders(mut t, vs, ps, other)
+        assert d11t_buffer(mut t, 32, 0, false) && d11t_scene(mut t)
+        t.m[0x4000] = 0
+        t.m[0x5000] = 0
+        t.m[0x6000] = 0
+        for i in [8u64, 9, 8] {
+            let shader = d11t_obj(t, i)
+            assert d11t_method(mut t, 3, 9, [shader, 0, 0]).is_ok()
+            assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        }
+        assert d11t_method(mut t, 3, 110, []).is_ok()
+        for id in 7..10 { assert d11t_method(mut t, id, 2, []).is_ok() }
+        assert t.s.programs.len() == 2 && t.s.batches.len() == 3
+        assert t.s.programs[0].vertex == vs && t.s.programs[0].pixel == ps && t.s.programs[1].pixel == other
+        assert t.s.batches[0].program == 0 && t.s.batches[1].program == 1 && t.s.batches[2].program == 0
+        let bytes = t.s.width * t.s.height * 4
+        assert (try dxmt_validate(t.s, bytes)).is_ok()
+        t.s.batches[0].program = 1
+        assert (try dxmt_validate(t.s, bytes)).is_err()
+        t.s.batches[0].program = 0
+        t.s.programs[1].pixel[0] = 0
+        assert (try dxmt_validate(t.s, bytes)).is_err()
+        assert d11t_clear(mut t).is_ok() && t.s.programs.is_empty()
+        assert (try dxmt_validate(t.s, bytes)).is_ok()
+    }
+}
+
+test "DXMT checks layout, texture, batch range and output size before calling native code" {
+    provide { std.sys.Host } {
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        t.s.dxmt = true
+        assert d11t_views(mut t) && d11t_program(mut t, vs, ps, ps, true)
+        assert d11t_buffer(mut t, 40, 0, false) && d11t_scene(mut t) && d11t_sample_slots(mut t)
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert d11t_method(mut t, 3, 10, [0, 1, d11t_out(15)]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 3]).is_ok()
+        let bytes = t.s.width * t.s.height * 4
+        assert (try dxmt_validate(t.s, bytes)).is_ok()
+        assert t.s.programs.len() == 1 && t.s.batches.len() == 2
+        assert (try dxmt_validate(t.s, bytes - 1)).is_err()
+        t.s.batches[0].sample = 0
+        assert (try dxmt_validate(t.s, bytes)).is_err()
+        t.s.batches[0].sample = 1
+        t.s.batches[1].count = 6
+        assert (try dxmt_validate(t.s, bytes)).is_err()
+        t.s.batches[1].count = 3
+        t.s.batches[1].program = std.u64.MAX
+        assert (try dxmt_validate(t.s, bytes)).is_err()
+        t.s.batches[1].program = 0
+        t.s.tex_width += 1
+        assert (try dxmt_validate(t.s, bytes)).is_err()
+    }
+}
+
+test "DXMT loader fails closed and cleanup is idempotent on cold sessions" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Dxmt } {
+            let t = d11t_rig()
+            t.s.dxmt = true
+            assert d11t_views(mut t) && d11t_clear(mut t).is_ok()
+            let size = t.s.width * t.s.height * 4
+            let bgra: Vec<u8> = Vec.filled(size, 77)
+            let session = DxmtSession {}
+            assert dxmt_close(mut session)
+            for path in ["d3d11.dylib", "/wrong.dylib", "/missing/armarc/\0/d3d11.dylib", "/dev/null/d3d11.dylib"] {
+                assert dxmt_draw(mut session, path, t.s, mut bgra).is_err()
+                assert session.library == 0 && session.frames == 0 && session.surface.is_none()
+                assert session.objects.refs.is_empty()
+                assert dxmt_close(mut session)
+            }
+            for byte in bgra { assert byte == 77 }
+        }
+    }
+}

@@ -1,0 +1,137 @@
+namespace library
+
+test "game and selected engine bytes must still match after confirmation" {
+    provide { std.sys.MemFs } {
+        let state = catalogue("/root", ["/file.exe"])
+        select_game(mut state, 2)
+        assert !checked_inputs(state)
+        std.sys.Fs.make_dir_all("/root/bin")?
+        let native = "/root/bin/armarc-engine"
+        let helper = "/root/bin/armarc-compat"
+        std.sys.Fs.write_atomic("/file.exe", "FIRST!")?
+        std.sys.Fs.write_atomic(native, "engine-a")?
+        std.sys.Fs.write_atomic(helper, "helper-a")?
+        state.inspected = current_digest("/file.exe")
+        state.engine = current_digest(native)
+        state.helper = current_digest(helper)
+        assert checked_inputs(state)
+        std.sys.Fs.write_atomic("/file.exe", "SECOND")?
+        assert !checked_inputs(state)
+        std.sys.Fs.write_atomic("/file.exe", "FIRST!")?
+        assert checked_inputs(state)
+        std.sys.Fs.write_atomic(native, "engine-b")?
+        assert !checked_inputs(state)
+        state.route = .Wine
+        assert checked_inputs(state)
+        std.sys.Fs.remove(helper)?
+        assert !checked_inputs(state)
+        select_game(mut state, 0)
+        assert state.inspected.is_empty() && state.engine.is_empty() && state.helper.is_empty()
+    }
+}
+
+test "streamed identity covers partial final chunks and rejects empty files" {
+    provide { std.sys.MemFs } {
+        let data: Vec<u8> = Vec.filled(262145, 65)
+        std.sys.Fs.write("large.exe", data)?
+        assert file_digest("large.exe")? == std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        std.sys.Fs.write_atomic("empty.exe", "")?
+        assert current_digest("empty.exe").is_empty()
+        assert current_digest("missing.exe").is_empty()
+    }
+}
+
+test "only a matching native diagnostic identifies a compatibility failure" {
+    let token = "1234567890abcdef1234567890abcdef"
+    let legacy = "ArmArc stopped: unknown function"
+    let trailer = "$legacy\nARMARC_COMPAT_V1=$token\n"
+    assert !launch_outcome(.Code(124), legacy, token).incompatible
+    assert !launch_outcome(.Code(124), trailer, "").incompatible
+    assert !launch_outcome(.Code(124), trailer, "00000000000000000000000000000000").incompatible
+    assert !launch_outcome(.Code(0), trailer, token).incompatible
+    assert !launch_outcome(.Signal(9), trailer, token).incompatible
+    assert !launch_outcome(.Code(124), "${trailer}extra", token).incompatible
+    assert !launch_outcome(.Code(124), "ARMARC_COMPAT_V1=$token\n", token).incompatible
+    let result = launch_outcome(.Code(124), trailer, token)
+    assert result.incompatible && !result.check.ok
+    assert result.check.detail.ends_with(legacy) && !result.check.detail.contains(token)
+}
+
+test "a native compatibility failure survives recheck and restart until bytes change or a manual retry succeeds" {
+    provide { std.sys.MemFs } {
+        let state = catalogue("/app", ["/game.exe"])
+        let store = Store { path: "ArmArc/library.json" }
+        select_game(mut state, 2)
+        let game = std.enc.hex_32(std.crypto.sha256("program"))
+        let engine = std.enc.hex_32(std.crypto.sha256("native build"))
+        state.inspected = game.clone()
+        state.engine = engine.clone()
+        assert update_failure(mut store, mut state, true).is_none()
+        assert update_failure(mut store, mut state, true).is_none()
+        checked(mut state, Check { ok: true }, Check { ok: true })
+        assert prior_failure(state) && state.route == .Wine && ready(state)
+        let dialog = launch_dialog(state)
+        assert dialog.first == "Cancel" && dialog.second == "Start with Wine"
+        assert dialog.body.contains("Unsaved progress") && dialog.body.contains("new session")
+        assert preferences(state, .Some(2)).failures.is_empty()
+        let again = Store { path: store.path.clone() }
+        let next = restore(mut again, state.root)
+        assert again.warning.is_empty() && next.failures.len() == 1
+        select_game(mut next, 2)
+        next.inspected = game.clone()
+        next.engine = engine.clone()
+        checked(mut next, Check { ok: true }, Check {})
+        assert next.route == .Wine && !ready(next)
+        next.route = .Native
+        assert ready(next) && engine_status(next).contains("retry")
+        assert launch_dialog(next).body.contains("may stop again")
+        next.engine = std.enc.hex_32(std.crypto.sha256("new engine"))
+        checked(mut next, Check { ok: true }, Check { ok: true })
+        assert !prior_failure(next) && next.route == .Native
+        next.engine = engine.clone()
+        next.inspected = std.enc.hex_32(std.crypto.sha256("new guest"))
+        checked(mut next, Check { ok: true }, Check { ok: true })
+        assert !prior_failure(next) && next.route == .Native
+        next.inspected = game.clone()
+        assert update_failure(mut again, mut next, false).is_none()
+        assert !prior_failure(next)
+        let after = Store { path: again.path.clone() }
+        assert restore(mut after, "/app").failures.is_empty()
+    }
+}
+
+test "native failure persistence rejects unrelated records and malformed digests" {
+    let saved = saved_games([])
+    let hash = std.enc.hex_32(std.crypto.sha256("test"))
+    let record = NativeFailure { key: PRISM_KEY.clone(), game: hash.clone(), engine: hash.clone() }
+    saved.failures.push(record.clone())
+    assert validate_list(saved).is_none()
+    saved.failures[0].key = "/absent.exe"
+    assert validate_list(saved).is_some()
+    saved.failures[0].key = PRISM_KEY.clone()
+    saved.failures[0].engine = "other"
+    assert validate_list(saved).is_some()
+    saved.failures[0].engine = hash.clone()
+    saved.failures.push(record.clone())
+    assert validate_list(saved).is_some()
+}
+
+test "native opt-ins and launch credentials stay out of Wine and inspection" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ARMARC_PRESENT_QUEUE", "2")
+        std.sys.Env.Test.set("ARMARC_DXMT", "/opt/dxmt")
+        std.sys.Env.Test.set("ARMARC_LAUNCH_TOKEN", "inherited")
+        std.sys.Env.Test.set("ARMARC_EXPECTED_SHA256", "inherited")
+        let state = catalogue("/app", [])
+        state.inspected = std.enc.hex_32(std.crypto.sha256("game"))
+        let native = play_env(state)
+        assert has_env(native, "ARMARC_PRESENT_QUEUE=2") && has_env(native, "ARMARC_DXMT=/opt/dxmt")
+        assert !has_env(native, "ARMARC_LAUNCH_TOKEN=inherited")
+        state.route = .Wine
+        assert has_env(play_env(state), "ARMARC_EXPECTED_SHA256=${state.inspected}")
+        for env in [play_env(state), child_env(.Native, false, false), child_env(.Wine, false, false)] {
+            assert !has_env(env, "ARMARC_PRESENT_QUEUE=2") && !has_env(env, "ARMARC_DXMT=/opt/dxmt")
+            assert !has_env(env, "ARMARC_LAUNCH_TOKEN=inherited") && !has_env(env, "ARMARC_EXPECTED_SHA256=inherited")
+        }
+    }
+}

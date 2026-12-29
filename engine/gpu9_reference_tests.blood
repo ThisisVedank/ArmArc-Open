@@ -1,0 +1,107 @@
+namespace engine
+
+// Independent software reference for triangles with integral x/y, z=0.5,
+// rhw=1. Edge equations and color weights use integer arithmetic.
+@derive(Copy)
+priv struct Ref9Point {
+    x: i64
+    y: i64
+    rgb: u32
+}
+
+priv fn ref9_point(data: [u8], at: u64) -> Ref9Point {
+    let x = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+    let y = std.f32.from_bits(std.bytes.load_u32_le(data, at + 4))
+    assert x == x.to_i64().to_f32() && y == y.to_i64().to_f32()
+    assert std.bytes.load_u32_le(data, at + 8) == 0x3f000000
+    assert std.bytes.load_u32_le(data, at + 12) == 0x3f800000
+    Ref9Point { x: x.to_i64(), y: y.to_i64(), rgb: std.bytes.load_u32_le(data, at + 16) }
+}
+
+priv fn ref9_area(a: Ref9Point, b: Ref9Point, x: i64, y: i64) -> i64 {
+    (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+}
+
+priv fn ref9_inside(edge: i64, a: Ref9Point, b: Ref9Point) -> bool {
+    edge > 0 || (edge == 0 && (b.y < a.y || (b.y == a.y && a.x < b.x)))
+}
+
+priv fn ref9_raster(data: [u8], clear: u32, w: u64, h: u64) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(4 * w * h)
+    for _ in 0..w * h { pixels.push_u32_le(clear | 0xff000000) }
+    for i in 0..data.len() / 60 {
+        let a = ref9_point(data, i * 60)
+        let b = ref9_point(data, i * 60 + 20)
+        let c = ref9_point(data, i * 60 + 40)
+        let area = ref9_area(a, b, c.x, c.y)
+        if area == 0 { continue }
+        if area < 0 {
+            let tmp = b
+            b = c
+            c = tmp
+            area = 0 - area
+        }
+        let left = std.num.clamp(std.num.min(a.x, std.num.min(b.x, c.x)), 0, w.to_i64()).to_u64()
+        let right = std.num.clamp(std.num.max(a.x, std.num.max(b.x, c.x)), 0, w.to_i64()).to_u64()
+        let top = std.num.clamp(std.num.min(a.y, std.num.min(b.y, c.y)), 0, h.to_i64()).to_u64()
+        let bottom = std.num.clamp(std.num.max(a.y, std.num.max(b.y, c.y)), 0, h.to_i64()).to_u64()
+        for y in top..bottom {
+            for x in left..right {
+                let u = ref9_area(b, c, x.to_i64(), y.to_i64())
+                let v = ref9_area(c, a, x.to_i64(), y.to_i64())
+                let t = area - u - v
+                if !ref9_inside(u,b,c) || !ref9_inside(v,c,a) || !ref9_inside(t,a,b) { continue }
+                let p = (y * w + x) * 4
+                let k: u32 = 1
+                for j in 0..3 {
+                    let ca = ((a.rgb / k) & 255).to_i64()
+                    let cb = ((b.rgb / k) & 255).to_i64()
+                    let cc = ((c.rgb / k) & 255).to_i64()
+                    pixels[p+j] = ((ca * u + cb * v + cc * t + area / 2) / area).to_u8()
+                    k *= 256
+                }
+            }
+        }
+    }
+    pixels
+}
+
+priv fn ref9_compare(got: [u8], expected: [u8]) -> u64 {
+    assert got.len() == expected.len()
+    let failures: u64 = 0
+    for i in 0..expected.len() {
+        let d = got[i].to_i64() - expected[i].to_i64()
+        if d > 1 || d < -1 || (i % 4 == 3 && d != 0) { failures += 1 }
+    }
+    failures
+}
+
+test "D3D9 Metal agrees with integer edge equations and Gouraud weights on mixed triangle lists" {
+    provide { GpuKit } {
+        let w: u64 = 157
+        let h: u64 = 103
+        let .Ok(gpu) = gpu9_create(w, h) else {
+            assert false
+            return
+        }
+        let points: Vec<u8> = []
+        let pixels: Vec<u8> = Vec.filled(4 * w * h, 0)
+        for frame in 0..4 {
+            points.clear()
+            for i in 0..57 {
+                let n = i + frame * 57
+                let x = (n * 17 % 157).to_f32()
+                let y = (n * 29 % 103).to_f32()
+                let color = ((n * 6452953 + 0x121453) % 16777216).to_u32()
+                gpu9_vertex(mut points, x, y, 1.0, color)
+            }
+            let sky: u32 = 0x22142963
+            let reference = ref9_raster(points, sky, w, h)
+            assert gpu9_submit(mut gpu, sky, points)
+            assert gpu9_readback(mut gpu, mut pixels)
+            // Hardware and integer reference may round a channel differently.
+            assert ref9_compare(pixels, reference) == 0
+        }
+        gpu9_close(move gpu)
+    }
+}

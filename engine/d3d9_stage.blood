@@ -1,0 +1,144 @@
+namespace engine
+
+// Fixed-function defaults for stage and sampler zero. CURRENT on this
+// first stage is equivalent to the incoming vertex diffuse color.
+priv struct D9Stage {
+    color_op: u64 = 4
+    color_arg1: u64 = 2
+    color_arg2: u64 = 1
+    alpha_op: u64 = 2
+    alpha_arg1: u64 = 2
+    alpha_arg2: u64 = 1
+    address_u: u64 = 1
+    address_v: u64 = 1
+    mag_filter: u64 = 1
+    min_filter: u64 = 1
+    mip_filter: u64 = 0
+    blending: u64 = 0
+    src: u64 = 2
+    dest: u64 = 1
+}
+
+priv fn d9_stage_value(stage: D9Stage, kind: u64) -> Option<u64> {
+    match kind {
+        1 => .Some(stage.color_op), 2 => .Some(stage.color_arg1), 3 => .Some(stage.color_arg2),
+        4 => .Some(stage.alpha_op), 5 => .Some(stage.alpha_arg1), 6 => .Some(stage.alpha_arg2),
+        11 | 24 => .Some(0), 28 => .Some(1),
+        _ => .None
+    }
+}
+
+priv fn d9_set_stage(mut stage: D9Stage, kind: u64, value: u64) -> bool {
+    match kind {
+        1 if value >= 1 && value <= 4 => { stage.color_op = value },
+        2 if value <= 2 => { stage.color_arg1 = value },
+        3 if value <= 2 => { stage.color_arg2 = value },
+        4 if value >= 1 && value <= 4 => { stage.alpha_op = value },
+        5 if value <= 2 => { stage.alpha_arg1 = value },
+        6 if value <= 2 => { stage.alpha_arg2 = value },
+        11 | 24 if value == 0 => {}, // first UV set, no transform
+        28 if value == 1 => {}, // CURRENT
+        _ => return false
+    }
+    true
+}
+
+priv fn d9_sampler_value(stage: D9Stage, kind: u64) -> Option<u64> {
+    match kind {
+        1 => .Some(stage.address_u), 2 => .Some(stage.address_v),
+        5 => .Some(stage.mag_filter), 6 => .Some(stage.min_filter),
+        7 => .Some(stage.mip_filter), 3 | 10 => .Some(1), 11 => .Some(0),
+        _ => .None
+    }
+}
+
+priv fn d9_set_sampler(mut stage: D9Stage, kind: u64, value: u64) -> bool {
+    match kind {
+        1 if value == 1 || value == 3 => { stage.address_u = value },
+        2 if value == 1 || value == 3 => { stage.address_v = value },
+        5 if value == 1 || value == 2 => { stage.mag_filter = value },
+        6 if value == 1 || value == 2 => { stage.min_filter = value },
+        7 if value <= 2 => { stage.mip_filter = value }, // single mip level
+        3 | 10 if value == 1 => {},
+        11 if value == 0 => {},
+        _ => return false
+    }
+    true
+}
+
+priv fn d9_render_value(s: D3DState, kind: u64) -> Option<u64> {
+    match kind {
+        19 => .Some(s.texture.stage.src),
+        20 => .Some(s.texture.stage.dest),
+        22 => .Some(s.cull),
+        27 => .Some(s.texture.stage.blending),
+        171 => .Some(1),
+        206 => .Some(0),
+        _ => .None
+    }
+}
+
+priv fn d9_device_states(mut s: D3DState, slot: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    let stage = regs[2] & D9_MASK
+    let kind = regs[8] & D9_MASK
+    let value = regs[9] & D9_MASK
+    if stage != 0 && slot != 58 {
+        // Disabling the following stage is a common way of terminating a
+        // one-stage program. No subsequent stages can sample a texture.
+        if stage == 1 && ((slot == 65 && regs[8] == 0) ||
+           (slot == 67 && (kind == 1 || kind == 4) && value == 1)) {
+            return d9_result(mut regs, 0)
+        }
+        return .Err("D3D9 supports texture stage and sampler zero only")
+    }
+    match slot {
+        64 => { // GetTexture
+            if s.texture.bound != 0 {
+                let id = s.texture.bound
+                return d9_acquire(mut s, id, mut regs, mut memory, perms, regs[8])
+            }
+            let .Some(out) = d9_span(s, memory, perms, regs[8], 8, 2) else {
+                return .Err("D3D9 GetTexture needs a writable pointer")
+            }
+            std.bytes.store_u64_le_slice(mut memory, out, 0)
+        },
+        65 => { // SetTexture
+            let id = 0u64
+            if regs[8] != 0 {
+                let .Some(found) = d9_texture_id(s, regs[8]) else {
+                    return .Err("D3D9 SetTexture needs a live texture")
+                }
+                if d9_refs(s, found) == 0 { return .Err("D3D9 SetTexture after release") }
+                id = found
+            }
+            let previous = s.texture.bound
+            s.texture.bound = id
+            d9_texture_collect(mut s.texture, previous)
+        },
+        67 => {
+            if !d9_set_stage(mut s.texture.stage, kind, value) {
+                return .Err("Unsupported D3D9 texture stage state $kind value $value")
+            }
+        },
+        69 => {
+            if !d9_set_sampler(mut s.texture.stage, kind, value) {
+                return .Err("Unsupported D3D9 sampler state $kind value $value")
+            }
+        },
+        _ => {
+            let pointer = if slot == 58 { regs[8] } else { regs[9] }
+            let .Some(out) = d9_span(s, memory, perms, pointer, 4, 2) else {
+                return .Err("D3D9 state query needs a writable result")
+            }
+            let answer: Option<u64> = match slot {
+                58 => d9_render_value(s, stage),
+                66 => d9_stage_value(s.texture.stage, kind),
+                68 => d9_sampler_value(s.texture.stage, kind),
+                _ => .None
+            }
+            let .Some(word) = answer else { return .Err("Unsupported D3D9 state query") }
+            std.bytes.store_u32_le_slice(mut memory, out, word.to_u32())
+        }
+    }
+    d9_result(mut regs, 0)
+}

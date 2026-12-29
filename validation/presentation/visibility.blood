@@ -1,0 +1,68 @@
+namespace presentation
+
+priv fn raw_header() -> str {
+    "pair\tposition\tqueued\tframes\thz\twidth\theight\tvisible_calls\t${std.text.join(labels(), "\t")}\n"
+}
+
+// AppKit can report the first few presents as hidden while opening the
+// window. Keep a pair only if both arms meet the same visibility rule.
+priv fn visibility_group(a: u64, b: u64) -> str {
+    if a == 0 && b == 0 { return "hidden" }
+    if a >= 4059 && b >= 4059 { return "visible99" }
+    "mixed"
+}
+
+// Analyze a verified run offline. Never pair individual rows from different
+// trials. Keep the original raw data and full summary unchanged.
+priv fn grouped(raw: str) -> Option<str> {
+    let head = raw_header()
+    if !raw.starts_with(head) { return .None }
+    let lines = raw.trim().split("\n")
+    if lines.len() < 7 || lines.len() > 51 || (lines.len() - 3) % 4 != 0 { return .None }
+    let pairs = (lines.len() - 3) / 2
+    let order = schedule(pairs)
+    let hidden_a: Vec<Sample> = []
+    let hidden_b: Vec<Sample> = []
+    let shown_a: Vec<Sample> = []
+    let shown_b: Vec<Sample> = []
+    let hz: u64 = 0
+    let width: u64 = 0
+    let height: u64 = 0
+    for pair in 0..=pairs {
+        let first: u64 = if pair == 0 { 0 } else { order[pair - 1] }
+        let row: Vec<Sample> = []
+        for pos in 0..2 {
+            let fields = lines[1 + pair * 2 + pos].split("\t")
+            if fields.len() != labels().len() + 8 { return .None }
+            let values: Vec<u64> = []
+            for field in fields {
+                let n = std.num.parse_u64(field) ?? std.u64.MAX
+                if n > 1000000000000 { return .None }
+                values.push(n)
+            }
+            if pair == 0 && pos == 0 { hz = values[4]; width = values[5]; height = values[6] }
+            if values[0] != pair || values[1] != pos || values[2] != (first + pos) % 2 ||
+                values[3] != 4100 || hz == 0 || width == 0 || height == 0 || values[4] != hz ||
+                values[5] != width || values[6] != height || values[7] > 4100 { return .None }
+            let metrics: Vec<u64> = []
+            for n in values[8..values.len()] { metrics.push(n) }
+            row.push(Sample { hz, width, height, visible: values[7], values: move metrics })
+        }
+        if pair == 0 { continue }
+        let .Ok(last) = try row.pop() else { return .None }
+        let .Ok(start) = try row.pop() else { return .None }
+        let kind = visibility_group(start.visible, last.visible)
+        if kind == "hidden" {
+            if first == 0 { hidden_a.push(move start); hidden_b.push(move last) }
+            else { hidden_b.push(move start); hidden_a.push(move last) }
+        } else if kind == "visible99" {
+            if first == 0 { shown_a.push(move start); shown_b.push(move last) }
+            else { shown_b.push(move start); shown_a.push(move last) }
+        }
+    }
+    let report = "visibility\tpairs\n"
+    report.push("hidden\t${hidden_a.len()}\nvisible99\t${shown_a.len()}\nmixed\t${pairs - hidden_a.len() - shown_a.len()}\n")
+    if hidden_a.len() >= 2 { report.push("\nhidden\n${summary(hidden_a,hidden_b)}") }
+    if shown_a.len() >= 2 { report.push("\nvisible99\n${summary(shown_a,shown_b)}") }
+    .Some(move report)
+}

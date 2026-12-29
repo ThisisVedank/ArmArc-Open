@@ -1,0 +1,181 @@
+namespace engine
+
+// These programs use actual x64 encodings. Keep the first extra root a
+// callee so indirect call tests can target a distinct validated block.
+priv struct IrSpec {
+    name: str
+    width: u64 = 0
+    mode: u64 = 0
+    trials: u64 = 16
+}
+
+priv fn ir_add(mut bytes: Vec<u8>, mut roots: Vec<u64>, mut specs: Vec<IrSpec>, move spec: IrSpec, code: [u8]) {
+    roots.push(IR_BASE + bytes.len())
+    specs.push(move spec)
+    bytes.push_bytes(code)
+    bytes.push(0xc3)
+}
+
+priv fn ir_prefix(mut bytes: Vec<u8>, width: u64) {
+    if width == 2 { bytes.push(0x66) }
+    if width == 8 { bytes.push(0x48) }
+}
+
+// Leave both GPR and XMM state dirty before the instruction under test.
+priv fn ir_dirty() -> Vec<u8> {
+    [0x41, 0xff, 0xc0, 0x66, 0x0f, 0xef, 0xcb, 0x4d, 0x11, 0xd3]
+}
+
+priv fn ir_control(mut bytes: Vec<u8>, mut roots: Vec<u64>, mut specs: Vec<IrSpec>) {
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"callee" },
+        [0x41, 0xff, 0xc6, 0x4c, 0x11, 0xc8])
+    // CALL R10 or CALL [RDI], then transfer to the sentinel via R11.
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"indirect" },
+        [0x4d, 0x01, 0xe0, 0x41, 0xff, 0xd2, 0x4d, 0x19, 0xc8, 0x41, 0xff, 0xe3])
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"indirect", mode:1 },
+        [0x48, 0x31, 0xc8, 0xff, 0x17, 0x4c, 0x11, 0xf8, 0xff, 0x67, 8])
+    // The call chain contains real stack frames and a nonzero RET offset.
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"frame" },
+        [0x55, 0x48, 0x89, 0xe5, 0x41, 0x50, 0xe8, 0x02, 0, 0, 0, 0xc9, 0xc3,
+         0x41, 0x52, 0x48, 0x8b, 0x44, 0x24, 0x10, 0x41, 0x5b, 0xc2, 8, 0])
+    // RDRAND, CPUID and a second RDRAND in a backwards LOOP.
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"services" },
+        [0x49, 0x0f, 0xc7, 0xf3, 0x4d, 0x11, 0xdc, 0x0f, 0xa2, 0xb9, 3, 0, 0, 0,
+         0x66, 0x0f, 0xc7, 0xf0, 0x49, 0x19, 0xc0, 0xe2, 0xf7])
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"aliases" },
+        [0x88, 0xc4, 0x86, 0xe0, 0x10, 0xec, 0x0f, 0xbe, 0xc4, 0x0f, 0xb6, 0xcf, // AH/BH
+         0x49, 0x89, 0xe7, 0x40, 0x00, 0xc4, 0x40, 0x86, 0xfe, 0x40, 0x30, 0xe5, // SPL/BPL/SIL/DIL
+         0x4c, 0x89, 0xfc, 0x66, 0x45, 0x87, 0xd1, 0x45, 0x88, 0xc3, 0x4d, 0x19, 0xdd])
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"index" },
+        [0x4a, 0x8d, 0x44, 0xe7, 0xe0, 0x4e, 0x89, 0x5c, 0xe7, 0xe0, // R12 as SIB index
+         0x4c, 0x8b, 0x20, 0x48, 0x87, 0x38, 0x49, 0x0f, 0xa3, 0xfc, 0x41, 0x19, 0xc7])
+    ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"early" },
+        [0x41, 0x00, 0xcb, 0x66, 0x0f, 0xef, 0xd4, 0xcc])
+    // Every predicate appears with a conditional write, branch and merge.
+    for i in 0..16 {
+        let cc = i.to_u8()
+        ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"diamond", mode:i },
+            [0x38, 0xdc, 0x0f, 0x90 + cc, 0xc4, 0x39, 0xd8, 0x45, 0x0f, 0x40 + cc, 0xc1,
+             0x4d, 0x85, 0xc0, 0x70 + cc, 5, 0x41, 0xff, 0xc1, 0xeb, 3, 0x41, 0xff, 0xc9,
+             0x45, 0x11, 0xcb, 0x49, 0x0f, 0xaf, 0xda, 0x0f, 0x90 + cc, 0xc6])
+    }
+    // Boundary cases for 128-op region reservations. Arithmetic, aliasing
+    // and checked memory accesses fall on both sides of the split.
+    for length in [127u64, 128, 129, 257] {
+        let code: Vec<u8> = []
+        for i in 0..length {
+            match i % 6 {
+                0 => code.push_bytes([0x4d, 0x11, 0xc8]),
+                1 => code.push_bytes([0x41, 0xff, 0xc1]),
+                2 => code.push_bytes([0x49, 0xd1, 0xc8]),
+                3 => code.push_bytes([0x66, 0x45, 0x87, 0xd1]),
+                4 => code.push_bytes([0x41, 0x0f, 0x92, 0xc2]),
+                _ => code.push_bytes([0x66, 0x0f, 0xfe, 0xc1])
+            }
+        }
+        code.push_bytes([0x4c, 0x11, 0x07, 0x4c, 0x13, 0x0f])
+        ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"region", mode:length }, code)
+    }
+}
+
+priv fn ir_access(mut bytes: Vec<u8>, mut roots: Vec<u64>, mut specs: Vec<IrSpec>) {
+    // Stack side effects are ordered differently for PUSH, POP and LEAVE.
+    let stacks: Vec<Vec<u8>> = [
+        [0x50, 0x5b], [0x66, 0x50, 0x66, 0x5b], [0x59], [0x5c], [0x8f, 0x04, 0x24],
+        [0x8f, 0x47, 0x08], [0xff, 0x37], [0xc9], [0xe8, 1, 0, 0, 0, 0xc3, 0xc3],
+        [0xc2, 0x20, 0], [0x54, 0x5c]
+    ]
+    for i in 0..stacks.len() {
+        let code = ir_dirty()
+        code.push_bytes(stacks[i])
+        ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"stack", mode:i, trials:24 }, code)
+    }
+    let vector: Vec<Vec<u8>> = [
+        [0xf3, 0x44, 0x0f, 0x6f, 0x3f], [0xf3, 0x44, 0x0f, 0x7f, 0x3f],
+        [0x66, 0x44, 0x0f, 0x6f, 0x3f], [0x66, 0x44, 0x0f, 0x7f, 0x3f],
+        [0x66, 0x4c, 0x0f, 0x6e, 0x37], [0x66, 0x4c, 0x0f, 0x7e, 0x37],
+        [0xf3, 0x0f, 0x10, 0x07], [0xf2, 0x0f, 0x11, 0x07]
+    ]
+    let sizes = [16u64, 16, 16, 16, 8, 8, 4, 8]
+    for i in 0..vector.len() {
+        let code = ir_dirty()
+        code.push_bytes(vector[i])
+        code.push_bytes([0x66, 0x45, 0x0f, 0xfe, 0xfe, 0x66, 0x4d, 0x0f, 0x7e, 0xfa])
+        ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"vector", width:sizes[i], mode:i, trials:24 }, code)
+    }
+    for w in [1u64, 2, 4, 8] {
+        let wide: u8 = if w == 1 { 0 } else { 1 }
+        for i in 0..7 {
+            let code = ir_dirty()
+            ir_prefix(mut code, w)
+            if w == 1 && i == 3 { code.push(0x40) } // DIL instead of BH
+            match i {
+                0 => code.push_bytes([0x8a + wide, 0x07]), // MOV out of memory
+                1 => code.push_bytes([0x88 + wide, 0x07]),
+                2 => code.push_bytes([0x10 + wide, 0x07]), // ADC read-modify-write
+                3 => code.push_bytes([0x86 + wide, 0x3f]), // XCHG [RDI],RDI or a subregister
+                4 => code.push_bytes([0x38 + wide, 0x07, 0x0f, 0x94, 0xc4]),
+                5 if w == 1 => code.push_bytes([0x38, 0x3f, 0x41, 0x0f, 0x9a, 0xc0]),
+                5 => code.push_bytes([0x0f, 0x44, 0x07]), // CMOV reads even when false
+                6 if w == 1 => code.push_bytes([0x0f, 0x95, 0x07]),
+                _ => {
+                    // TEST [RDI],DI followed by CMOVNE DI,AX overwrites
+                    // the base register after computing the address.
+                    code.push_bytes([0x85, 0x3f])
+                    ir_prefix(mut code, w)
+                    code.push_bytes([0x0f, 0x45, 0xf8])
+                }
+            }
+            code.push_bytes([0x4d, 0x01, 0xc8])
+            ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"memory", width:w, mode:i, trials:24 }, code)
+        }
+        for i in 0..4 {
+            let code = ir_dirty()
+            if i < 2 { code.push(0xf3) }
+            ir_prefix(mut code, w)
+            let opcodes: Vec<u8> = [0xa4, 0xaa, 0xac, 0xaa]
+            code.push(opcodes[i] + wide)
+            code.push_bytes([0x4d, 0x11, 0xeb])
+            ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"string", width:w, mode:i, trials:48 }, code)
+        }
+    }
+}
+
+priv fn ir_arithmetic(mut bytes: Vec<u8>, mut roots: Vec<u64>, mut specs: Vec<IrSpec>) {
+    for w in [1u64, 2, 4, 8] {
+        let wide: u8 = if w == 1 { 0 } else { 1 }
+        for i in 0..8 {
+            let code = ir_dirty()
+            ir_prefix(mut code, w)
+            // Divisors in BX, [RDI], DX and AX. The last two alias
+            // implicit outputs. Odd variants are signed.
+            let forms: Vec<u8> = [0xc3, 7, 0xc2, 0xc0]
+            let digit: u8 = if i % 2 == 0 { 0x30 } else { 0x38 }
+            code.push_bytes([0xf6 + wide, forms[i / 2] + digit, 0x49, 0x11, 0xc2, 0x49, 0x19, 0xd3])
+            ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"divide", width:w, mode:i, trials:64 }, code)
+        }
+        for i in 0..7 {
+            if i >= 5 && w == 1 { continue }
+            let code: Vec<u8> = []
+            // Pair CL as both count and destination with an immediate,
+            // then consume carry across INC. Include high masked counts.
+            for n in [0u8, 1, 8, 16, 31, 32, 63, 64, 255] {
+                ir_prefix(mut code, w)
+                if i >= 5 {
+                    let op: u8 = if i == 5 { 0xa4 } else { 0xac }
+                    code.push_bytes([0x0f, op + 1, 0xd1])
+                    ir_prefix(mut code, w)
+                    code.push_bytes([0x0f, op, 0xd0, n])
+                } else {
+                    let digits: Vec<u8> = [0, 1, 4, 5, 7]
+                    let extension = digits[i] * 8
+                    code.push_bytes([0xd2 + wide, 0xc1 + extension])
+                    ir_prefix(mut code, w)
+                    code.push_bytes([0xc0 + wide, 0xc0 + extension, n])
+                }
+                code.push_bytes([0x41, 0xff, 0xc4, 0x4d, 0x11, 0xec])
+            }
+            ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"shift", width:w, mode:i, trials:32 }, code)
+        }
+    }
+}

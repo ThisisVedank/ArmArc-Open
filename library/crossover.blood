@@ -1,0 +1,105 @@
+namespace library
+
+// Only look in the default CrossOver locations. Never resolve a launcher
+// command, bottle root or Windows library path supplied by a catalog.
+priv fn cx_directory(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return false }
+    meta.kind == .Dir
+}
+
+priv fn cx_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return false }
+    meta.kind == .File && meta.len > 0
+}
+
+priv fn cx_executable(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return false }
+    // MemFs does not track POSIX permission bits.
+    meta.kind == .File && meta.len > 0 && (meta.mode == 0 || (meta.mode & 0o111) != 0)
+}
+
+priv fn cx_launcher(home: str) -> Option<str> needs { std.sys.Fs } {
+    for base in ["/Applications", "$home/Applications"] {
+        let app = "$base/CrossOver.app"
+        if !cx_directory(base) || !app_bundle(app) { continue }
+        let support = "$app/Contents/SharedSupport"
+        let bin = "$support/CrossOver/bin"
+        if !cx_directory(support) || !cx_directory("$support/CrossOver") || !cx_directory(bin) { continue }
+        let tool = "$bin/cxstart"
+        if cx_executable(tool) { return .Some(move tool) }
+        // Some releases alias cxstart to the bundled wine script. Preserve
+        // the cxstart invocation name when selecting this mode.
+        let .Ok(link) = try std.sys.Fs.read_link(tool) else { continue }
+        if (link == "wine" || link == "./wine" || link == "$bin/wine") && cx_executable("$bin/wine") {
+            return .Some(move tool)
+        }
+    }
+    .None
+}
+
+priv struct Crossover {
+    launcher: str
+    bottles: str
+}
+
+priv fn cx_installation() -> Option<Crossover> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if !safe_path(home) || !steam_clean(home) || home.contains("//") || home.contains("/./")
+        || home.contains("/../") || home.ends_with("/.") || home.ends_with("/..") || !cx_directory(home) {
+        return .None
+    }
+    let .Some(launcher) = cx_launcher(home) else { return .None }
+    let bottles = home.clone()
+    for part in ["Library", "Application Support", "CrossOver", "Bottles"] {
+        bottles.push("/$part")
+        if !cx_directory(bottles) { return .None }
+    }
+    .Some(Crossover { launcher: move launcher, bottles: move bottles })
+}
+
+priv fn cx_steam(root: str, bottle: str) -> Option<str> needs { std.sys.Fs } {
+    if bottle.is_empty() || bottle.len() > 255 || !steam_clean(bottle) || bottle.trim() != bottle
+        || bottle.starts_with(".") || bottle.starts_with("-") || bottle.contains("/")
+        || bottle.contains("\\") || bottle.contains(":") { return .None }
+    let path = "$root/$bottle"
+    if !cx_directory(path) || !cx_file("$path/cxbottle.conf") || !cx_directory("$path/drive_c") { return .None }
+    for folder in ["Program Files (x86)", "Program Files"] {
+        let programs = "$path/drive_c/$folder"
+        let steam = "$programs/Steam"
+        if cx_directory(programs) && cx_directory(steam)
+            && (cx_file("$steam/steam.exe") || cx_file("$steam/Steam.exe")) { return .Some(move steam) }
+    }
+    .None
+}
+
+priv fn crossover_options() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(cx) = cx_installation() else { return [] }
+    let .Ok(entries) = try std.sys.Fs.list(cx.bottles) else { return [] }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .Dir && cx_steam(cx.bottles, entry.name).is_some() { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    move names
+}
+
+priv fn crossover_games(bottle: str) -> Vec<SteamGame> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(cx) = cx_installation() else { return [] }
+    let .Some(steam) = cx_steam(cx.bottles, bottle) else { return [] }
+    let .Some(primary) = steam_apps(steam) else { return [] }
+    steam_scan_folders([primary.clone()])
+}
+
+priv fn crossover_command(bottle: str, id: str) -> Option<std.sys.Command> needs { std.sys.Fs, std.sys.Env } {
+    if !steam_id(id) { return .None }
+    let .Some(cx) = cx_installation() else { return .None }
+    let .Some(steam) = cx_steam(cx.bottles, bottle) else { return .None }
+    let action = "install"
+    if steam_apps(steam) is .Some(dir) && steam_manifest("$dir/appmanifest_$id.acf", id).is_some() {
+        action = "run"
+    }
+    let cmd = std.sys.command(cx.launcher)
+    cmd.args = ["--bottle", bottle.clone(), "--no-wait", "steam://$action/$id"]
+    cmd.env = .Some(child_env(.Native, false, false))
+    .Some(move cmd)
+}

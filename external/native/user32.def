@@ -1,0 +1,24 @@
+LIBRARY user32.dll
+EXPORTS
+ BeginPaint
+ CreateWindowExA
+ DefWindowProcA
+ DispatchMessageA
+ EndPaint
+ FillRect
+ FrameRect
+ GetClientRect
+ GetCursorPos
+ GetSystemMetrics
+ GetWindowLongPtrA
+ InvalidateRect
+ LoadCursorA
+ MsgWaitForMultipleObjects
+ PeekMessageA
+ PostQuitMessage
+ RegisterClassA
+ ScreenToClient
+ SetCursor
+ SetWindowLongPtrA
+ SetWindowTextA
+ TranslateMessage

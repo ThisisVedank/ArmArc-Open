@@ -1,0 +1,64 @@
+namespace library
+
+test "Steam untrusted PC rows cannot supply commands or override a local game" {
+    let pane = SteamPane { client: "/Applications/Steam.app", oneclick: "/Applications/OneClick.app",
+        imported_list: "ARMARC-STEAM-1\n11\t7\tPC\n22\t8\tDuplicate\n33\t12\tDuplicate" }
+    let local = SteamGame { id: "22", build: "9", title: "Mac title" }
+    let win = SteamGame { id: "33", build: "13", title: "Windows title" }
+    steam_merge(mut pane, [local.clone()], [local, win])
+    assert pane.games.len() == 3
+    assert pane.games[0].build == "9" && pane.games[2].build == "13"
+    let .Some(mac) = steam_command(pane, .Play) else { assert false; return }
+    assert mac.program == "/usr/bin/open" && mac.args[1] == pane.client && mac.args[2] == "steam://run/22"
+    pane.index = 2
+    let .Some(pc) = steam_command(pane, .Play) else { assert false; return }
+    assert pc.args[1] == pane.oneclick && pc.args[2] == "oneclick://play/steam/33"
+    pane.index = 1
+    let .Some(install) = steam_command(pane, .Play) else { assert false; return }
+    assert install.args[2] == "steam://install/11"
+    let .Some(store) = steam_command(pane, .SteamStore) else { assert false; return }
+    assert store.args[2] == "steam://store/11"
+    let .Some(remote) = steam_command(pane, .RemotePlay) else { assert false; return }
+    assert remote.args[1] == pane.client && remote.args[2] == "steam://nav/games/details/11"
+    assert steam_command(pane, .Remove).is_none()
+    pane.client = ""
+    assert steam_command(pane, .RemotePlay).is_none()
+    assert steam_command(pane, .SteamStore).is_none() && steam_command(pane, .Play).is_none()
+    pane.client = "/Applications/Steam.app"
+    pane.games[1].id = "22/--args"
+    assert steam_command(pane, .RemotePlay).is_none()
+    assert steam_command(pane, .Play).is_none()
+    pane.index = 99
+    assert steam_command(pane, .Play).is_none()
+}
+
+test "Steam list and explicit app link survive restarts and reject a broken replacement" {
+    provide { std.sys.MemFs } {
+        let db = Store { path: "store/library.json" }
+        let model = restore(mut db, "/app")
+        std.sys.Fs.write_atomic("pc.tsv", "ARMARC-STEAM-1\n1\t1\tGame 1\n")?
+        assert import_steam(mut db, mut model, "pc.tsv").is_none()
+        let link = "/Applications/Space + Æ.app"
+        assert steam_update_link(mut db, mut model, "1", link).is_none()
+        std.sys.Fs.write_atomic("bad.tsv", "ARMARC-STEAM-1\n1\t1\tbad\t/Other.app\n")?
+        assert import_steam(mut db, mut model, "bad.tsv").is_some()
+        let reopened = restore(mut db, "/app")
+        assert reopened.steam.shortcuts.len() == 1
+        steam_merge(mut reopened.steam, [], [])
+        let .Some(command) = steam_command(reopened.steam, .Play) else { assert false; return }
+        assert command.args.len() == 1 && command.args[0] == link
+        assert steam_update_link(mut db, mut reopened, "1", "").is_none()
+        assert steam_command(reopened.steam, .Play).is_none()
+        assert steam_update_link(mut db, mut reopened, "1", "/tmp/a/../other.app").is_some()
+        assert reopened.steam.shortcuts.is_empty()
+    }
+}
+
+test "Steam links cannot be relative, control-bearing, or duplicate" {
+    let a = SteamShortcut { id: "1337", path: "/A.app" }
+    assert !valid_steam_data("", [a.clone(), a.clone()])
+    for path in ["-a", "path.app", "/A\n.app", "/sample.exe", "/App.app/../../Fake.app", "/A\u{202e}.app"] {
+        assert !shortcut_path(path)
+    }
+    assert valid_steam_data("", [])
+}

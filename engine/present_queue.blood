@@ -1,0 +1,169 @@
+namespace engine
+
+// Only the single producer (game thread) mutates this record. Each request
+// runs Metal's -nextDrawable with the layer itself as its sole input. It
+// never captures a Blood borrow, user data, an NSWindow or a guest pointer.
+priv struct PresentQueue {
+    active: bool = false
+    failed: bool = false
+    worker: Option<WObject> = .None
+    request: Option<WObject> = .None
+    stats: PresentTiming = PresentTiming {}
+}
+
+priv struct PresentTiming {
+    calls: u64 = 0
+    submitted: u64 = 0
+    completed: u64 = 0
+    peak: u64 = 0
+    wait_ns: u64 = 0
+    drawable_ns: u64 = 0
+    submit_ns: u64 = 0
+    gpu_ns: u64 = 0
+    gpu_samples: u64 = 0
+    requests: u64 = 0
+    reused: u64 = 0
+    discard_ns: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    visible: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    resizes: u64 = 0
+}
+
+priv fn present_prefetch_enabled(enabled: bool, immediate: bool, vsync: bool) -> bool {
+    enabled && immediate && !vsync
+}
+
+priv fn present_prefetch(mut q: PresentQueue, layer: WObject) needs { WindowKit } fails { WFailure } {
+    if q.request.is_some() { fail WFailure { step: "drawable request already outstanding" } }
+    if q.worker.is_none() { q.worker = .Some(wnew(c"NSOperationQueue")?) }
+    let worker = wneed(q.worker, "drawable queue")?
+    let operation = wneed(WindowKit.alloc(wclass(c"NSInvocationOperation")?), "allocate drawable request")?
+    let request = wneed(WindowKit.invoke(operation, layer, WindowKit.selector(c"nextDrawable"), .None), "create drawable request")?
+    WindowKit.enqueue(worker, request)
+    q.request = .Some(request)
+    q.stats.requests += 1
+}
+
+// A speculative drawable is never a frame. Invalidate it before resizing,
+// changing renderers or releasing the layer. Wait on the operation only,
+// never on the main queue. CAMetalLayer keeps its normal drawable timeout.
+priv fn present_discard(mut q: PresentQueue) needs { WindowKit } {
+    let .Some(request) = q.request else { return }
+    let start = std.perf.now_ns()
+    WindowKit.join(request)
+    WindowKit.release(request)
+    q.request = .None
+    q.stats.discard_ns += std.perf.now_ns() - start
+}
+
+priv fn present_close(mut q: PresentQueue) needs { WindowKit } {
+    if q.worker.is_none() && q.request.is_none() { return }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    present_discard(mut q)
+    if q.worker is .Some(worker) {
+        WindowKit.release(worker)
+        q.worker = .None
+    }
+}
+
+priv fn present_drain(win: ArcWindow, mut q: PresentQueue) -> bool needs { WindowKit } {
+    if !q.active { return window_drain(win) && !q.failed }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    if !wretire_timed(win, 0, mut q.stats) { q.failed = true }
+    present_discard(mut q)
+    q.active = false
+    !q.failed
+}
+
+priv fn present_dimensions(mut stats: PresentTiming, size: WSize) -> bool {
+    let width = size.w.to_u64()
+    let height = size.h.to_u64()
+    let changed = stats.width != 0 && (stats.width != width || stats.height != height)
+    if changed { stats.resizes += 1 }
+    stats.width = width
+    stats.height = height
+    changed
+}
+
+priv fn present_resize(mut q: PresentQueue, layer: WObject, size: WSize) needs { WindowKit } {
+    let changed = present_dimensions(mut q.stats, size)
+    let current = WindowKit.drawable_size(layer)
+    let resize = current.w != size.w || current.h != size.h
+    // A scale change can change drawableSize automatically. Either signal
+    // invalidates a request launched against the previous backing size.
+    if changed || resize { present_discard(mut q) }
+    if resize { WindowKit.resize(layer, size) }
+}
+
+// Retain the returned drawable across the release of the operation. If the
+// speculative acquisition timed out, wpass_timed retries synchronously.
+priv fn present_take(mut q: PresentQueue) -> Option<WObject> needs { WindowKit } {
+    let .Some(request) = q.request else { return .None }
+    q.request = .None
+    defer WindowKit.release(request)
+    let start = std.perf.now_ns()
+    WindowKit.join(request)
+    let acquired = WindowKit.result(request)
+    q.stats.drawable_ns += std.perf.now_ns() - start
+    let .Some(buffer) = acquired else { return .None }
+    q.stats.reused += 1
+    .Some(WindowKit.retain(buffer))
+}
+
+priv fn present_release(obj: Option<WObject>) needs { WindowKit } {
+    if obj is .Some(value) { WindowKit.release(value) }
+}
+
+// The producer's Metal queue serializes rendering and sampling of its one
+// target texture. A frame is committed before the game can overwrite it.
+// Retire the oldest command before adding a fourth. Only drawable acquisition
+// for the next frame overlaps guest code, so there is no extra frame queue.
+priv fn present_d9(win: ArcWindow, gpu: Gpu9, prefetch: bool, mut q: PresentQueue) needs { WindowKit } fails { WFailure } {
+    if WindowKit.is_main_thread() == 0 || gpu.frames == 0 || gpu.width != win.width || gpu.height != win.height {
+        fail WFailure { step: "invalid thread or frame" }
+    }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    if q.failed || (!q.active && !wretire(win, 0)) { fail WFailure { step: "previous presentation failed" } }
+    q.active = true
+    q.stats.calls += 1
+    if !wretire_timed(win, 2, mut q.stats) { fail WFailure { step: "pending command fault" } }
+    let viewport: Option<WRect> = .None
+    if win.surface is .Some(surface) {
+        // NSWindowOcclusionStateVisible is bit 1. Record rather than skip
+        // occluded windows, so visibility changes can be audited per run.
+        q.stats.last = (WindowKit.occlusion(surface.window) >> 1) & 1
+        if q.stats.calls == 1 { q.stats.first = q.stats.last }
+        q.stats.visible += q.stats.last
+        if WindowKit.minimized(surface.window) || WindowKit.hidden(surface.app) {
+            present_discard(mut q)
+            return
+        }
+        let size = wbacking(WindowKit.bounds(surface.view), WindowKit.scale(surface.window))
+        if !prefetch { present_discard(mut q) }
+        present_resize(mut q, surface.layer, size)
+        viewport = wviewport(win.width, win.height, win.spatial, size)
+    }
+    let next = present_take(mut q)
+    defer present_release(next)
+    let source = WObject { raw: gpu.target.raw }
+    let queue = WObject { raw: gpu.queue.raw }
+    wpass_timed(win, source, queue, true, viewport, next, mut q.stats)?
+    if prefetch && win.surface is .Some(surface) { present_prefetch(mut q, surface.layer)? }
+}
+
+priv fn presenter_stats(view: Presenter) needs { std.sys.Stdio } {
+    let s = view.presentation.stats
+    if s.calls == 0 { return }
+    let enabled: u64 = if s.requests > 0 { 1 } else { 0 }
+    let line = "present_queued=$enabled present_calls=${s.calls} present_submitted=${s.submitted} present_completed=${s.completed} present_depth_max=${s.peak}"
+    line.push(" present_wait_ns=${s.wait_ns} drawable_wait_ns=${s.drawable_ns} present_submit_ns=${s.submit_ns} present_gpu_ns=${s.gpu_ns} present_gpu_samples=${s.gpu_samples}")
+    line.push(" present_requests=${s.requests} present_reused=${s.reused} present_discard_ns=${s.discard_ns}")
+    line.push(" present_visible_first=${s.first} present_visible_last=${s.last} present_visible_count=${s.visible} drawable_width=${s.width} drawable_height=${s.height} present_resizes=${s.resizes}")
+    std.sys.Stdio.eprintln(line)
+}

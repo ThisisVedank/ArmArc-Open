@@ -1,0 +1,122 @@
+namespace engine
+
+@derive(Copy)
+priv struct D11Cursor {
+    pos: u64
+    end: u64
+}
+
+priv struct D11Registers {
+    inputs: Vec<u64>
+    outputs: Vec<u64>
+    written: Vec<u64>
+    temps: Vec<u64>
+    global_flags: bool = false
+    texture: bool = false
+    sampler: bool = false
+    sampled: bool = false
+    body: str
+}
+
+@derive(Copy)
+priv struct D11Dest {
+    kind: u64
+    reg: u64
+    mask: u64
+}
+
+// Every operand, including immediate payloads and extended tokens, is
+// constrained to its enclosing instruction, not merely the program length.
+priv fn d11_word(bytes: [u8], mut c: D11Cursor) -> u64 fails { D11Reject } {
+    if c.pos >= c.end { fail D11Reject { why: "Truncated instruction at word ${c.pos}" } }
+    let value = d11_u32(bytes, c.pos * 4)
+    c.pos += 1
+    value
+}
+
+priv fn d11_dest(bytes: [u8], mut c: D11Cursor) -> D11Dest fails { D11Reject } {
+    let token = d11_word(bytes, mut c)?
+    // Four components, mask mode, one immediate 32-bit index. Only the
+    // register bank and four write-enable bits vary for this form.
+    let mask = (token >> 4) & 15
+    if (token & 0xfff00f0f) != 0x00100002 || mask == 0 {
+        fail D11Reject { why: "Unsupported destination at word ${c.pos - 1}" }
+    }
+    let reg = d11_word(bytes, mut c)?
+    if reg >= 32 { fail D11Reject { why: "Destination register $reg is out of range" } }
+    D11Dest { kind: (token >> 12) & 255, reg, mask }
+}
+
+priv fn d11_fields(mask: u64) -> str {
+    let axes = "xyzw"
+    let fields = ""
+    for i in 0..4 {
+        if (mask & (1u64 << i)) != 0 { fields.push(axes[i..i+1]) }
+    }
+    fields
+}
+
+priv fn d11_register_source(token: u64, reg: u64, state: D11Registers, used: u64) -> str fails { D11Reject } {
+    // Dimension 1 with a 32-bit constant index only. The extension word
+    // was consumed by d11_source before reading this register index.
+    if (token & 0x7ff00000) != 0x00100000 || reg >= 32 {
+        fail D11Reject { why: "Unsupported register index or addressing mode" }
+    }
+    let kind = (token >> 12) & 255
+    let available = if kind == 0 && reg < state.temps.len() {
+        state.temps[reg]
+    } else if kind == 1 {
+        state.inputs[reg]
+    } else {
+        fail D11Reject { why: "Unsupported or undeclared source register" }
+    }
+    let swizzle = if (token & 15) == 6 {
+        (token >> 4) & 255
+    } else if (token & 0xfcf) == 10 {
+        ((token >> 4) & 3) * 85
+    } else {
+        fail D11Reject { why: "Unsupported source component selection" }
+    }
+    let axes = "xyzw"
+    let name = if kind == 0 { "r$reg." } else { "v$reg." }
+    for lane in 0..4 {
+        let index = (swizzle >> (lane * 2)) & 3
+        if (used & (1u64 << lane)) != 0 && (available & (1u64 << index)) == 0 {
+            fail D11Reject { why: "Read of an undeclared or uninitialized component in register $reg" }
+        }
+        name.push(axes[index..index+1])
+    }
+    name
+}
+
+priv fn d11_source(bytes: [u8], mut c: D11Cursor, state: D11Registers, used: u64) -> str fails { D11Reject } {
+    let token = d11_word(bytes, mut c)?
+    let modifier: u64 = 0
+    if (token & 0x80000000) != 0 {
+        let extra = d11_word(bytes, mut c)?
+        modifier = (extra >> 6) & 3
+        if extra != (1 | (modifier << 6)) { fail D11Reject { why: "Unsupported extended source operand" } }
+    }
+    // Use decimal uint literals and reinterpret the bits. No floating-point
+    // formatting, guest identifiers or guest expression strings enter MSL.
+    let value = match token & 0x7fffffff {
+        0x4001 => {
+            let a = d11_word(bytes, mut c)?
+            "float4(as_type<float>(${a}u))"
+        },
+        0x4002 => {
+            let a = d11_word(bytes, mut c)?
+            let b = d11_word(bytes, mut c)?
+            let d = d11_word(bytes, mut c)?
+            let e = d11_word(bytes, mut c)?
+            "as_type<float4>(uint4(${a}u, ${b}u, ${d}u, ${e}u))"
+        },
+        _ => d11_register_source(token, d11_word(bytes, mut c)?, state, used)?
+    }
+    match modifier {
+        1 => "-($value)",
+        2 => "abs($value)",
+        3 => "-abs($value)",
+        _ => move value
+    }
+}

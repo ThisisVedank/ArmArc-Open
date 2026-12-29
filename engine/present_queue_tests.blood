@@ -1,0 +1,103 @@
+namespace engine
+
+test "present selects prefetch only for explicit D3D9 immediate with host sync disabled" {
+    let immediate = d9_rig()
+    assert d9_ready(mut immediate)
+    assert immediate.state.immediate
+    let synced = d9_rig()
+    assert d9_send(mut synced, XD3D_GATE).is_ok()
+    d9_arguments(mut synced)
+    synced.bytes.put_u32_le(D9_PP + 60, 0)
+    assert d9_method(mut synced, false, 16).is_ok()
+    assert !synced.state.immediate
+    for i in 0..8 {
+        let flag = i & 1 != 0
+        let request = if i & 2 != 0 { immediate.state.immediate } else { synced.state.immediate }
+        let vsync = i & 4 != 0
+        assert present_prefetch_enabled(flag, request, vsync) == (i == 3)
+    }
+}
+
+test "present catches width and height changes before accepting a speculative drawable" {
+    let stats = PresentTiming {}
+    assert !present_dimensions(mut stats, WSize { w: 320.0, h: 200.0 })
+    assert !present_dimensions(mut stats, WSize { w: 320.0, h: 200.0 })
+    assert present_dimensions(mut stats, WSize { w: 320.0, h: 240.0 })
+    assert present_dimensions(mut stats, WSize { w: 420.0, h: 240.0 })
+    assert stats.resizes == 2
+    assert stats.width == 420 && stats.height == 240
+}
+
+test "present queue joins a real operation once and discards a spare before teardown" {
+    provide { WindowKit } {
+        let pool = WindowKit.push()
+        defer WindowKit.pop(pool)
+        let device = wneed(WindowKit.device(), "test Metal device")?
+        defer WindowKit.release(device)
+        let layer = wnew(c"CAMetalLayer")?
+        defer WindowKit.release(layer)
+        WindowKit.set_device(layer, device)
+        WindowKit.format(layer, W_BGRA8)
+        let q = PresentQueue {}
+        defer present_close(mut q)
+        present_resize(mut q, layer, WSize { w: 16.0, h: 16.0 })
+        present_prefetch(mut q, layer)?
+        assert (try present_prefetch(mut q, layer)).is_err()
+        present_resize(mut q, layer, WSize { w: 16.0, h: 16.0 })
+        let result = present_take(mut q)
+        let buffer = wneed(result, "test drawable")?
+        assert WindowKit.destination(buffer).is_some()
+        WindowKit.release(buffer)
+        assert present_take(mut q).is_none()
+        assert q.stats.requests == 1 && q.stats.reused == 1
+        present_prefetch(mut q, layer)?
+        present_resize(mut q, layer, WSize { w: 24.0, h: 32.0 })
+        assert q.request.is_none() && q.stats.requests == 2 && q.stats.reused == 1
+        assert q.stats.resizes == 1
+        let size = WindowKit.drawable_size(layer)
+        assert size.w == 24.0 && size.h == 32.0
+        present_prefetch(mut q, layer)?
+        present_close(mut q)
+        assert q.request.is_none() && q.worker.is_none()
+    }
+}
+
+test "present queue tracks a bounded FIFO and preserves the final D3D9 frame" {
+    provide { WindowKit, GpuKit } {
+        let .Ok(gpu) = gpu9_create(29, 17) else {
+            assert false
+            return
+        }
+        defer gpu9_close(move gpu)
+        let win = wopen("offscreen", 29, 17, false, false, false)?
+        defer window_close(move win)
+        let q = PresentQueue {}
+        defer present_close(mut q)
+        assert (try present_d9(win, gpu, true, mut q)).is_err()
+        assert q.stats.calls == 0 && q.worker.is_none()
+        let actual: Vec<u8> = Vec.filled(29 * 17 * 4, 0)
+        let target = wneed(win.offscreen, "offscreen target")?
+        for i in 0..21 {
+            let color = 0xff4a2300 + i.to_u32()
+            assert gpu9_submit(mut gpu, color, [])
+            present_d9(win, gpu, true, mut q)?
+            assert q.request.is_none() && q.worker.is_none()
+            assert q.stats.submitted == i + 1 && q.stats.calls == q.stats.submitted
+            let in_flight = q.stats.submitted - q.stats.completed
+            assert in_flight == WindowKit.count(win.pending) && in_flight <= 3
+            if i == 9 || i == 20 {
+                assert present_drain(win, mut q)
+                assert q.stats.completed == q.stats.submitted && !q.active
+                WindowKit.read(target, mut actual, 29 * 4, warea(win), 0)
+                for pixel in 0..29*17 { assert std.bytes.load_u32_le(actual, pixel * 4) == color }
+                // Interleave an untracked command. It must not increase D3D9
+                // completion counts when tracked presentation resumes.
+                if i == 9 { assert wsend_gpu(win, gpu, true) }
+            }
+        }
+        assert q.stats.peak == 3 && q.stats.gpu_samples <= q.stats.completed
+        assert q.stats.completed == 21 && q.stats.requests == 0
+        assert present_drain(win, mut q)
+        assert gpu9_drain(mut gpu)
+    }
+}

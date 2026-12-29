@@ -1,0 +1,90 @@
+namespace runtime
+
+priv const STEP_LIMIT: u64 = 1000000
+
+priv fn finish_eval(mode: str, result: WideResult) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if mode == "run" { std.sys.Stdio.write_out(result.output)? }
+    if result.fault {
+        std.sys.Stdio.eprintln("Guest memory, call, stack or instruction limit fault.")
+        return 124
+    }
+    if mode == "run" { return (result.value % 256).to_u8() }
+    std.sys.Stdio.write_out("${result.value}\n")?
+    0
+}
+
+priv fn build_output(args: [str], bytes: [u8], assembly: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if args[0] == "cache" { return cached_compile(bytes, args[2], assembly)? }
+    if args[0] == "compile" { return compile_native(args[2], assembly)? }
+    std.sys.Stdio.write_out(assembly)?
+    0
+}
+
+priv fn unsupported(mode: str, image: PeImage, reason: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if mode == "inspect" {
+        std.sys.Stdio.write_out(report_for(image, 0, reason))?
+        return 0
+    }
+    std.sys.Stdio.eprintln("Cannot translate: $reason")
+    4
+}
+
+priv fn cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let valid = if args.is_empty() { false } else {
+        match args[0] {
+            "cache" | "compile" => args.len() == 3,
+            "inspect" | "emit" | "emit-reference" | "eval" | "run" => args.len() == 2,
+            _ => false
+        }
+    }
+    if !valid {
+        std.sys.Stdio.eprintln("Usage: armarc inspect|emit|emit-reference|eval|run FILE.exe\n       armarc compile FILE.exe NEW_DIRECTORY\n       armarc cache FILE.exe CACHE_DIRECTORY")
+        return 2
+    }
+    let mode = args[0].clone()
+    let bytes = std.sys.Fs.read_regular_bounded(args[1], 268435456)?
+    let .Some(image) = parse_pe(bytes.view_of()) else {
+        std.sys.Stdio.eprintln("Expected an AMD64 PE32+ file with a readable executable entry section.")
+        return 3
+    }
+    let .Some(layout) = load_layout(bytes.view_of(), image) else {
+        return unsupported(mode, image, "Unsupported data layout, startup directory or imported function")?
+    }
+    // The original no-I/O subset retains the compact register backend. Never
+    // fall through from an imported program to a backend without its bindings.
+    if image.imports.is_empty() {
+        let graph = lift(image.code)
+        if graph.reason.is_empty() {
+            if mode == "inspect" {
+                std.sys.Stdio.write_out(report_for(image, graph.ops.len(), ""))?
+                return 0
+            }
+            if mode == "eval" || mode == "run" {
+                let value = interpret(graph.ops, STEP_LIMIT)
+                return finish_eval(mode, WideResult { value: value ?? 124, output: [], fault: value.is_none() })?
+            }
+            let asm = if mode == "emit-reference" { emit_reference(graph.ops, STEP_LIMIT) } else { emit_arm(graph.ops, STEP_LIMIT) }
+            return build_output(args, bytes.view_of(), asm)?
+        }
+    }
+    let wide = lift_wide(image, layout)
+    if !wide.reason.is_empty() { return unsupported(mode, image, wide.reason)? }
+    if mode == "inspect" {
+        std.sys.Stdio.write_out(report_for(image, wide.steps.len(), ""))?
+        std.sys.Stdio.write_out("x64 memory backend. ${layout.imports.len()} resolved Windows imports.\n")?
+        return 0
+    }
+    if mode == "run" || mode == "eval" {
+        return finish_eval(mode, eval_wide(wide.steps, layout, STEP_LIMIT))?
+    }
+    build_output(args, bytes.view_of(), emit_wide(wide.steps, layout, STEP_LIMIT))?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    cli(std.os.args()) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("I/O error at $path. Check file size (256 MiB max), permissions and Apple command line tools.")
+            1
+        }
+    }
+}

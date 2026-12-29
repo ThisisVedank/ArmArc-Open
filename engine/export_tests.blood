@@ -1,0 +1,101 @@
+namespace engine
+
+test "app export keeps the basename, target flags and ABI in a bounded manifest" {
+    for bad in ["", "..", ".", "/abs", "path/name", "win\\name", "x\ny", "a\0b", "x\"y"] {
+        assert !ex_name(bad)
+    }
+    let record = ex_record("Game & 星.exe", "MZ", "code", "asm", true, false)
+    let .Some(app) = ex_parse("/New.app", record) else {
+        assert false
+        return
+    }
+    assert app.name == "Game & 星.exe" && app.optimized && !app.afp
+    assert app.guest == "/New.app/Contents/Resources/program.exe"
+    assert ex_parse("/x", record.replace(NC_ABI, "other")).is_none()
+    assert ex_parse("/x", record.replace("afp=false", "afp=2")).is_none()
+    assert ex_parse("/x", record.replace("input=", "input=0")).is_none()
+    assert ex_parse("/x", record.replace("Game & 星.exe", "../escape")).is_none()
+    assert ex_parse("/x", "$record\nextra").is_none()
+    assert record != ex_record(app.name, "mz", "code", "asm", true, false)
+    assert record != ex_record(app.name, "MZ", "Code", "asm", true, false)
+    assert record != ex_record(app.name, "MZ", "code", "Asm", true, false)
+    assert record != ex_record(app.name, "MZ", "code", "asm", false, false)
+    assert record != ex_record(app.name, "MZ", "code", "asm", true, true)
+    let plist = ex_plist("A & <title>", "id", false)
+    assert plist.contains("A &amp; &lt;title&gt;")
+    assert !plist.contains("CFBundleIconFile")
+}
+
+@target(os: "macos")
+test "app export exclusively claims new destinations and does not follow symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-claim")?
+        let base = tmp.path()
+        defer std.r#test.TempDir.close(move tmp)?
+        let stage = "$base/temp"
+        std.sys.Fs.make_dir_all("$stage/Contents")?
+        std.sys.Fs.write_atomic("$stage/Contents/test", "ok")?
+        std.sys.Fs.create_dir("$base/dir.app")?
+        std.sys.Fs.write_atomic("$base/file.app", "keep")?
+        std.sys.Fs.symlink("$base/dir.app", "$base/link.app")?
+        std.sys.Fs.symlink("$base/missing", "$base/dangling.app")?
+        for name in ["dir", "file", "link", "dangling"] {
+            assert ex_publish(stage, "$base/$name.app")? is .Err(_)
+        }
+        assert std.bytes.eq(std.sys.Fs.read("$base/file.app")?, "keep")
+        assert std.sys.Fs.list("$base/dir.app")?.is_empty()
+        assert !std.sys.Fs.exists("$base/missing")?
+        let dest = "$base/new.app"
+        assert ex_publish(stage, dest)? is .Ok(_)
+        assert (std.sys.Fs.lstat(dest)?.mode & 0o777) == 0o700
+        assert std.bytes.eq(std.sys.Fs.read("$dest/Contents/test")?, "ok")
+        let failed = try ex_publish(stage, "$base/unpublished.app")
+        assert failed.is_err()
+        assert !std.sys.Fs.exists("$base/unpublished.app")?
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 60000)
+test "app export signs, moves and verifies resources without its cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-bundle")?
+        let base = tmp.path()
+        defer std.r#test.TempDir.close(move tmp)?
+        let input = xpe_fixture()
+        let assembly = ".text\n.globl _arc_tick\n.p2align 2\n_arc_tick:\n    mov x0, #7\n    ret\n"
+        let .Ok(module) = native_cache(input, assembly, "$base/cache")? else {
+            assert false
+            return
+        }
+        let dest = "$base/A & B.app"
+        let original = "game folder/Game Name.exe"
+        assert export_app(dest, original, "other", module, assembly, true, true)? is .Err(_)
+        assert !std.sys.Fs.exists(dest)?
+        assert export_app(dest, original, input, module, assembly, true, true)? is .Ok(_)
+        assert export_app(dest, original, input, module, assembly, true, true)? is .Err(_)
+        let moved = "$base/New name.app"
+        std.sys.Fs.rename(dest, moved)?
+        std.sys.Fs.rename("$base/cache", "$base/offline")?
+        assert ex_candidate("$base/armarc-engine")? is .Ok(.None)
+        assert ex_candidate("$base/ArmArcGame")? is .Err(_)
+        let .Ok(.Some(app)) = ex_candidate("$moved/$EX_LAUNCHER")? else {
+            assert false
+            return
+        }
+        assert app.name == "Game Name.exe" && app.optimized && app.afp
+        assert std.sys.Fs.read(app.guest)? == input
+        assert exported_artifact(app, input, "different")? is .Err(_)
+        assert exported_artifact(app, "other", assembly)? is .Err(_)
+        let .Ok(artifact) = exported_artifact(app, input, assembly)? else {
+            assert false
+            return
+        }
+        assert artifact.path == "$moved/$EX_LIB"
+        let code = std.sys.Fs.read(artifact.path)?
+        code[32] = code[32] ^ 1
+        std.sys.Fs.write_atomic(artifact.path, code)?
+        assert exported_artifact(app, input, assembly)? is .Err(_)
+        assert ex_candidate("$moved/$EX_LAUNCHER")? is .Err(_)
+    }
+}

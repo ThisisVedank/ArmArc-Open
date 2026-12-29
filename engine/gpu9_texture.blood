@@ -1,0 +1,88 @@
+namespace engine
+
+// The original opaque pipeline stays independent of the textured shader.
+// A mixed batch can start at any four-byte boundary in the upload buffer.
+priv fn gpu9_batch_shader() -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let source = r#"#include <metal_stdlib>
+using namespace metal;
+struct Varying {
+    float4 clip [[position]];
+    float4 diffuse;
+    float2 uv;
+};
+vertex Varying gpu9_batch_vs(
+    uint i [[vertex_id]],
+    const device uint *words [[buffer(0)]],
+    constant uint4 &info [[buffer(1)]]) {
+    const device uint *v = words + info.z + info.w * i;
+    float2 xy = as_type<float2>(uint2(v[0], v[1]));
+    float2 ndc = ((xy + 0.5f) * float2(2,-2)) / float2(info.xy) + float2(-1,1);
+    float w = 1.0f / as_type<float>(v[3]);
+    uint c = v[4];
+    float4 rgba = float4((c >> 16) & 255, (c >> 8) & 255, c & 255, c >> 24) / 255.0f;
+    float2 uv(0.0f);
+    if (info.w == 7) { uv = as_type<float2>(uint2(v[5], v[6])); }
+    return { float4(ndc, as_type<float>(v[2]), 1.0f) * w, rgba, uv };
+}
+fragment float4 gpu9_flat_ps(Varying in [[stage_in]]) {
+    return in.diffuse;
+}
+fragment float4 gpu9_texture_ps(
+    Varying in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler sampling [[sampler(0)]],
+    constant uint2 &ops [[buffer(0)]]) {
+    float4 t = tex.sample(sampling, in.uv);
+    float4 d = in.diffuse;
+    float3 rgb = ops.x == 2 ? t.rgb : ops.x == 3 ? d.rgb : t.rgb * d.rgb;
+    float a = ops.y == 2 ? t.a : ops.y == 3 ? d.a : t.a * d.a;
+    return float4(rgb, a);
+}"#
+    gpu9_source(source)?
+}
+
+priv const GPU9_WRITE_RGB: u64 = 14
+priv const GPU9_ONE: u64 = 1
+priv const GPU9_SRC_ALPHA: u64 = 4
+priv const GPU9_INV_SRC_ALPHA: u64 = 5
+priv const GPU9_REPEAT: u64 = 2
+priv const GPU9_CLAMP: u64 = 0
+
+priv fn gpu9_blend(attachment: Gpu9Handle, mode: u64) needs { GpuKit } {
+    // The X8R8G8B8 target keeps its clear alpha. The incoming alpha
+    // remains available as a source or destination blend factor.
+    GpuKit.write_mask(attachment, GPU9_WRITE_RGB)
+    if mode == 0 { return }
+    let src = if mode == 1 || mode == 3 { GPU9_SRC_ALPHA } else { GPU9_ONE }
+    let dst = if mode == 1 || mode == 2 { GPU9_INV_SRC_ALPHA } else { GPU9_ONE }
+    GpuKit.blend(attachment, true)
+    GpuKit.source_rgb(attachment, src)
+    GpuKit.destination_rgb(attachment, dst)
+}
+
+priv fn gpu9_batch_pipeline(mut cache: Gpu9Cache, device: Gpu9Handle, library: Gpu9Handle, b: D9Batch) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let key = b.blend + (if b.textured { 5 } else { 0 })
+    if cache.pipelines[key] is .Some(pipeline) { return pipeline }
+    let ps = if b.textured { c"gpu9_texture_ps" } else { c"gpu9_flat_ps" }
+    let state = gpu9_program(device, library, c"gpu9_batch_vs", ps, .Some(b.blend))?
+    cache.pipelines[key] = .Some(state)
+    state
+}
+
+priv fn gpu9_batch_sampler(mut cache: Gpu9Cache, device: Gpu9Handle, b: D9Batch) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let u = if b.address_u == 1 { GPU9_REPEAT } else { GPU9_CLAMP }
+    let v = if b.address_v == 1 { GPU9_REPEAT } else { GPU9_CLAMP }
+    let min = b.min_filter - 1
+    let mag = b.mag_filter - 1
+    let key = u * 4 + v * 2 + min * 2 + mag
+    if cache.samplers[key] is .Some(sampler) { return sampler }
+    let desc = gpu9_new(c"MTLSamplerDescriptor")?
+    defer GpuKit.release(desc)
+    GpuKit.address_u(desc, u)
+    GpuKit.address_v(desc, v)
+    GpuKit.min_filter(desc, min)
+    GpuKit.mag_filter(desc, mag)
+    let state = gpu9_require(GpuKit.sampler(device, desc), "D3D9 sampler state")?
+    cache.samplers[key] = .Some(state)
+    state
+}

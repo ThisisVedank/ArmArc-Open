@@ -1,0 +1,124 @@
+namespace engine
+
+// Filesystem capabilities are confined to snapshot construction. No guest
+// operation can reopen a file, change directories or supply a host path.
+priv struct WinAssetFailure { reason: str }
+
+priv fn win_asset_stat(dir: std.os.DirFd, name: str) -> std.sys.Stat needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+}
+
+priv fn win_asset_capture(mut store: WinAssetStore, dir: std.os.DirFd, name: str, before: std.sys.Stat, key: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WinAssetFailure } {
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() {
+        fail WinAssetFailure { reason: "Assets must be regular files with one link" }
+    }
+    if before.len > WIN_ASSET_FILE_BYTES || before.len > WIN_ASSET_MAX_BYTES - store.total {
+        fail WinAssetFailure { reason: "Assets exceed 32 MiB per file or 128 MiB total" }
+    }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(name, flags, 0)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    if std.sys.Fs.stat_fd(fd)? != before {
+        fail WinAssetFailure { reason: "An asset changed while opening it" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, before.len)?
+    if bytes.len() != before.len || std.sys.Fs.stat_fd(fd)? != before || win_asset_stat(dir, name)? != before {
+        fail WinAssetFailure { reason: "An asset changed while reading it" }
+    }
+    store.total += before.len
+    store.names.insert(key.clone(), store.files.len())
+    store.files.push(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn win_asset_tree(mut store: WinAssetStore, dir: std.os.DirFd, prefix: str, depth: u64)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WinAssetFailure } {
+    let parent = std.sys.stat_meta(dir.borrow().fstat()?)
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Some(entry) = cursor.next(dir, mut buf, 16384)? else { break }
+        if depth >= WIN_ASSET_DEPTH || store.names.len() >= WIN_ASSET_MAX_ENTRIES {
+            fail WinAssetFailure { reason: "Assets exceed 16 path components or 4096 entries" }
+        }
+        let off = entry.name_off
+        let name = std.text.from_utf8_slice(buf.view_of()[off..off + entry.name_len]) catch {
+            std.Malformed => fail WinAssetFailure { reason: "An asset name contains invalid UTF-8" }
+        }
+        let .Some(leaf) = win_asset_leaf(name) else {
+            fail WinAssetFailure { reason: "An asset name is invalid on Windows" }
+        }
+        let key = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+        if key.len() > WIN_ASSET_PATH || store.names.contains(key) {
+            fail WinAssetFailure { reason: "Asset paths are too long or collide after case folding" }
+        }
+        let before = win_asset_stat(dir, name)?
+        if before.dev != parent.dev || before.file_id().is_none() {
+            fail WinAssetFailure { reason: "Assets cannot cross filesystems or omit file identity" }
+        }
+        if before.kind == .Dir {
+            let child = dir.open_dir_at_nofollow(name)?
+            defer { std.os.DirFd.close_quiet(move child) }
+            if std.sys.stat_meta(child.borrow().fstat()?) != before {
+                fail WinAssetFailure { reason: "An asset directory changed while opening it" }
+            }
+            store.names.insert(key.clone(), WIN_ASSET_DIRECTORY)
+            win_asset_tree(mut store, child, key, depth + 1)?
+            if win_asset_stat(dir, name)? != before {
+                fail WinAssetFailure { reason: "An asset directory changed while reading it" }
+            }
+        } else {
+            win_asset_capture(mut store, dir, name, before, key)?
+        }
+    }
+    if std.sys.stat_meta(dir.borrow().fstat()?) != parent {
+        fail WinAssetFailure { reason: "An asset directory changed while enumerating it" }
+    }
+}
+
+priv fn win_asset_root(mut store: WinAssetStore, dir: std.os.DirFd, components: [str], next: u64)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WinAssetFailure } {
+    if next == components.len() {
+        win_asset_tree(mut store, dir, "", 0)?
+        return
+    }
+    let name = components[next]
+    let child = dir.open_dir_at_nofollow(name)?
+    defer { std.os.DirFd.close_quiet(move child) }
+    win_asset_root(mut store, child, components, next + 1)?
+}
+
+priv fn win_asset_snapshot(mut store: WinAssetStore, path: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, WinAssetFailure } {
+    if path.len() > 4096 || path.contains("\0") {
+        fail WinAssetFailure { reason: "Invalid asset root" }
+    }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." || part.len() > 255 || parts.len() >= 64 {
+            fail WinAssetFailure { reason: "Use a physical asset directory without parent components" }
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() { fail WinAssetFailure { reason: "Choose a dedicated asset directory" } }
+    let base = if path.starts_with("/") { "/" } else { "." }
+    let root = std.os.DirFd.open_dir_nofollow(base)?
+    defer { std.os.DirFd.close_quiet(move root) }
+    win_asset_root(mut store, root, parts, 0)?
+}
+
+pub fn win_assets_load(mut win: WinState, path: str) -> Result<u64,str>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if win.assets.loaded { return .Err("The process already has an asset snapshot") }
+    let store = WinAssetStore {}
+    win_asset_snapshot(mut store, path) catch {
+        WinAssetFailure { reason } => return .Err(reason.clone())
+        std.os.Errno { code } => return .Err("Cannot safely open the asset directory or an entry (errno $code)")
+        _ => ?
+    }
+    let count = store.files.len()
+    store.loaded = true
+    win.assets = move store
+    .Ok(count)
+}

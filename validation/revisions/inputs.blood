@@ -1,0 +1,89 @@
+namespace revisions
+
+priv struct Work {
+    name: str
+    file: str
+    flag: str
+    hash: str
+    tags: str
+    instructions: u64
+    events: u64
+    timed: bool = false
+}
+
+priv fn workloads() -> Vec<Work> {
+    let prism = "9c3442bc\n78fca687\nf7cbb476\n06df4996\n"
+    [
+        Work {
+            name: "prism", file: "prism.exe", flag: "--verify",
+            hash: "9e3fdec5d7095b9497887e53be3ca3a0911049b191b84165ea474cd9bb3d1135",
+            tags: prism.clone(), instructions: 165483566, events: 10
+        },
+        Work {
+            name: "aster", file: "aster.exe", flag: "--logic",
+            hash: "88516a99c94ef0911f12eb9e858f9e68b72afbd9c22ffea722b9ca748bf21136",
+            tags: "ASTER a8c51f2f\n", instructions: 38979475, events: 7
+        },
+        Work {
+            name: "replay", file: "prism-replay.exe", flag: "--replay-qpc",
+            hash: "0143929c3aa1d4d4a81882ca862f578f6e086f03024c33448e0ad47f245ea7b7",
+            tags: std.text.repeat(prism, 12), instructions: 1973238310, events: 11, timed: true
+        }
+    ]
+}
+
+priv fn revisions_list() -> Vec<str> { ["initial", "region", "current"] }
+
+priv fn digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn manifest(base: str, works: [Work]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hashes = ""
+    for item in works {
+        let name = "guests/${item.file}"
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$base/$name", 1048576)?
+        if digest(data.view_of()) != item.hash { fail std.sys.io(.Invalid, "$name SHA-256") }
+        hashes.push("${item.hash}  $name\n")
+    }
+    for rev in revisions_list() {
+        let name = "bin/$rev"
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$base/$name", 134217728)?
+        if data.is_empty() { fail std.sys.io(.Invalid, name) }
+        hashes.push("${digest(data.view_of())}  $name\n")
+    }
+    hashes
+}
+
+// The double counter reads in the replay guest accommodate both placements
+// of ArmArc's clock update around Windows API dispatch. Keep the 432 checksum
+// bytes exact. Only the final timing line varies from one process to another.
+priv fn hex_word(bytes: [u8]) -> Option<u64> {
+    if bytes.len() != 16 { return .None }
+    for byte in bytes {
+        if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return .None }
+    }
+    try std.num.parse_u64_radix(std.text.from_utf8_lossy(bytes), 16)
+}
+
+@derive(Copy)
+priv struct Clock {
+    hz: u64 = 0
+    ticks: u64 = 0
+    ns: u64 = 0
+}
+
+priv fn verify_output(w: Work, bytes: [u8], run_ns: u64) -> Option<Clock> {
+    let n = w.tags.len()
+    if !w.timed {
+        if !std.bytes.eq(bytes, w.tags) { return .None }
+        return .Some(Clock {})
+    }
+    if bytes.len() != n + 38 || !std.bytes.eq(bytes[0..n], w.tags) { return .None }
+    let line = bytes[n..bytes.len()]
+    if !std.bytes.eq(line[0..4], "QPC ") || line[20] != 32 || line[37] != 10 { return .None }
+    let .Some(hz) = hex_word(line[4..20]) else { return .None }
+    let .Some(ticks) = hex_word(line[21..37]) else { return .None }
+    if hz == 0 || hz > 18446744073 || ticks / hz > 180 { return .None }
+    let ns = ticks / hz * 1000000000 + ticks % hz * 1000000000 / hz
+    if ns == 0 || ns > run_ns { return .None }
+    .Some(Clock { hz, ticks, ns })
+}

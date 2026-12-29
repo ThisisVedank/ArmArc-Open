@@ -1,0 +1,231 @@
+namespace engine
+
+// Guest addresses are absolute. The host resolves approved imports separately.
+// Nothing in this module opens libraries, applies relocations or invokes code.
+pub struct XImport {
+    pub slot: u64
+    pub dll: str
+    pub name: str
+}
+
+pub struct XModule {
+    pub base: u64
+    pub entry: u64
+    pub bytes: Vec<u8>
+    pub permissions: Vec<u8>
+    pub imports: Vec<XImport>
+}
+
+// This report is also useful for other architectures and unsupported PC games.
+// An empty blocker list covers only loading. Imports and instructions can still
+// be outside the host API and translator subsets.
+pub struct XInspection {
+    pub machine: u64
+    pub subsystem: u64
+    pub base: u64
+    pub entry: u64
+    pub image_size: u64
+    pub sections: u64
+    pub dlls: Vec<str>
+    pub imports: Vec<XImport>
+    pub blockers: Vec<str>
+}
+
+priv const XPE_PAGE: u64 = 4096
+priv const XPE_IMAGE_LIMIT: u64 = 134217728
+priv const XPE_END_LIMIT: u64 = 0x7fff00000000 - 67108864
+
+@derive(Copy)
+priv struct XPePart {
+    rva: u64
+    size: u64
+    raw: u64
+    len: u64
+    flags: u8
+}
+
+priv struct XPePlan {
+    info: XInspection
+    header_size: u64
+    parts: Vec<XPePart>
+}
+
+@derive(Copy)
+priv struct XPeDirectories {
+    offset: u64
+    count: u64
+    width: u64
+}
+
+// Read only within a header, table or section already checked by the caller.
+// File offsets and sizes are at most 32 bits. Widen before adding them.
+priv fn xpe16(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+priv fn xpe32(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+priv fn xpe_word(data: [u8], at: u64, width: u64) -> u64 {
+    if width == 8 { return std.bytes.load_u64_le(data, at) }
+    xpe32(data, at)
+}
+
+priv fn xpe_power2(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+priv fn xpe_block(mut info: XInspection, reason: str) {
+    if !info.blockers.contains(reason) { info.blockers.push(reason.clone()) }
+}
+
+priv fn xpe_nonempty(data: [u8], dirs: XPeDirectories, index: u64) -> bool {
+    dirs.count > index && std.bytes.load_u64_le(data, dirs.offset + 8 * index) != 0
+}
+
+priv fn xpe_features(data: [u8], opt: u64, dirs: XPeDirectories, mut info: XInspection) {
+    let traits = xpe16(data, opt - 2)
+    if info.machine != 0x8664 || dirs.width != 8 { xpe_block(mut info, "Only AMD64 PE32+ programs can run") }
+    if (traits & 2) == 0 || (traits & 0x3000) != 0 { xpe_block(mut info, "Only executable programs are supported here") }
+    if info.subsystem != 2 && info.subsystem != 3 { xpe_block(mut info, "Only Windows GUI and console subsystems can run") }
+    if info.image_size > XPE_IMAGE_LIMIT { xpe_block(mut info, "Image exceeds the 128 MiB guest module limit") }
+    if info.base < 65536 || info.base % 65536 != 0 || info.base + info.image_size > XPE_END_LIMIT {
+        xpe_block(mut info, "Preferred image base lacks alignment or space for guest memory")
+    }
+    if (xpe16(data, opt + 70) & 0x4000) != 0 {
+        xpe_block(mut info, "Control Flow Guard requires Windows loader support")
+    }
+    if xpe_nonempty(data, dirs, 9) { xpe_block(mut info, "TLS initialization and callbacks are unsupported") }
+    if xpe_nonempty(data, dirs, 11) { xpe_block(mut info, "Bound imports are unsupported") }
+    if xpe_nonempty(data, dirs, 13) { xpe_block(mut info, "Delay imports are unsupported") }
+    if xpe_nonempty(data, dirs, 14) { xpe_block(mut info, "Managed images require a CLR") }
+    if dirs.count > 16 || xpe_nonempty(data, dirs, 15) {
+        xpe_block(mut info, "Unrecognized PE data directories")
+    }
+}
+
+priv fn xpe_sections(data: [u8], opt: u64, table: u64, mut plan: XPePlan) -> str {
+    let align = xpe32(data, opt + 32)
+    let disk = xpe32(data, opt + 36)
+    if !xpe_power2(align) || align < XPE_PAGE || !xpe_power2(disk) || disk < 512 || disk > 65536 || disk > align {
+        xpe_block(mut plan.info, "Unsupported file or section alignment")
+    }
+    if align == 0 || disk == 0 { return "Missing PE alignment" }
+    if plan.info.image_size % align != 0 || plan.header_size % disk != 0 {
+        xpe_block(mut plan.info, "Misaligned image or header dimensions")
+    }
+    let entry_rva = plan.info.entry - plan.info.base
+    let found = false
+    for i in 0..plan.info.sections {
+        let at = table + i * 40
+        let size = xpe32(data, at + 8)
+        let rva = xpe32(data, at + 12)
+        let len = xpe32(data, at + 16)
+        let raw = xpe32(data, at + 20)
+        let attrs = xpe32(data, at + 36)
+        if size == 0 { size = len }
+        if size == 0 { continue }
+        if rva < plan.header_size || rva + size > plan.info.image_size {
+            return "Section $i falls outside the guest image or overlaps its headers"
+        }
+        if len > 0 && (raw < plan.header_size || raw + len > data.len()) {
+            return "Section $i is truncated or overlaps file headers"
+        }
+        if rva % align != 0 || (len > 0 && (raw % disk != 0 || len % disk != 0)) {
+            xpe_block(mut plan.info, "Misaligned PE section")
+        }
+        for old in plan.parts {
+            if rva < old.rva + old.size && old.rva < rva + size { return "Overlapping virtual sections" }
+            if len > 0 && old.len > 0 && raw < old.raw + old.len && old.raw < raw + len {
+                return "Aliased raw section data"
+            }
+        }
+        let flags: u8 = 0
+        if (attrs & 0x40000000) != 0 { flags |= 1 }
+        if (attrs & 0x80000000) != 0 { flags |= 2 }
+        if (attrs & 0x20000000) != 0 { flags |= 4 }
+        if (flags & 6) == 6 { xpe_block(mut plan.info, "Writable executable sections are unsupported") }
+        if (flags & 4) != 0 && entry_rva >= rva && entry_rva < rva + std.num.min(size, len) { found = true }
+        plan.parts.push(XPePart { rva, size, raw, len, flags })
+    }
+    if !found { xpe_block(mut plan.info, "No executable file-backed entry point") }
+    plan.parts.sort_by { a, b => a.rva.cmp(b.rva) }
+    ""
+}
+
+priv fn xpe_plan(data: [u8]) -> Result<XPePlan, str> {
+    if data.len() < 64 || xpe16(data, 0) != 0x5a4d { return .Err("Missing or truncated DOS header") }
+    let nt = xpe32(data, 60)
+    let opt = nt + 24
+    if nt < 64 || opt > data.len() || xpe32(data, nt) != 0x4550 { return .Err("Invalid PE signature or COFF header") }
+    let sections = xpe16(data, nt + 6)
+    let length = xpe16(data, nt + 20)
+    let table = opt + length
+    if sections == 0 || sections > 96 || table > data.len() || length < 96 {
+        return .Err("Invalid section count or truncated optional header")
+    }
+    let magic = xpe16(data, opt)
+    if magic != 0x20b && magic != 0x10b { return .Err("Unrecognized PE optional header") }
+    let width: u64 = if magic == 0x20b { 8 } else { 4 }
+    let fixed: u64 = if width == 8 { 112 } else { 96 }
+    if length < fixed { return .Err("Truncated PE32+ optional header") }
+    let image_size = xpe32(data, opt + 56)
+    let header_size = xpe32(data, opt + 60)
+    let count = xpe32(data, opt + fixed - 4)
+    if table + 40 * sections > header_size || header_size > data.len() || header_size > image_size {
+        return .Err("Invalid header size or truncated section table")
+    }
+    if fixed + count * 8 > length { return .Err("Truncated data directory table") }
+    let dirs = XPeDirectories { offset: opt + fixed, count, width }
+    let base = xpe_word(data, opt + 32 - width, width)
+    let rva = xpe32(data, opt + 16)
+    if base > std.u64.MAX - image_size || base > std.u64.MAX - rva { return .Err("Image address overflow") }
+    let info = XInspection {
+        machine: xpe16(data, nt + 4), subsystem: xpe16(data, opt + 68), base,
+        entry: base + rva, image_size, sections, dlls: [], imports: [], blockers: []
+    }
+    xpe_features(data, opt, dirs, mut info)
+    let plan = XPePlan { info: move info, header_size, parts: [] }
+    let err = xpe_sections(data, opt, table, mut plan)
+    if !err.is_empty() { return .Err(err) }
+    let imports_error = xpe_imports(data, dirs, plan.parts, mut plan.info)
+    if !imports_error.is_empty() { xpe_block(mut plan.info, imports_error) }
+    .Ok(move plan)
+}
+
+/// Parse headers, sections and imports without creating the guest address space.
+/// A malformed import may leave only a partial list. Check blockers before use.
+pub fn xinspect(data: [u8]) -> Result<XInspection, str> {
+    match move xpe_plan(data) {
+        .Err(reason) => .Err(move reason),
+        .Ok(plan) => .Ok(move plan.info)
+    }
+}
+
+/// Copy only file-backed section bytes, then supply zero-filled virtual tails.
+/// Per-page permissions use bit 0 read, bit 1 write and bit 2 execute.
+pub fn xload(data: [u8]) -> Result<XModule, str> {
+    let plan = match move xpe_plan(data) {
+        .Err(reason) => return .Err(move reason),
+        .Ok(plan) => move plan
+    }
+    if !plan.info.blockers.is_empty() { return .Err(plan.info.blockers[0].clone()) }
+    let image = std.bytes.Bytes.with_capacity(plan.info.image_size)
+    image.push_bytes(data[..plan.header_size])
+    let perms: Vec<u8> = Vec.filled(plan.info.image_size / XPE_PAGE, 0)
+    for i in 0..((plan.header_size + XPE_PAGE - 1) / XPE_PAGE) { perms[i] = 1 }
+    for part in plan.parts {
+        let len = std.num.min(part.size, part.len)
+        image.resize(part.rva, 0)
+        if len > 0 { image.push_bytes(data[part.raw..part.raw + len]) }
+        let first = part.rva / XPE_PAGE
+        let end = (part.rva + part.size + XPE_PAGE - 1) / XPE_PAGE
+        for i in first..end { perms[i] = part.flags }
+    }
+    image.resize(plan.info.image_size, 0)
+    .Ok(XModule {
+        base: plan.info.base, entry: plan.info.entry, bytes: image.into_vec(),
+        permissions: move perms, imports: move plan.info.imports
+    })
+}

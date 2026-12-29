@@ -1,0 +1,173 @@
+namespace engine
+
+// AppKit references are only retained across calls when a +new/+alloc or
+// +Create rule applies. All pointer-shaped values stay on the host.
+@repr(transparent)
+@derive(Copy)
+priv struct WObject { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct WRect {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct WSize {
+    w: f64
+    h: f64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct WRegion {
+    x: u64
+    y: u64
+    z: u64
+    w: u64
+    h: u64
+    depth: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct WPoint { x: f64, y: f64 }
+
+@repr(C)
+@derive(Copy)
+priv struct WViewport { x: f64, y: f64, width: f64, height: f64, near: f64, far: f64 }
+
+@repr(C)
+@derive(Copy)
+priv struct WColor { r: f64, g: f64, b: f64, a: f64 }
+
+priv extern service WindowKit {
+    fn is_main_thread() -> i32 = "pthread_main_np"
+    fn push() -> WObject = "objc_autoreleasePoolPush"
+    fn pop(token: WObject) = "objc_autoreleasePoolPop"
+    fn release(obj: WObject) = "objc_release"
+    fn retain(obj: WObject) -> WObject = "objc_retain"
+    fn class_named(name: std.ffi.CStr) -> Option<WObject> = "objc_getClass"
+    @objc("new") fn create(cls: WObject) -> Option<WObject>
+    @objc("alloc") fn alloc(cls: WObject) -> Option<WObject>
+    @objc("stringWithUTF8String:") fn string(cls: WObject, value: std.ffi.CStr) -> Option<WObject>
+
+    @objc("sharedApplication") fn app(cls: WObject) -> Option<WObject>
+    @objc("setActivationPolicy:") fn policy(app: WObject, policy: i64) -> bool
+    @objc("finishLaunching") fn launch(app: WObject)
+    @objc("activate") fn activate(app: WObject)
+    @objc("isActive") fn active(app: WObject) -> bool
+    @objc("isHidden") fn hidden(app: WObject) -> bool
+    @objc("updateWindows") fn update(app: WObject)
+    @objc("mainScreen") fn screen(cls: WObject) -> Option<WObject>
+    @objc("visibleFrame") fn visible_frame(screen: WObject) -> WRect
+    @objc("backingScaleFactor") fn scale(target: WObject) -> f64
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    fn init_window(obj: WObject, move bounds: WRect, style: u64, backing: u64, delayed: bool) -> Option<WObject>
+    @objc("setReleasedWhenClosed:") fn auto_release(window: WObject, enabled: bool)
+    @objc("setTitle:") fn title(window: WObject, text: WObject)
+    @objc("setContentAspectRatio:") fn aspect(window: WObject, move size: WSize)
+    @objc("contentView") fn content(window: WObject) -> Option<WObject>
+    @objc("setLayer:") fn set_layer(view: WObject, layer: WObject)
+    @objc("setWantsLayer:") fn use_layer(view: WObject, enabled: bool)
+    @objc("bounds") fn bounds(view: WObject) -> WRect
+    @objc("center") fn center(window: WObject)
+    @objc("makeKeyAndOrderFront:") fn show(window: WObject, sender: Option<WObject>)
+    @objc("orderBack:") fn show_back(window: WObject, sender: Option<WObject>)
+    @objc("isVisible") fn visible(window: WObject) -> bool
+    @objc("isMiniaturized") fn minimized(window: WObject) -> bool
+    @objc("isKeyWindow") fn key_window(window: WObject) -> bool
+    @objc("close") fn close(window: WObject)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    fn event(app: WObject, mask: u64, until: Option<WObject>, mode: WObject, dequeue: bool) -> Option<WObject>
+    @objc("type") fn event_type(event: WObject) -> u64
+    @objc("window") fn event_window(event: WObject) -> Option<WObject>
+    @objc("setAcceptsMouseMovedEvents:") fn moves(window: WObject, enabled: bool)
+    @objc("locationInWindow") fn location(event: WObject) -> WPoint
+    @objc("mouseLocationOutsideOfEventStream") fn cursor(window: WObject) -> WPoint
+    @objc("convertPoint:fromView:") fn convert(view: WObject, move location: WPoint, from: Option<WObject>) -> WPoint
+    @objc("isFlipped") fn flipped(view: WObject) -> bool
+    @objc("buttonNumber") fn button(event: WObject) -> i64
+    @objc("keyCode") fn code(event: WObject) -> u16
+    @objc("modifierFlags") fn modifiers(event: WObject) -> u64
+    @objc("sendEvent:") fn dispatch(app: WObject, event: WObject)
+    @objc("flush") fn flush(cls: WObject)
+
+    fn device() -> Option<WObject> = "MTLCreateSystemDefaultDevice"
+    @objc("setDevice:") fn set_device(layer: WObject, device: WObject)
+    @objc("setDisplaySyncEnabled:") fn display_sync(layer: WObject, enabled: bool)
+    @objc("setDrawableSize:") fn resize(layer: WObject, move size: WSize)
+    @objc("drawableSize") fn drawable_size(layer: WObject) -> WSize
+    @objc("nextDrawable") fn drawable(layer: WObject) -> Option<WObject>
+    @objc("occlusionState") fn occlusion(window: WObject) -> u64
+    fn selector(name: std.ffi.CStr) -> WObject = "sel_registerName"
+    @objc("initWithTarget:selector:object:") fn invoke(obj: WObject, target: WObject, method: WObject, input: Option<WObject>) -> Option<WObject>
+    @objc("addOperation:") fn enqueue(queue: WObject, operation: WObject)
+    @objc("waitUntilFinished") fn join(operation: WObject)
+    @objc("result") fn result(operation: WObject) -> Option<WObject>
+    @objc("texture") fn destination(drawable: WObject) -> Option<WObject>
+    @objc("newCommandQueue") fn queue(device: WObject) -> Option<WObject>
+    @objc("newLibraryWithSource:options:error:")
+    fn library(device: WObject, source: WObject, options: Option<WObject>, @ptr mut error: [u64]) -> Option<WObject>
+    @objc("newFunctionWithName:") fn function(lib: WObject, name: WObject) -> Option<WObject>
+    @objc("setVertexFunction:") fn vertex(desc: WObject, function: WObject)
+    @objc("setFragmentFunction:") fn fragment(desc: WObject, function: WObject)
+    @objc("colorAttachments") fn attachments(desc: WObject) -> Option<WObject>
+    @objc("objectAtIndexedSubscript:") fn at(array: WObject, index: u64) -> Option<WObject>
+    @objc("count") fn count(objects: WObject) -> u64
+    @objc("addObject:") fn append(objects: WObject, value: WObject)
+    @objc("removeObjectAtIndex:") fn remove(objects: WObject, index: u64)
+    @objc("setPixelFormat:") fn format(obj: WObject, format: u64)
+    @objc("newRenderPipelineStateWithDescriptor:error:")
+    fn pipeline(device: WObject, desc: WObject, @ptr mut error: [u64]) -> Option<WObject>
+    @objc("setWidth:") fn width(desc: WObject, width: u64)
+    @objc("setHeight:") fn height(desc: WObject, height: u64)
+    @objc("setStorageMode:") fn storage(desc: WObject, mode: u64)
+    @objc("setUsage:") fn usage(desc: WObject, usage: u64)
+    @objc("newTextureWithDescriptor:") fn texture(device: WObject, desc: WObject) -> Option<WObject>
+    @objc("setTexture:") fn set_texture(attachment: WObject, texture: WObject)
+    @objc("setClearColor:") fn clear(attachment: WObject, move color: WColor)
+    @objc("setFragmentBytes:length:atIndex:")
+    fn bind_box(encoder: WObject, @ptr box: [u32], length: u64, index: u64)
+    @objc("setViewport:") fn viewport(encoder: WObject, move viewport: WViewport)
+    @objc("setLoadAction:") fn load(attachment: WObject, action: u64)
+    @objc("setStoreAction:") fn store(attachment: WObject, action: u64)
+    @objc("commandBuffer") fn commands(queue: WObject) -> Option<WObject>
+    @objc("renderCommandEncoderWithDescriptor:") fn encode(command: WObject, pass: WObject) -> Option<WObject>
+    @objc("setRenderPipelineState:") fn set_pipeline(encoder: WObject, state: WObject)
+    @objc("setFragmentTexture:atIndex:") fn sample_texture(encoder: WObject, texture: WObject, index: u64)
+    @objc("drawPrimitives:vertexStart:vertexCount:")
+    fn draw(encoder: WObject, primitive: u64, start: u64, count: u64)
+    @objc("endEncoding") fn end_encoding(encoder: WObject)
+    @objc("presentDrawable:") fn present(command: WObject, drawable: WObject)
+    @objc("commit") fn commit(command: WObject)
+    @objc("waitUntilCompleted") fn wait(command: WObject)
+    @objc("status") fn status(command: WObject) -> u64
+    @objc("GPUStartTime") fn gpu_start(command: WObject) -> f64
+    @objc("GPUEndTime") fn gpu_end(command: WObject) -> f64
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    fn upload(texture: WObject, move area: WRegion, level: u64, @ptr data: [u8], stride: u64)
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    fn read(texture: WObject, @ptr mut data: [u8], stride: u64, move area: WRegion, level: u64)
+
+    @objc("supportsDevice:") fn spatial_supported(desc: WObject, device: WObject) -> bool
+    @objc("setColorTextureFormat:") fn spatial_color_format(desc: WObject, format: u64)
+    @objc("setOutputTextureFormat:") fn spatial_output_format(desc: WObject, format: u64)
+    @objc("setInputWidth:") fn spatial_source_width(desc: WObject, width: u64)
+    @objc("setInputHeight:") fn spatial_source_height(desc: WObject, height: u64)
+    @objc("setOutputWidth:") fn spatial_dest_width(desc: WObject, width: u64)
+    @objc("setOutputHeight:") fn spatial_dest_height(desc: WObject, height: u64)
+    @objc("newSpatialScalerWithDevice:") fn spatial_create(desc: WObject, device: WObject) -> Option<WObject>
+    @objc("colorTextureUsage") fn spatial_color_usage(scaler: WObject) -> u64
+    @objc("outputTextureUsage") fn spatial_output_usage(scaler: WObject) -> u64
+    @objc("setInputContentWidth:") fn spatial_content_width(scaler: WObject, width: u64)
+    @objc("setInputContentHeight:") fn spatial_content_height(scaler: WObject, height: u64)
+    @objc("setColorTexture:") fn spatial_source(scaler: WObject, texture: WObject)
+    @objc("setOutputTexture:") fn spatial_target(scaler: WObject, texture: WObject)
+    @objc("encodeToCommandBuffer:") fn spatial_encode(scaler: WObject, command: WObject)
+    @objc("commandQueue") fn command_queue(command: WObject) -> Option<WObject>
+}

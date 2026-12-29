@@ -1,0 +1,158 @@
+namespace engine
+
+@repr(transparent)
+@derive(Copy)
+priv struct XiObject { priv raw: u64 }
+
+priv extern service ControllerKit {
+    fn main_thread() -> i32 = "pthread_main_np"
+    fn push() -> XiObject = "objc_autoreleasePoolPush"
+    fn pop(token: XiObject) = "objc_autoreleasePoolPop"
+    fn class_named(name: std.ffi.CStr) -> Option<XiObject> = "objc_getClass"
+    @objc("controllers") fn controllers(cls: XiObject) -> Option<XiObject>
+    @objc("count") fn count(array: XiObject) -> u64
+    @objc("objectAtIndexedSubscript:") fn item(array: XiObject, index: u64) -> Option<XiObject>
+    @objc("extendedGamepad") fn profile(device: XiObject) -> Option<XiObject>
+    @objc("dpad") fn dpad(profile: XiObject) -> XiObject
+    @objc("up") fn up(dpad: XiObject) -> XiObject
+    @objc("down") fn down(dpad: XiObject) -> XiObject
+    @objc("left") fn left(dpad: XiObject) -> XiObject
+    @objc("right") fn right(dpad: XiObject) -> XiObject
+    @objc("buttonA") fn a(profile: XiObject) -> XiObject
+    @objc("buttonB") fn b(profile: XiObject) -> XiObject
+    @objc("buttonX") fn x(profile: XiObject) -> XiObject
+    @objc("buttonY") fn y(profile: XiObject) -> XiObject
+    @objc("buttonMenu") fn menu(profile: XiObject) -> XiObject
+    @objc("buttonOptions") fn options(profile: XiObject) -> Option<XiObject>
+    @objc("leftThumbstickButton") fn left_click(profile: XiObject) -> Option<XiObject>
+    @objc("rightThumbstickButton") fn right_click(profile: XiObject) -> Option<XiObject>
+    @objc("leftShoulder") fn lb(profile: XiObject) -> XiObject
+    @objc("rightShoulder") fn rb(profile: XiObject) -> XiObject
+    @objc("leftTrigger") fn lt(profile: XiObject) -> XiObject
+    @objc("rightTrigger") fn rt(profile: XiObject) -> XiObject
+    @objc("leftThumbstick") fn left_stick(profile: XiObject) -> XiObject
+    @objc("rightThumbstick") fn right_stick(profile: XiObject) -> XiObject
+    @objc("xAxis") fn x_axis(stick: XiObject) -> XiObject
+    @objc("yAxis") fn y_axis(stick: XiObject) -> XiObject
+    @objc("isPressed") fn pressed(button: XiObject) -> bool
+    @objc("value") fn value(input: XiObject) -> f32
+}
+
+// Normalize once on entry. Signed axes occupy two's-complement 16-bit lanes.
+// Ignore non-finite samples before any float-to-integer conversion.
+priv fn xi_axis(value: f32) -> u32 {
+    if (std.f32.to_bits(value) & 0x7f800000) == 0x7f800000 { return 0 }
+    let bounded = std.num.clamp(value.to_f64(), -1.0, 1.0)
+    if bounded < 0.0 {
+        (65536 - (-bounded * 32768.0 + 0.5).to_u32()) & 0xffff
+    } else {
+        (bounded * 32767.0 + 0.5).to_u32()
+    }
+}
+
+priv fn xi_trigger(value: f32) -> u32 {
+    if (std.f32.to_bits(value) & 0x7f800000) == 0x7f800000 { return 0 }
+    (std.num.clamp(value.to_f64(), 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+priv fn xi_stick(stick: XiObject) -> u32 needs { ControllerKit } {
+    let x = xi_axis(ControllerKit.value(ControllerKit.x_axis(stick)))
+    let y = xi_axis(ControllerKit.value(ControllerKit.y_axis(stick)))
+    x | (y << 16)
+}
+
+@derive(Copy)
+priv struct XiDevice {
+    token: u64
+    profile: XiObject
+}
+
+priv fn xi_read(mut pad: XInput, index: u64, device: XiDevice) needs { ControllerKit } {
+    let p = device.profile
+    let dpad = ControllerKit.dpad(p)
+    let buttons: u32 = 0
+    let supported: u32 = XI_BUTTONS
+    if ControllerKit.pressed(ControllerKit.up(dpad)) { buttons |= 1 }
+    if ControllerKit.pressed(ControllerKit.down(dpad)) { buttons |= 2 }
+    if ControllerKit.pressed(ControllerKit.left(dpad)) { buttons |= 4 }
+    if ControllerKit.pressed(ControllerKit.right(dpad)) { buttons |= 8 }
+    if ControllerKit.pressed(ControllerKit.menu(p)) { buttons |= 0x10 }
+    if ControllerKit.options(p) is .Some(button) {
+        if ControllerKit.pressed(button) { buttons |= 0x20 }
+    } else { supported &= 0xffffffdf }
+    if ControllerKit.left_click(p) is .Some(button) {
+        if ControllerKit.pressed(button) { buttons |= 0x40 }
+    } else { supported &= 0xffffffbf }
+    if ControllerKit.right_click(p) is .Some(button) {
+        if ControllerKit.pressed(button) { buttons |= 0x80 }
+    } else { supported &= 0xffffff7f }
+    if ControllerKit.pressed(ControllerKit.lb(p)) { buttons |= 0x100 }
+    if ControllerKit.pressed(ControllerKit.rb(p)) { buttons |= 0x200 }
+    if ControllerKit.pressed(ControllerKit.a(p)) { buttons |= 0x1000 }
+    if ControllerKit.pressed(ControllerKit.b(p)) { buttons |= 0x2000 }
+    if ControllerKit.pressed(ControllerKit.x(p)) { buttons |= 0x4000 }
+    if ControllerKit.pressed(ControllerKit.y(p)) { buttons |= 0x8000 }
+    buttons |= xi_trigger(ControllerKit.value(ControllerKit.lt(p))) << 16
+    buttons |= xi_trigger(ControllerKit.value(ControllerKit.rt(p))) << 24
+    let frame = XiFrame {
+        buttons, left: xi_stick(ControllerKit.left_stick(p)), right: xi_stick(ControllerKit.right_stick(p))
+    }
+    xi_update(mut pad, index, device.token, frame, supported)
+}
+
+// First keep devices already assigned to a user. Then fill the open slots
+// in discovery order. Profile references expire with this poll's pool.
+priv struct XiRoster {
+    active: [Option<XiDevice>; 4] = [.None, .None, .None, .None]
+    incoming: [Option<XiDevice>; 4] = [.None, .None, .None, .None]
+    count: u64 = 0
+}
+
+priv fn xi_add(mut roster: XiRoster, pad: XInput, device: XiDevice) {
+    for i in 0..4 {
+        if pad.slots[i].token == device.token {
+            roster.active[i] = .Some(device)
+            return
+        }
+    }
+    if roster.count >= 4 { return }
+    for i in 0..roster.count {
+        if roster.incoming[i] is .Some(item) && item.token == device.token { return }
+    }
+    roster.incoming[roster.count] = .Some(device)
+    roster.count += 1
+}
+
+priv fn xi_assign(mut roster: XiRoster) {
+    let next: u64 = 0
+    for i in 0..4 {
+        if roster.active[i].is_none() && next < roster.count {
+            roster.active[i] = roster.incoming[next]
+            next += 1
+        }
+    }
+}
+
+priv fn xi_gamecontrollers(mut pad: XInput) needs { ControllerKit } {
+    if ControllerKit.main_thread() == 0 {
+        xi_disconnect(mut pad)
+        return
+    }
+    let pool = ControllerKit.push()
+    defer ControllerKit.pop(pool)
+    let roster = XiRoster {}
+    if ControllerKit.class_named(c"GCController") is .Some(cls) {
+        if ControllerKit.controllers(cls) is .Some(devices) {
+            for i in 0..std.num.min(ControllerKit.count(devices), 32) {
+                let .Some(device) = ControllerKit.item(devices, i) else { continue }
+                let .Some(profile) = ControllerKit.profile(device) else { continue }
+                xi_add(mut roster, pad, XiDevice { token: device.raw, profile })
+            }
+        }
+    }
+    xi_assign(mut roster)
+    for i in 0..4 {
+        if roster.active[i] is .Some(device) { xi_read(mut pad, i, device) }
+        else { xi_update(mut pad, i, 0, XiFrame {}, 0) }
+    }
+}

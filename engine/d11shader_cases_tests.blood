@@ -1,0 +1,212 @@
+namespace engine
+
+// Assemble small test containers from independent DWORDs. These only test
+// the reader. The Windows fixture files carry the compiler's real digest.
+priv fn d11_case_signature(vertex: bool, input: bool) -> Vec<u8> {
+    let names: Vec<str> = if vertex && input { ["POSITION","COLOR"] }
+        else if !vertex && !input { ["SV_TARGET"] } else { ["SV_POSITION","COLOR"] }
+    let bytes = std.bytes.Bytes.new()
+    let at = 8 + names.len() * 24
+    bytes.push_u32_le(names.len().to_u32())
+    bytes.push_u32_le(8)
+    for i in 0..names.len() {
+        bytes.push_u32_le(at.to_u32())
+        bytes.push_u32_le(0)
+        bytes.push_u32_le(if names[i] == "SV_POSITION" { 1 } else { 0 })
+        bytes.push_u32_le(3)
+        bytes.push_u32_le(i.to_u32())
+        bytes.push_u32_le(if input { 0xf0f } else { 15 })
+        at += names[i].len() + 1
+    }
+    for name in names {
+        bytes.push_str(name)
+        bytes.push_byte(0)
+    }
+    while bytes.len() % 4 != 0 { bytes.push_byte(0) }
+    bytes.into_vec()
+}
+
+priv fn d11_case_shader(vertex: bool, tail: [u64]) -> Vec<u8> {
+    let input = d11_case_signature(vertex, true)
+    let output = d11_case_signature(vertex, false)
+    let prefix: Vec<u64> = if vertex {
+        [
+            0x04000067, 0x001020f2, 0, 1,      // dcl_output_siv o0, position
+            0x03000065, 0x001020f2, 1,         // dcl_output o1
+            0x0300005f, 0x001010f2, 0,         // dcl_input v0
+            0x0300005f, 0x001010f2, 1,         // dcl_input v1
+            0x05000036, 0x001020f2, 0, 0x00101e46, 0
+        ]
+    } else {
+        [0x03000065, 0x001020f2, 0, 0x03001062, 0x001010f2, 1]
+    }
+    let words = 2 + prefix.len() + tail.len() + 1
+    let output_at = 44 + 8 + input.len()
+    let code_at = output_at + 8 + output.len()
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("DXBC")
+    for _ in 0..4 { bytes.push_u32_le(0) }
+    bytes.push_u32_le(1)
+    bytes.push_u32_le((code_at + 8 + 4 * words).to_u32())
+    bytes.push_u32_le(3)
+    bytes.push_u32_le(44)
+    bytes.push_u32_le(output_at.to_u32())
+    bytes.push_u32_le(code_at.to_u32())
+    bytes.push_str("ISGN")
+    bytes.push_u32_le(input.len().to_u32())
+    bytes.push_bytes(input)
+    bytes.push_str("OSGN")
+    bytes.push_u32_le(output.len().to_u32())
+    bytes.push_bytes(output)
+    bytes.push_str("SHEX")
+    bytes.push_u32_le((4 * words).to_u32())
+    bytes.push_u32_le(if vertex { 0x10050 } else { 0x50 })
+    bytes.push_u32_le(words.to_u32())
+    for word in prefix { bytes.push_u32_le(word.to_u32()) }
+    for word in tail { bytes.push_u32_le(word.to_u32()) }
+    bytes.push_u32_le(0x0100003e)
+    bytes.into_vec()
+}
+
+priv fn d11_case_passthrough(vertex: bool) -> Vec<u8> {
+    let dst: u64 = if vertex { 1 } else { 0 }
+    d11_case_shader(vertex, [0x05000036,0x001020f2,dst,0x00101e46,1])
+}
+
+test "DXBC reads SM4 and SM5 containers and links the expected Metal interface" {
+    let vertex = d11_case_passthrough(true)
+    let pixel = d11_case_passthrough(false)
+    let .Ok(vs) = d11_translate(vertex, true) else { assert false
+        return }
+    assert vs.vertex && vs.inputs.len() == 2 && vs.outputs.len() == 2
+    assert vs.inputs[0].name == "POSITION" && vs.inputs[1].name == "COLOR"
+    assert vs.outputs[0].system == 1 && vs.outputs[1].mask == 15
+    assert d11_translate(vertex, false).is_err()
+    assert d11_translate(pixel, true).is_err()
+    let code = d11_u32(pixel, 40)
+    for version in [0x40u32,0x41,0x50] {
+        pixel.put_u32_le(code, if version == 0x50 { 0x58454853 } else { 0x52444853 })
+        pixel.put_u32_le(code + 8, version)
+        let .Ok(ps) = d11_translate(pixel, false) else { assert false
+            return }
+        assert !ps.vertex && ps.outputs[0].name == "SV_TARGET"
+        let .Ok(msl) = d11_link(vs, ps) else { assert false
+            return }
+        assert msl.contains("vertex D11Varyings d11_vertex(")
+        assert msl.contains("fragment float4 d11_fragment(")
+        assert msl.contains("o0 = v1.xyzw;")
+        assert d11_link(ps, vs).is_err()
+        assert d11_link(vs, vs).is_err()
+    }
+}
+
+test "DXBC rejects invalid spans and truncations without reading past the slice" {
+    let good = d11_case_passthrough(true)
+    for i in 0..good.len() {
+        assert d11_translate(good[0..i], true).is_err()
+    }
+    for field in [0u64,20,24,28,32,36,40,48] {
+        let copy = good.clone()
+        copy.put_u32_le(field, 0xffffffff)
+        assert d11_translate(copy, true).is_err()
+    }
+    for offset in [8u32,42,44,45,48,52] {
+        let copy = good.clone()
+        copy.put_u32_le(36, offset)
+        assert d11_translate(copy, true).is_err()
+    }
+    let alias = good.clone()
+    alias.put_u32_le(d11_u32(alias, 36), 0x4e475349)
+    assert d11_translate(alias, true).is_err()
+    let extended = good.clone()
+    extended.put_u32_le(d11_u32(extended, 40), 0x4c495844)
+    assert d11_translate(extended, true).is_err()
+}
+
+test "DXBC checks semantic text type index stage and register uniqueness" {
+    let good = d11_case_passthrough(true)
+    let input = d11_u32(good, 32) + 8
+    let first = input + 8
+    for field in [0u64,4,8,12,16,20] {
+        let bad = good.clone()
+        bad.put_u32_le(first + field, 0xffffffff)
+        assert d11_translate(bad, true).is_err()
+    }
+    let name = input + d11_u32(good, first)
+    let input_text = good.clone()
+    input_text[name] = 112
+    assert d11_translate(input_text, true).is_ok()
+    input_text[name + 8] = 59
+    assert d11_translate(input_text, true).is_err()
+    let duplicate = good.clone()
+    duplicate.put_u32_le(first + 24 + 16, 0)
+    assert d11_translate(duplicate, true).is_err()
+    let swapped = good.clone()
+    swapped.put_u32_le(first + 16, 1)
+    swapped.put_u32_le(first + 24 + 16, 0)
+    let .Ok(vs) = d11_translate(swapped, true) else { assert false
+        return }
+    assert vs.inputs[0].reg == 1 && vs.inputs[1].reg == 0
+    assert vs.msl.contains("v1 = vertices[id].position")
+    assert vs.msl.contains("v0 = vertices[id].color")
+}
+
+test "DXBC checks linkage by register and semantic even if a pixel input is unused" {
+    let vertex = d11_case_passthrough(true)
+    let pixel = d11_case_passthrough(false)
+    pixel.put_u32_le(d11_u32(pixel,32) + 8 + 8 + 16, 17)
+    let .Ok(vs) = d11_translate(vertex, true) else { assert false
+        return }
+    let .Ok(ps) = d11_translate(pixel, false) else { assert false
+        return }
+    assert d11_link(vs, ps).is_err()
+}
+
+test "DXBC honors signature read masks and canonicalizes reversed input order" {
+    let pixel = d11_case_passthrough(false)
+    let color_usage = d11_u32(pixel, 32) + 8 + 8 + 24 + 20
+    pixel.put_u32_le(color_usage, 0x010f)
+    assert d11_translate(pixel, false).is_err()
+    // The signature only permits reading v1.x. Replication needs that lane alone.
+    pixel.put_u32_le(pixel.len() - 12, 0x00101006)
+    assert d11_translate(pixel, false).is_ok()
+    pixel.put_u32_le(color_usage, 15)
+    assert d11_translate(pixel, false).is_err()
+
+    let vertex = d11_case_passthrough(true)
+    let record = d11_u32(vertex, 32) + 16
+    for i in 0..24 {
+        let b = vertex[record + i]
+        vertex[record + i] = vertex[record + i + 24]
+        vertex[record + i + 24] = b
+    }
+    let .Ok(vs) = d11_translate(vertex, true) else {
+        assert false
+        return
+    }
+    assert vs.inputs[0].name == "POSITION" && vs.inputs[0].reg == 0
+    assert vs.inputs[1].name == "COLOR" && vs.inputs[1].reg == 1
+}
+
+test "DXBC uses rasterized position only for the declared pixel system value" {
+    for decl in [0x04001064u64, 0x04002064, 0x04001864, 0x04000864, 0x04000064] {
+        let pixel = d11_case_shader(false, [
+            decl, 0x001010f2, 0, 1,
+            0x05000036, 0x001020f2, 0, 0x00101e46, 0
+        ])
+        let shader = d11_translate(pixel, false)
+        if decl == 0x04001064 || decl == 0x04002064 {
+            let .Ok(ps) = move shader else {
+                assert false
+                return
+            }
+            assert ps.msl.contains("v0 = incoming.position;")
+        } else {
+            assert shader.is_err()
+        }
+    }
+    let wrong_system = d11_case_shader(false, [
+        0x04002064, 0x001010f2, 0, 7, 0x05000036, 0x001020f2, 0, 0x00101e46, 0
+    ])
+    assert d11_translate(wrong_system, false).is_err()
+}

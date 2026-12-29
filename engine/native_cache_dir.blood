@@ -1,0 +1,89 @@
+namespace engine
+
+// Canonicalize the two system aliases used by temp directories on macOS.
+// Walk all other components literally and refuse every link in the walk.
+priv fn nc_paths(base: str) -> Option<Vec<str>> {
+    if !base.starts_with("/") || base.len() > 1023 || base.contains("\n") ||
+        base.contains("\r") || base.contains("\0") { return .None }
+    let paths: Vec<str> = []
+    let path = ""
+    for piece in base.split("/") {
+        if piece.is_empty() { continue }
+        if piece == "." || piece == ".." { return .None }
+        if paths.is_empty() && (piece == "tmp" || piece == "var") {
+            paths.push("/private")
+            path = "/private"
+        }
+        path.push("/")
+        path.push(piece)
+        paths.push(path.clone())
+    }
+    if paths.is_empty() { return .None }
+    .Some(move paths)
+}
+
+// Fs.Stat lacks an owner field. Ask macOS stat for numeric owners once for
+// the whole existing prefix, before creating anything. No shell is involved.
+priv fn nc_stat_args(paths: [str]) -> Vec<str> {
+    let args: Vec<str> = ["-f", "%u"]
+    for path in paths { args.push(path.clone()) }
+    move args
+}
+
+priv fn nc_owner_rows(owners: str, count: u64, leaf: bool, uid: str) -> bool {
+    let rows = owners.lines()
+    if rows.len() != count { return false }
+    for i in 0..rows.len() {
+        if rows[i] == uid { continue }
+        if rows[i] != "0" || (leaf && i + 1 == rows.len()) { return false }
+    }
+    true
+}
+
+priv fn nc_owned(owners: str, count: u64, leaf: bool) -> bool {
+    let .Some(uid) = std.os.current_euid() else { return false }
+    nc_owner_rows(owners, count, leaf, "$uid")
+}
+
+priv fn nc_dir_mode(info: std.sys.Stat, leaf: bool) -> bool {
+    if info.kind != .Dir { return false }
+    if leaf { return (info.mode & 0o777) == 0o700 }
+    // Sticky system temporary directories prevent unrelated users from
+    // renaming an existing child. Its ownership is always checked as well.
+    (info.mode & 0o022) == 0 || (info.mode & 0o1000) != 0
+}
+
+priv struct NcRoot {
+    folder: str
+    tools: NcTools
+}
+
+priv fn nc_prepare(base: str) -> Result<NcRoot, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(paths) = nc_paths(base) else {
+        return .Err("Use an absolute cache path without dot segments or line breaks.")
+    }
+    let existing: u64 = 0
+    for i in 0..paths.len() {
+        if !std.sys.Fs.exists(paths[i])? { break }
+        if !nc_dir_mode(std.sys.Fs.lstat(paths[i])?, i + 1 == paths.len()) {
+            return .Err("Use a private cache directory with mode 0700 under trusted, non-symlink parents.")
+        }
+        existing += 1
+    }
+    let .Some(tools) = nc_selected(paths[0..existing], existing == paths.len())? else {
+        return .Err("Cache path has an untrusted owner.")
+    }
+    for i in existing..paths.len() {
+        std.sys.Fs.create_dir_mode(paths[i], 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                // Another process may have created the root concurrently.
+                if !nc_dir_mode(std.sys.Fs.lstat(paths[i])?, true) ||
+                    !nc_owned(nc_probe("/usr/bin/stat", nc_stat_args(paths[i..i+1]))?, 1, true) {
+                    return .Err("Concurrent cache creation found an untrusted directory.")
+                }
+            }
+            _ => ?
+        }
+    }
+    .Ok(NcRoot { folder: paths[paths.len() - 1].clone(), tools: move tools })
+}

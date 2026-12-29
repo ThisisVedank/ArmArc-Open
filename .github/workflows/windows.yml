@@ -1,0 +1,37 @@
+name: Windows console oracle
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  oracle:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: winfixtures
+      - name: Compare native Windows status and stdout bytes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $count = 0
+          foreach ($row in Get-Content winfixtures/cases.tsv) {
+            $file, $expected, $hex = $row -split "`t"
+            if ($file -notin @('hello.exe','mutable.exe','split.exe','high_regs.exe','cross_page.exe','scene.exe')) { continue }
+            $psi = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path "winfixtures/$file").Path)
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $child = [System.Diagnostics.Process]::Start($psi)
+            if (!$child.WaitForExit(5000)) { $child.Kill(); throw "Timeout $file" }
+            $raw = [System.IO.MemoryStream]::new()
+            $child.StandardOutput.BaseStream.CopyTo($raw)
+            $actual = [Convert]::ToHexString($raw.ToArray()).ToLowerInvariant()
+            if ($hex -eq '-') { $hex = '' }
+            if ($child.ExitCode -ne [int]$expected -or $actual -ne $hex) {
+              throw "$file returned $($child.ExitCode) and $actual"
+            }
+            Write-Output "PASS $file exit=$expected hex=$actual"
+            $count++
+          }
+          if ($count -ne 6) { throw "Expected 6 valid programs, found $count" }

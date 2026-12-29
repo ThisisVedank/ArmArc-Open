@@ -1,0 +1,10 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+  ExitProcess
+  GetCommandLineA
+  GetStdHandle
+  Sleep
+  WriteFile
+
+  QueryPerformanceCounter
+  QueryPerformanceFrequency

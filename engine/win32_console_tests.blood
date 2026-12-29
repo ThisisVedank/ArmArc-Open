@@ -1,0 +1,105 @@
+namespace engine
+
+priv fn wt_read(mut f: WinFixture, name: str, limit: u64) -> Result<u64,str> {
+    f.regs[1] = WIN_STDIN
+    f.regs[2] = WT_BASE + 0x2000
+    f.regs[8] = limit
+    f.regs[9] = WT_BASE + 0x2ff0
+    win_invoke(mut f, "kernel32.dll", name)
+}
+
+priv fn wt_input(mut f: WinFixture, input: [u8], eof: bool) -> Result<u64,str> {
+    win_console_resume(mut f.state, mut f.regs, mut f.bytes, f.perms, input, eof)
+}
+
+test "win32 ReadFile consumes one line per call, including split CRLF and EOF" {
+    let f = win_fixture()?
+    f.regs[1] = 0xfffffffffffffff6
+    assert win_invoke(mut f, "kernel32.dll", "GetStdHandle") == .Ok(0)
+    assert f.regs[0] == WIN_STDIN
+    assert wt_read(mut f, "ReadFile", 4) == .Ok(7)
+    assert f.state.console_kind == 1
+    assert wt_input(mut f, "12", false) == .Ok(7)
+    assert wt_input(mut f, "3\nA\r\nB", true) == .Ok(0)
+    assert f.state.console_kind == 0 && f.regs[0] == 1
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 4
+    assert std.bytes.load_u32_le(f.bytes, 0x2000) == 0x0d333231
+    assert wt_read(mut f, "ReadFile", 8) == .Ok(0)
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 1 && f.bytes[0x2000] == 10
+    assert wt_read(mut f, "ReadFile", 8) == .Ok(0)
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 3
+    assert f.bytes[0x2000] == 65 && f.bytes[0x2001] == 13 && f.bytes[0x2002] == 10
+    assert wt_read(mut f, "ReadFile", 8) == .Ok(0)
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 1 && f.bytes[0x2000] == 66
+    assert wt_read(mut f, "ReadFile", 8) == .Ok(0)
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 0 && f.regs[0] == 1
+    assert wt_read(mut f, "ReadFile", 8).is_err()
+}
+
+test "win32 ReadConsoleInputW delivers arrows and key releases in 20-byte records" {
+    let f = win_fixture()?
+    f.regs[4] = WT_RETURN - 16
+    assert wt_read(mut f, "ReadConsoleInputW", 1) == .Ok(7)
+    assert f.state.console_kind == 2
+    assert wt_input(mut f, [27,91,68,27,91,65,27,91,67,27,91,66,115], true) == .Ok(0)
+    for vk in [37u16, 38, 39, 40, 83] {
+        for down in [1u32,0] {
+            assert f.regs[0] == 1 && f.state.console_kind == 0
+            assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 1
+            assert std.bytes.load_u32_le(f.bytes, 0x2000) == 1
+            assert std.bytes.load_u32_le(f.bytes, 0x2004) == down
+            assert std.bytes.load_u16_le(f.bytes, 0x2008) == 1
+            assert std.bytes.load_u16_le(f.bytes, 0x200a) == vk
+            assert std.bytes.load_u16_le(f.bytes, 0x200e) == if vk == 83 { 115 } else { 0 }
+            assert std.bytes.load_u32_le(f.bytes, 0x2010) == if vk == 83 { 0 } else { 256 }
+            assert wt_read(mut f, "ReadConsoleInputW", 1) == .Ok(0)
+        }
+    }
+    assert f.regs[0] == 0 && f.state.last_error == 38
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 0
+}
+
+test "win32 ReadConsoleInputW writes multiple records with UTF-16 values" {
+    let f = win_fixture()?
+    assert wt_read(mut f, "ReadConsoleInputW", 10) == .Ok(7)
+    assert wt_input(mut f, "A🪐\n", false) == .Ok(0)
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 8
+    assert std.bytes.load_u16_le(f.bytes, 0x200e) == 65
+    assert std.bytes.load_u32_le(f.bytes, 0x2010) == 16
+    assert std.bytes.load_u16_le(f.bytes, 0x200e + 40) == 0xd83e
+    assert std.bytes.load_u16_le(f.bytes, 0x200e + 80) == 0xde90
+    assert std.bytes.load_u16_le(f.bytes, 0x200e + 120) == 13
+}
+
+test "win32 console reads validate output and count before consuming host input" {
+    let f = win_fixture()?
+    assert wt_input(mut f, "x", false).is_err()
+    assert wt_read(mut f, "ReadFile", 0) == .Ok(0)
+    assert wt_read(mut f, "ReadConsoleInputW", 0).is_err()
+    assert wt_read(mut f, "ReadFile", 1048577).is_err()
+    assert wt_read(mut f, "ReadConsoleInputW", 4097).is_err()
+    win_test_arg(mut f, 4, 42)
+    assert wt_read(mut f, "ReadFile", 8).is_err()
+    win_test_arg(mut f, 4, 0)
+    f.perms[3] = 1
+    assert wt_read(mut f, "ReadFile", 4097).is_err()
+    assert wt_read(mut f, "ReadConsoleInputW", 205).is_err()
+    f.perms[3] = 3
+    assert wt_read(mut f, "ReadFile", 8) == .Ok(7)
+    f.perms[2] = 1
+    assert wt_input(mut f, "x\n", false).is_err()
+    assert std.bytes.load_u32_le(f.bytes, 0x2000) == 0
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 0
+    assert f.state.console.pos == 0
+}
+
+test "win32 console preserves incomplete UTF-8 across reads, including replacement text" {
+    let f = win_fixture()?
+    assert wt_read(mut f, "ReadConsoleInputW", 8) == .Ok(7)
+    assert wt_input(mut f, [0xef], false) == .Ok(7)
+    assert wt_input(mut f, [0xbf,0xbd,0x80,0xc3,0xa9], true) == .Ok(0)
+    assert std.bytes.load_u32_le(f.bytes, 0x2ff0) == 6
+    assert std.bytes.load_u16_le(f.bytes, 0x200e) == 0xfffd
+    assert std.bytes.load_u16_le(f.bytes, 0x200e + 40) == 0xfffd
+    assert std.bytes.load_u16_le(f.bytes, 0x200e + 80) == 0x00e9
+}

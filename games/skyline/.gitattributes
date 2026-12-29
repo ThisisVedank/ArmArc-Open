@@ -1,0 +1,3 @@
+*.exe binary
+*.txt text eol=lf
+*.tsv text eol=lf

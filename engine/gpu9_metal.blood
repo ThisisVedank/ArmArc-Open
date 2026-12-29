@@ -1,0 +1,238 @@
+namespace engine
+
+// Release objects returned by new/Create or objc_retain. Other handles
+// are borrowed from the owning object or current autorelease pool.
+@repr(transparent)
+@derive(Copy)
+priv struct Gpu9Handle { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct Gpu9Clear {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Gpu9Area {
+    x: u64
+    y: u64
+    z: u64
+    width: u64
+    height: u64
+    depth: u64
+}
+
+// MTLOrigin and MTLSize are both three native unsigned integers.
+@repr(C)
+@derive(Copy)
+priv struct Gpu9Triple {
+    x: u64
+    y: u64
+    z: u64
+}
+
+pub extern service GpuKit {
+    fn push_pool() -> Gpu9Handle = "objc_autoreleasePoolPush"
+    fn pop_pool(pool: Gpu9Handle) = "objc_autoreleasePoolPop"
+    fn release(obj: Gpu9Handle) = "objc_release"
+    fn retain(obj: Gpu9Handle) -> Gpu9Handle = "objc_retain"
+    fn default_device() -> Option<Gpu9Handle> = "MTLCreateSystemDefaultDevice"
+    fn class_named(name: std.ffi.CStr) -> Option<Gpu9Handle> = "objc_getClass"
+    @objc("new") fn create(cls: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("stringWithUTF8String:") fn string(cls: Gpu9Handle, text: std.ffi.CStr) -> Option<Gpu9Handle>
+    @objc("UTF8String") fn utf8(obj: Gpu9Handle) -> Option<std.ffi.CStr>
+    @objc("device") fn device(obj: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("newCommandQueue") fn queue(device: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("newBufferWithLength:options:")
+    fn buffer(device: Gpu9Handle, length: u64, options: u64) -> Option<Gpu9Handle>
+    @objc("contents") fn contents(buffer: Gpu9Handle) -> Option<std.ffi.MutPtr<u8>>
+    fn copy(dest: std.ffi.MutPtr<u8>, @ptr source: [u8], length: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn download(@ptr mut dest: [u8], src: std.ffi.MutPtr<u8>, length: u64) -> std.ffi.MutPtr<u8> = "memmove"
+    @objc("error") fn error(command: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("setVertexBuffer:offset:atIndex:")
+    fn set_vertices(encoder: Gpu9Handle, buffer: Gpu9Handle, offset: u64, index: u64)
+    @objc("newLibraryWithSource:options:error:")
+    fn library(device: Gpu9Handle, source: Gpu9Handle, options: Option<Gpu9Handle>, @ptr mut error: [u64]) -> Option<Gpu9Handle>
+    @objc("localizedDescription") fn describe(error: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("newFunctionWithName:") fn function(lib: Gpu9Handle, name: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("setVertexFunction:") fn set_vs(desc: Gpu9Handle, function: Gpu9Handle)
+    @objc("setFragmentFunction:") fn set_ps(desc: Gpu9Handle, function: Gpu9Handle)
+    @objc("colorAttachments") fn attachments(desc: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("objectAtIndexedSubscript:") fn at(array: Gpu9Handle, index: u64) -> Option<Gpu9Handle>
+    @objc("setPixelFormat:") fn format(desc: Gpu9Handle, format: u64)
+    @objc("newRenderPipelineStateWithDescriptor:error:")
+    fn pipeline(device: Gpu9Handle, desc: Gpu9Handle, @ptr mut error: [u64]) -> Option<Gpu9Handle>
+    @objc("setWidth:") fn width(desc: Gpu9Handle, width: u64)
+    @objc("setHeight:") fn height(desc: Gpu9Handle, height: u64)
+    @objc("setStorageMode:") fn storage(desc: Gpu9Handle, mode: u64)
+    @objc("setUsage:") fn usage(desc: Gpu9Handle, flags: u64)
+    @objc("newTextureWithDescriptor:") fn texture(device: Gpu9Handle, desc: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("setTexture:") fn set_texture(attachment: Gpu9Handle, texture: Gpu9Handle)
+    @objc("setLoadAction:") fn load(attachment: Gpu9Handle, action: u64)
+    @objc("setStoreAction:") fn store(attachment: Gpu9Handle, action: u64)
+    @objc("setClearColor:") fn clear(attachment: Gpu9Handle, move color: Gpu9Clear)
+    @objc("commandBuffer") fn command_buffer(queue: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("renderCommandEncoderWithDescriptor:") fn render(command: Gpu9Handle, pass: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("setRenderPipelineState:") fn set_pipeline(encoder: Gpu9Handle, state: Gpu9Handle)
+    @objc("setCullMode:") fn cull(encoder: Gpu9Handle, mode: u64)
+    @objc("setFrontFacingWinding:") fn winding(encoder: Gpu9Handle, winding: u64)
+    @objc("setWriteMask:") fn write_mask(attachment: Gpu9Handle, mask: u64)
+    @objc("setBlendingEnabled:") fn blend(attachment: Gpu9Handle, enabled: bool)
+    @objc("setSourceRGBBlendFactor:") fn source_rgb(attachment: Gpu9Handle, factor: u64)
+    @objc("setDestinationRGBBlendFactor:") fn destination_rgb(attachment: Gpu9Handle, factor: u64)
+    @objc("setMinFilter:") fn min_filter(desc: Gpu9Handle, filter: u64)
+    @objc("setMagFilter:") fn mag_filter(desc: Gpu9Handle, filter: u64)
+    @objc("setSAddressMode:") fn address_u(desc: Gpu9Handle, mode: u64)
+    @objc("setTAddressMode:") fn address_v(desc: Gpu9Handle, mode: u64)
+    @objc("newSamplerStateWithDescriptor:") fn sampler(device: Gpu9Handle, desc: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    fn upload(texture: Gpu9Handle, move area: Gpu9Area, level: u64, @ptr bytes: [u8], stride: u64)
+    @objc("setFragmentTexture:atIndex:") fn bind_texture(encoder: Gpu9Handle, texture: Gpu9Handle, index: u64)
+    @objc("setFragmentSamplerState:atIndex:") fn bind_sampler(encoder: Gpu9Handle, sampler: Gpu9Handle, index: u64)
+    @objc("setFragmentBytes:length:atIndex:")
+    fn set_ps_bytes(encoder: Gpu9Handle, @ptr data: [u32], length: u64, index: u64)
+    @objc("setVertexBytes:length:atIndex:")
+    fn set_vs_bytes(encoder: Gpu9Handle, @ptr data: [u32], length: u64, index: u64)
+    @objc("drawPrimitives:vertexStart:vertexCount:")
+    fn draw(encoder: Gpu9Handle, primitive: u64, start: u64, count: u64)
+    @objc("blitCommandEncoder") fn blit(command: Gpu9Handle) -> Option<Gpu9Handle>
+    @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:")
+    fn stage(encoder: Gpu9Handle, texture: Gpu9Handle, slice: u64, level: u64, move origin: Gpu9Triple,
+        move size: Gpu9Triple, dst: Gpu9Handle, offset: u64, row: u64, image: u64)
+    @objc("endEncoding") fn end_encoding(encoder: Gpu9Handle)
+    @objc("commit") fn commit(command: Gpu9Handle)
+    @objc("waitUntilCompleted") fn wait(command: Gpu9Handle)
+    @objc("status") fn status(command: Gpu9Handle) -> u64
+    @objc("GPUStartTime") fn gpu_start(command: Gpu9Handle) -> f64
+    @objc("GPUEndTime") fn gpu_end(command: Gpu9Handle) -> f64
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    fn read(texture: Gpu9Handle, @ptr mut data: [u8], stride: u64, move area: Gpu9Area, level: u64)
+}
+
+priv const GPU9_BGRA8_UNORM: u64 = 80
+priv const GPU9_RENDER_TARGET: u64 = 4
+priv const GPU9_SHADER_READ: u64 = 1
+priv const GPU9_SHARED: u64 = 0
+priv const GPU9_CLEAR: u64 = 2
+priv const GPU9_STORE: u64 = 1
+priv const GPU9_TRIANGLES: u64 = 3
+priv const GPU9_COMPLETED: u64 = 4
+
+@derive(Show)
+priv struct Gpu9Error { step: str }
+
+priv fn gpu9_require(obj: Option<Gpu9Handle>, step: str) -> Gpu9Handle fails { Gpu9Error } {
+    let .Some(value) = obj else { fail Gpu9Error { step: step.clone() } }
+    value
+}
+
+priv fn gpu9_new(name: std.ffi.CStr) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let cls = gpu9_require(GpuKit.class_named(name), "descriptor class")?
+    gpu9_require(GpuKit.create(cls), "descriptor")?
+}
+
+priv fn gpu9_string(text: std.ffi.CStr) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let cls = gpu9_require(GpuKit.class_named(c"NSString"), "NSString")?
+    gpu9_require(GpuKit.string(cls, text), "NSString stringWithUTF8String")?
+}
+
+priv fn gpu9_text(obj: Gpu9Handle) -> str needs { GpuKit } {
+    let .Some(chars) = GpuKit.utf8(obj) else { return "unknown" }
+    chars.to_str() ?? "unknown"
+}
+
+priv fn gpu9_checked(result: Option<Gpu9Handle>, error: u64, step: str) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    if result is .Some(obj) { return obj }
+    if error != 0 {
+        if GpuKit.describe(Gpu9Handle { raw: error }) is .Some(desc) {
+            fail Gpu9Error { step: "$step: ${gpu9_text(desc)}" }
+        }
+    }
+    fail Gpu9Error { step: step.clone() }
+}
+
+priv fn gpu9_color0(desc: Gpu9Handle) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let slots = gpu9_require(GpuKit.attachments(desc), "color attachments")?
+    gpu9_require(GpuKit.at(slots, 0), "color attachment 0")?
+}
+
+// A 20-byte D3D vertex has no 16-byte alignment guarantee. Reading five
+// words avoids a host-side repack and a padded float4 in the buffer ABI.
+priv fn gpu9_shader() -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let source = r#"#include <metal_stdlib>
+using namespace metal;
+struct Interpolators {
+    float4 clip [[position]];
+    float3 diffuse;
+};
+vertex Interpolators gpu9_vs(
+    uint i [[vertex_id]],
+    const device uint *words [[buffer(0)]],
+    constant uint2 &size [[buffer(1)]]) {
+    const device uint *v = words + 5 * i;
+    float2 xy = as_type<float2>(uint2(v[0],v[1]));
+    // D3D9 samples at integer centers. Metal samples at half-integers.
+    float2 ndc = ((xy + 0.5f) * float2(2,-2)) / float2(size) + float2(-1,1);
+    float w = 1.0f / as_type<float>(v[3]);
+    uint c = v[4];
+    float3 rgb = float3((c >> 16) & 255, (c >> 8) & 255, c & 255) / 255.0f;
+    return { float4(ndc,as_type<float>(v[2]),1.0f) * w, rgb };
+}
+fragment float4 gpu9_ps(Interpolators in [[stage_in]]) {
+    return float4(in.diffuse,1.0f);
+}"#
+    gpu9_source(source)?
+}
+
+priv fn gpu9_source(source: str) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    provide { std.mem.Arena } {
+        let chars = std.ffi.CStr.from_str(source) catch {
+            std.Malformed { .. } => fail Gpu9Error { step: "invalid shader source" }
+        }
+        gpu9_string(chars)?
+    }
+}
+
+priv fn gpu9_pipeline(device: Gpu9Handle) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let library = gpu9_library(device, gpu9_shader()?)?
+    defer GpuKit.release(library)
+    gpu9_program(device, library, c"gpu9_vs", c"gpu9_ps", .None)?
+}
+
+priv fn gpu9_library(device: Gpu9Handle, source: Gpu9Handle) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let error = [0u64]
+    let result = GpuKit.library(device, source, .None, mut error)
+    gpu9_checked(result, error[0], "Metal shader compilation")?
+}
+
+priv fn gpu9_program(device: Gpu9Handle, library: Gpu9Handle, vertex: std.ffi.CStr, fragment: std.ffi.CStr, blend: Option<u64>) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let vs = gpu9_require(GpuKit.function(library, gpu9_string(vertex)?), "vertex function")?
+    defer GpuKit.release(vs)
+    let ps = gpu9_require(GpuKit.function(library, gpu9_string(fragment)?), "fragment function")?
+    defer GpuKit.release(ps)
+    let desc = gpu9_new(c"MTLRenderPipelineDescriptor")?
+    defer GpuKit.release(desc)
+    GpuKit.set_vs(desc, vs)
+    GpuKit.set_ps(desc, ps)
+    let attachment = gpu9_color0(desc)?
+    GpuKit.format(attachment, GPU9_BGRA8_UNORM)
+    if blend is .Some(mode) { gpu9_blend(attachment, mode) }
+    let error = [0u64]
+    let state = GpuKit.pipeline(device, desc, mut error)
+    gpu9_checked(state, error[0], "Metal pipeline")?
+}
+
+priv fn gpu9_target(device: Gpu9Handle, width: u64, height: u64) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let desc = gpu9_new(c"MTLTextureDescriptor")?
+    defer GpuKit.release(desc)
+    GpuKit.width(desc, width)
+    GpuKit.height(desc, height)
+    GpuKit.storage(desc, GPU9_SHARED)
+    GpuKit.usage(desc, GPU9_RENDER_TARGET | GPU9_SHADER_READ)
+    GpuKit.format(desc, GPU9_BGRA8_UNORM)
+    gpu9_require(GpuKit.texture(device, desc), "new BGRA8 render target")?
+}

@@ -1,0 +1,86 @@
+namespace verify
+
+@derive(Copy)
+priv struct Timing {
+    run: u64
+    instructions: u64
+    events: u64
+    assembly: u64
+}
+
+priv fn timing(line: str, frames: u64) -> Option<Timing> {
+    let values = Map.new<str, u64>()
+    let hit = false
+    for token in std.text.split_whitespace(line) {
+        if token == "cache=hit" && !hit {
+            hit = true
+            continue
+        }
+        let kv = token.split("=")
+        if kv.len() != 2 || kv[0] == "cache" || kv[0].is_empty() || values.contains(kv[0]) { return .None }
+        let candidate: Option<u64> = try std.num.parse_u64(kv[1])
+        let .Some(count) = candidate else { return .None }
+        values.insert(kv[0].clone(), count)
+    }
+    if !hit || values.lookup("frames") != .Some(frames) || values.lookup("guest_status") != .Some(0) ||
+        values.lookup("stdout_bytes") != .Some(0) || values.lookup("sleep_ns") != .Some(0) ||
+        values.lookup("width") != .Some(800) || values.lookup("height") != .Some(800) { return .None }
+    let t = Timing {
+        run: values.lookup("run_ns") ?? 0,
+        instructions: values.lookup("instructions") ?? 0,
+        events: values.lookup("host_events") ?? 0,
+        assembly: values.lookup("asm_bytes") ?? 0
+    }
+    if t.run == 0 || t.run > 90000000000 || t.instructions == 0 || t.events == 0 || t.assembly == 0 { return .None }
+    .Some(t)
+}
+
+priv fn load_time(file: str, frames: u64) -> Option<Timing> needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(file, 8192) else { return .None }
+    timing(std.text.from_utf8_lossy(raw.view_of()), frames)
+}
+
+priv fn median(mut values: Vec<u64>) -> u64 {
+    values.sort()
+    let last = values.len() - 1
+    (values[last / 2] + values[(last + 1) / 2]) / 2
+}
+
+priv fn factor(off: u64, on: u64) -> str {
+    // Timing records are bounded by the 90-second timeout.
+    let ratio = (off * 1000 + on / 2) / on
+    let fraction = std.text.show(1000 + ratio % 1000)
+    "${ratio / 1000}.${fraction[1..]}"
+}
+
+priv fn compare(frames: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let off: Vec<u64> = []
+    let on: Vec<u64> = []
+    let wins: u64 = 0
+    let output = "pair\toff_ns\ton_ns\n"
+    let .Some(a0) = load_time("0/run1.stats", frames) else { return 2 }
+    let .Some(b0) = load_time("1/run1.stats", frames) else { return 2 }
+    if a0.assembly == b0.assembly {
+        std.sys.Stdio.eprintln("Expected different emitted assembly sizes with optimization enabled.")
+        return 3
+    }
+    for i in 1..21 {
+        let .Some(a) = load_time("0/run$i.stats", frames) else { return 2 }
+        let .Some(b) = load_time("1/run$i.stats", frames) else { return 2 }
+        if a.instructions != a0.instructions || b.instructions != a0.instructions ||
+            a.events != a0.events || b.events != a0.events || a.assembly != a0.assembly || b.assembly != b0.assembly {
+            std.sys.Stdio.eprintln("Discarding measurements. Guest work or generated code size changed in pair $i.")
+            return 4
+        }
+        off.push(a.run)
+        on.push(b.run)
+        if b.run < a.run { wins += 1 }
+        output.push("$i\t${a.run}\t${b.run}\n")
+    }
+    let baseline = median(mut off)
+    let optimized = median(mut on)
+    output.push("instructions=${a0.instructions} host_events=${a0.events} frames=$frames optimized_wins=$wins/20\n")
+    output.push("median_off_ns=$baseline median_on_ns=$optimized speedup=${factor(baseline, optimized)}x\n")
+    std.sys.Stdio.write_out(output) catch { std.sys.IoError { .. } => return 5 }
+    0
+}

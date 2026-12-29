@@ -1,0 +1,122 @@
+namespace engine
+
+priv fn d11_clear(mut s: D11State, mut regs: [u64], m: [u8], p: [u8]) -> Result<u64, str> {
+    if !d11_is(s, regs[2], D11_RTV) { return .Err("D3D11 ClearRenderTargetView needs a live render-target view") }
+    let .Some(at) = d11_span(s, m, p, regs[8], 16, 1) else {
+        return .Err("D3D11 cannot read the clear color")
+    }
+    for i in 0..4 {
+        if d11_uint(m, at + 4 * i) & 0x7f800000 == 0x7f800000 {
+            return .Err("D3D11 clear colors must be finite")
+        }
+    }
+    s.clear.clear()
+    for i in 0..4 {
+        let value = std.f32.from_bits(std.bytes.load_u32_le(m, at + 4 * i))
+        s.clear.push(if value <= 0.0 { 0.0 } else if value >= 1.0 { 1.0 } else { value })
+    }
+    s.cleared = true
+    s.vertices.clear()
+    s.batches.clear()
+    s.programs.clear()
+    s.stride = 32
+    d11_reset_image(mut s)
+    d11_result(mut regs, 0)
+}
+
+priv fn d11_output(mut s: D11State, mut regs: [u64], m: [u8], p: [u8]) -> Result<u64, str> {
+    let count = regs[2] & D11_MASK
+    if count > 1 || regs[9] != 0 {
+        return .Err("D3D11 OMSetRenderTargets supports one target without depth or stencil")
+    }
+    if count == 0 {
+        s.target = false
+    } else {
+        let .Some(at) = d11_span(s, m, p, regs[8], 8, 1) else {
+            return .Err("D3D11 cannot read the render-target array")
+        }
+        let view = d11_u64(m, at)
+        if view != 0 && !d11_is(s, view, D11_RTV) { return .Err("D3D11 requires a live render-target view") }
+        s.target = view != 0
+    }
+    d11_result(mut regs, 0)
+}
+
+priv fn d11_viewport(mut s: D11State, mut regs: [u64], m: [u8], p: [u8]) -> Result<u64, str> {
+    let count = regs[2] & D11_MASK
+    if count == 0 {
+        s.viewport = false
+        return d11_result(mut regs, 0)
+    }
+    let .Some(at) = d11_span(s, m, p, regs[8], 24, 1) else { return .Err("D3D11 cannot read the viewport") }
+    if count != 1 || (d11_u64(m, at) & 0x7fffffff7fffffff) != 0 ||
+       std.bytes.load_u32_le(m, at + 8) != s.width.to_f32().to_bits() ||
+       std.bytes.load_u32_le(m, at + 12) != s.height.to_f32().to_bits() ||
+       (d11_uint(m, at + 16) & 0x7fffffff) != 0 || d11_uint(m, at + 20) != 0x3f800000 {
+        return .Err("D3D11 requires a single full-target viewport with depth range 0..1")
+    }
+    s.viewport = true
+    d11_result(mut regs, 0)
+}
+
+priv fn d11_bind(mut s: D11State, slot: u64, mut regs: [u64]) -> Result<u64, str> {
+    let kind = match slot { 9 => D11_PS, 11 => D11_VS, _ => D11_LAYOUT }
+    if slot != 17 && (regs[8] != 0 || regs[9] & D11_MASK != 0) {
+        return .Err("D3D11 class instances are unsupported")
+    }
+    let id = if regs[2] == 0 { 0u64 } else {
+        let .Some(obj) = d11_id(s, regs[2]) else { return .Err("Invalid or released D3D11 shader or input layout") }
+        if d11_kind(obj) != kind { return .Err("D3D11 object type does not match the requested pipeline stage") }
+        obj
+    }
+    if slot == 17 { s.layout = id }
+    if slot == 9 && s.ps != id {
+        s.ps = id
+        s.linked = ""
+    }
+    if slot == 11 && s.vs != id {
+        s.vs = id
+        s.linked = ""
+    }
+    d11_result(mut regs, 0)
+}
+
+priv fn d11_reset(mut s: D11State) {
+    // ClearState resets bindings. It never erases completed draw calls or
+    // the staging copy, both of which have independent lifetimes.
+    s.vb = 0
+    s.layout = 0
+    s.vs = 0
+    s.ps = 0
+    s.srv = false
+    s.sampler = 0
+    s.linked = ""
+    s.viewport = false
+    s.triangles = false
+    s.target = false
+}
+
+priv fn d11_context(mut s: D11State, slot: u64, mut regs: [u64], mut m: [u8], p: [u8], sp: u64) -> Result<u64, str> {
+    match slot {
+        8 | 10 | 73 | 75 => d11_sample_slot(mut s, slot, mut regs, mut m, p),
+        9 | 11 | 17 => d11_bind(mut s, slot, mut regs),
+        13 => d11_draw(mut s, mut regs),
+        14 | 15 | 47 => d11_transfer(mut s, slot, mut regs, mut m, p, sp),
+        18 => d11_vertex_bind(mut s, mut regs, m, p, sp),
+        24 => { // IASetPrimitiveTopology
+            let topology = regs[2] & D11_MASK
+            if topology != 4 && topology != 0 { return .Err("D3D11 supports triangle lists only") }
+            s.triangles = topology == 4
+            d11_result(mut regs, 0)
+        },
+        33 => d11_output(mut s, mut regs, m, p),
+        44 => d11_viewport(mut s, mut regs, m, p),
+        50 => d11_clear(mut s, mut regs, m, p),
+        110 => {
+            d11_reset(mut s)
+            d11_result(mut regs, 0)
+        },
+        112 | 113 => d11_result(mut regs, 0), // IMMEDIATE context, no flags
+        _ => .Err("Unsupported ID3D11DeviceContext method slot $slot")
+    }
+}

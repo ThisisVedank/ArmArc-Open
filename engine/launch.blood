@@ -1,0 +1,22 @@
+namespace engine
+
+// Only classify a service rejection inside the dispatcher. In particular,
+// neither guest output nor a timeout or memory fault can request a retry.
+priv fn unsupported_service(reason: str) -> bool {
+    reason.starts_with("Unsupported ") ||
+        reason == "GetModuleHandleA can return only the current module" ||
+        reason == "GetModuleHandleW can return only the current module" ||
+        reason == "Only STD_INPUT_HANDLE and STD_OUTPUT_HANDLE are available" ||
+        reason == "Only one live window is supported" ||
+        reason == "Child windows are unsupported" ||
+        reason == "D3D11 class instances are unsupported"
+}
+
+priv fn valid_launch_token(value: str) -> bool {
+    if value.len() != 32 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}

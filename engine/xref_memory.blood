@@ -1,0 +1,123 @@
+namespace engine
+
+@derive(Copy)
+priv struct XrTrap {
+    code: u64
+    address: u64 = 0
+}
+
+priv fn xr_mask(width: u64) -> u64 {
+    match width {
+        1 => 0xff,
+        2 => 0xffff,
+        4 => 0xffffffff,
+        8 => std.u64.MAX,
+        _ => 0
+    }
+}
+
+priv fn xr_extend(v: u64, width: u64) -> u64 {
+    let sign = 1u64 << (width * 8 - 1)
+    (v ^ sign).wrapping_sub(sign)
+}
+
+@inline(always)
+priv fn xr_address(arg: XArg, regs: [u64], next: u64) -> u64 fails { XrTrap } {
+    if arg.tag != 3 || arg.reg > 17 || arg.index > 16 {
+        fail XrTrap { code: XUNSUPPORTED }
+    }
+    let va = arg.value
+    if arg.reg < 16 { va = va.wrapping_add(regs[arg.reg]) }
+    if arg.reg == 17 { va = va.wrapping_add(next) }
+    if arg.index < 16 { va = va.wrapping_add(regs[arg.index].wrapping_mul(arg.scale)) }
+    va
+}
+
+// Resolve each operand once, before changing registers. Memory offsets are
+// valid only for the current instruction. A store must fit every touched page.
+@inline(always)
+priv fn xr_slot(arg: XArg, regs: [u64], next: u64, length: u64, perms: [u8], access: u8) -> XArg fails { XrTrap } {
+    if xr_mask(arg.width) == 0 { fail XrTrap { code: XUNSUPPORTED } }
+    if arg.tag == 1 && arg.reg < 16 { return arg }
+    if arg.tag == 4 && arg.reg < 4 && arg.width == 1 { return arg }
+    if arg.tag == 2 && access == 1 { return arg }
+    let va = xr_address(arg, regs, next)?
+    let offset = xr_offset(va, arg.width, regs, length, perms, access)?
+    XArg { tag: 3, value: offset, width: arg.width }
+}
+
+@inline(always)
+priv fn xr_offset(va: u64, width: u64, regs: [u64], length: u64, perms: [u8], access: u8) -> u64 fails { XrTrap } {
+    let base = regs[XBASE]
+    let limit = regs[XLIMIT]
+    if va < base || va >= limit || width > limit - va {
+        fail XrTrap { code: XFAULT, address: va }
+    }
+    let offset = va - base
+    if offset >= length || width > length - offset {
+        fail XrTrap { code: XFAULT, address: va }
+    }
+    let first = offset / 4096
+    let last = (offset + width - 1) / 4096
+    for page in first..last + 1 {
+        if page >= perms.len() || (perms[page] & access) != access ||
+                ((access & 2) != 0 && (perms[page] & 4) != 0) {
+            fail XrTrap { code: XFAULT, address: va }
+        }
+    }
+    offset
+}
+
+priv fn xr_load(slot: XArg, regs: [u64], memory: [u8]) -> u64 {
+    let offset = slot.value
+    let width = slot.width
+    match slot.tag {
+        1 => regs[slot.reg] & xr_mask(width),
+        2 => offset & xr_mask(width),
+        3 => match width {
+            1 => memory[offset].to_u64(),
+            2 => memory[offset].to_u64() | (memory[offset + 1].to_u64() << 8),
+            4 => std.bytes.load_u32_le(memory, offset).to_u64(),
+            _ => std.bytes.load_u64_le(memory, offset)
+        },
+        4 => (regs[slot.reg] >> 8) & 255,
+        _ => 0
+    }
+}
+
+@inline(always)
+priv fn xr_read(arg: XArg, regs: [u64], next: u64, memory: [u8], perms: [u8]) -> u64 fails { XrTrap } {
+    let mask = xr_mask(arg.width)
+    if mask == 0 { fail XrTrap { code: XUNSUPPORTED } }
+    if arg.tag == 1 && arg.reg < 16 { return regs[arg.reg] & mask }
+    if arg.tag == 2 { return arg.value & mask }
+    let slot = xr_slot(arg, regs, next, memory.len(), perms, 1)?
+    xr_load(slot, regs, memory)
+}
+
+// 32-bit stores zero the high half. Byte and word stores preserve other bits.
+@inline(always)
+priv fn xr_reg(mut regs: [u64], reg: u64, width: u64, value: u64) {
+    let mask = xr_mask(width)
+    if width >= 4 {
+        regs[reg] = value & mask
+    } else {
+        regs[reg] = (regs[reg] & (std.u64.MAX ^ mask)) | (value & mask)
+    }
+}
+
+@inline(always)
+priv fn xr_store(slot: XArg, mut regs: [u64], mut memory: [u8], value: u64) {
+    match slot.tag {
+        1 => xr_reg(mut regs, slot.reg, slot.width, value),
+        3 => {
+            for i in 0..slot.width {
+                memory[slot.value + i] = (value >> (8 * i)).to_u8()
+            }
+        },
+        4 => {
+            regs[slot.reg] = (regs[slot.reg] & 0xffffffffffff00ff) | ((value & 0xff) << 8)
+        },
+        _ => {}
+    }
+}

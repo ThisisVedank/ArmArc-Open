@@ -1,0 +1,206 @@
+namespace library
+
+priv fn shelf_item(mut screen: Screen, side: Obj, y: f64, action: Action, icon: str, title: str, tip: str, selected: bool) needs { Kit } {
+    let item = panel(side, 15.0, y, 218.0, 37.0, if selected { MINT_BG } else { SIDEBAR }, 8.0)
+    let ink = if selected { ACCENT } else { 0xd3dae3 }
+    symbol(item, icon, 11.0, 9.0, 19.0, ink)
+    label(item, title, 42.0, 9.0, 171.0, 14.0, 0.18, ink)
+    bind(mut screen, item, action, title, tip, true)
+}
+
+priv fn library_sidebar(mut screen: Screen, state: Library) needs { Kit } {
+    let side = panel(screen.root, 0.0, 0.0, 248.0, WINDOW_H, SIDEBAR, 0.0)
+    brand(side)
+    label(side, "ArmArc", 59.0, 54.0, 153.0, 23.0, 0.43, TEXT)
+    let pane = state.steam
+    shelf_item(mut screen, side, 109.0, .SteamFilter(0), "square.grid.2x2.fill", "All games", "Show all Steam titles", pane.filter == 0)
+    shelf_item(mut screen, side, 150.0, .SteamFilter(1), "externaldrive", "Installed", "Steam installations on this Mac", pane.filter == 1)
+    shelf_item(mut screen, side, 191.0, .SteamFilter(2), "heart", "Favorites", "Your favorite Steam games", pane.filter == 2)
+    label(side, "STEAM", 26.0, 255.0, 158.0, 11.0, 0.35, MUTED)
+    if !pane.imported_list.is_empty() || !pane.owned.is_empty() || !pane.stars.is_empty() || !pane.shortcuts.is_empty() {
+        let clear = panel(side, 194.0, 249.0, 34.0, 25.0, SIDEBAR, 4.0)
+        symbol(clear, "ellipsis", 7.0, 3.0, 19.0, MUTED)
+        bind(mut screen, clear, .SteamClear, "Forget lists and links", "Forget imports, favorites and links…", true)
+    }
+    shelf_item(mut screen, side, 278.0, .SteamConnect, "person.crop.circle", "Connect Steam", "Open your Steam client to sign in", false)
+    shelf_item(mut screen, side, 317.0, .SteamOwned, "square.and.arrow.down", "Import library", "Load a GetOwnedGames JSON export", false)
+    shelf_item(mut screen, side, 356.0, .ImportSteam, "desktopcomputer", "Import PC list", "Read an ArmArc PC export", false)
+    label(side, "LOCAL GAMES", 26.0, 419.0, 152.0, 11.0, 0.35, MUTED)
+    let all = panel(side, 175.0, 411.0, 54.0, 28.0, SIDEBAR, 5.0)
+    center_label(all, "View all", 0.0, 6.0, 54.0, 12.0, 0.2, ACCENT)
+    bind(mut screen, all, .Back, "View local games", "Browse all local executables and demos", true)
+    let start = if state.games.len() > 3 { state.games.len() - 3 } else { 0u64 }
+    for j in start..state.games.len() {
+        let i = state.games.len() - 1 - (j - start)
+        let game = state.games[i]
+        let row = panel(side, 20.0, 446.0 + (j - start).to_f64() * 39.0, 210.0, 36.0, SIDEBAR, 5.0)
+        let thumb = panel(row, 5.0, 6.0, 41.0, 24.0, FILL, 5.0)
+        if !artwork(thumb, game.image, 0.0, 0.0, 41.0, 24.0) { symbol(thumb, "gamecontroller.fill", 11.0, 3.0, 18.0, MUTED) }
+        label(row, game.title, 57.0, 9.0, 150.0, 14.0, 0.15, TEXT)
+        bind(mut screen, row, .Pick(i), game.title, game.path, true)
+    }
+    let _ = panel(side, 25.0, 578.0, 196.0, 1.0, LINE, 0.0)
+    shelf_item(mut screen, side, 588.0, .Benchmark, "speedometer", "Benchmark", "Compare engines (⌘B)", false)
+    let add = panel(side, 20.0, 633.0, 208.0, 37.0, FILL, 8.0)
+    symbol(add, "plus", 58.0, 10.0, 17.0, ACCENT)
+    label(add, "Add EXE", 84.0, 9.0, 106.0, 14.0, 0.32, TEXT)
+    bind(mut screen, add, .Add, "Add EXE", "Choose a Windows executable (⌘O)", true)
+}
+
+// A translucent gradient keeps controls readable on light and dark artwork.
+priv fn banner_shade(parent: Obj) needs { Kit } {
+    let .Some(bitmap) = Kit.create_bitmap(Kit.alloc(Kit.named(c"NSBitmapImageRep")),
+        .None, 720, 232, 8, 4, true, false, ns("NSDeviceRGBColorSpace"), 2880, 32) else { return }
+    defer Kit.release(bitmap)
+    let cls = Kit.named(c"NSGraphicsContext")
+    Kit.save_context(cls)
+    Kit.current(cls, Kit.context(cls, bitmap))
+    let area = Rect { x: 0.0, y: 0.0, width: WIDTH, height: 232.0 }
+    let path = Kit.rounded(Kit.named(c"NSBezierPath"), area, 0.0, 0.0)
+    let grad = Kit.gradient(Kit.alloc(Kit.named(c"NSGradient")), rgba(0x090d14, 0.97), rgba(0x090d14, 0.0))
+    defer Kit.release(grad)
+    Kit.paint_gradient(grad, path, 90.0)
+    Kit.restore_context(cls)
+    let pic = Kit.image_size(Kit.alloc(Kit.named(c"NSImage")), point(WIDTH, 232.0))
+    defer Kit.release(pic)
+    Kit.representation(pic, bitmap)
+    let image = Kit.image_view(Kit.named(c"NSImageView"), pic)
+    Kit.frame(image, area)
+    Kit.add(parent, image)
+}
+
+priv fn library_icon(mut screen: Screen, parent: Obj, action: Action, name: str, icon: str, x: f64, y: f64, ink: u64) needs { Kit } {
+    let item = panel(parent, x, y, 36.0, 36.0, FILL, 9.0)
+    symbol(item, icon, 9.0, 9.0, 18.0, ink)
+    bind(mut screen, item, action, name, name, true)
+}
+
+priv fn steam_source(pane: SteamPane, id: str) -> str {
+    if pane.installed.contains(id) { return "Installed on Mac" }
+    if pane.windows.contains(id) { return "OneClick" }
+    if pane.cx.contains(id) { return "CrossOver" }
+    if pane.mn.contains(id) { return "MacNative" }
+    if pane.catalog.contains(id) { return "MacNative library" }
+    if pane.pc.contains(id) { return "PC library" }
+    if pane.account.contains(id) { return "Library import" }
+    "Steam cache"
+}
+
+priv fn feature(mut screen: Screen, pane: SteamPane) needs { Kit } {
+    let g = pane.games[pane.index]
+    let linked = !steam_link(pane, g.id).is_empty()
+    let mac = pane.installed.contains(g.id)
+    let win = !mac && pane.windows.contains(g.id)
+    let card = panel(screen.root, X, 105.0, WIDTH, 232.0, 0x233146, 14.0)
+    if !artwork(card, pane.art, 0.0, 0.0, WIDTH, 232.0) { symbol(card, "gamecontroller.fill", 507.0, 30.0, 152.0, 0x466580) }
+    banner_shade(card)
+    let hint = community_hint(g.id)
+    if !hint.is_empty() {
+        let badge = panel(card, 24.0, 21.0, 385.0, 32.0, SIDEBAR, 8.0)
+        label(badge, hint, 12.0, 7.0, 361.0, 13.0, 0.15, TEXT)
+    }
+    let favorite = starred(pane, g.id)
+    library_icon(mut screen, card, .SteamFavorite, if favorite { "Remove favorite" } else { "Add favorite" },
+        if favorite { "heart.fill" } else { "heart" }, 665.0, 17.0, if favorite { ACCENT } else { TEXT })
+    label(card, g.title, 24.0, 139.0, 674.0, 29.0, 0.45, TEXT)
+    let pc_only = !linked && !mac && !win && pane.windows_only.contains(g.id)
+    let platforms = if pc_only { "Windows only" } else if pane.mac_support.contains(g.id) { "Mac version available" } else { "Steam  ${g.id}" }
+    let subtitle = if !pane.message.is_empty() { pane.message.clone() }
+        else if linked { "Linked app" }
+        else if mac || win { steam_source(pane, g.id) }
+        else { "${steam_source(pane, g.id)}    ·    $platforms" }
+    label(card, subtitle, 25.0, 186.0, 655.0, 14.0, 0.13, 0xdde5ed)
+    let options = windows_primary(pane, g.id)
+    let primary = if options { "Windows options" } else if linked { "Open app" } else if mac { "Play in Steam" } else if win { "Play in OneClick" } else { "Install via Steam" }
+    let launch = if options { Action.WindowsOptions } else { Action.Play }
+    let can_play = options || steam_command(pane, launch).is_some()
+    let play = panel(screen.root, X, 351.0, 188.0, 40.0, if can_play { ACCENT } else { FILL }, 9.0)
+    let ink = if can_play { DARK } else { MUTED }
+    symbol(play, if options { "square.stack" } else if linked || mac || win { "play.fill" } else { "arrow.down.to.line" }, 20.0, 10.0, 19.0, ink)
+    label(play, primary, 48.0, 11.0, 137.0, 14.0, 0.35, ink)
+    bind(mut screen, play, launch, primary, if options { "Choose Windows Steam or MacNative" } else { "Steam checks availability and Mac support" }, can_play)
+    if !pane.client.is_empty() {
+        let remote = panel(screen.root, X + 199.0, 351.0, 151.0, 40.0, FILL, 9.0)
+        symbol(remote, "display", 17.0, 11.0, 18.0, TEXT)
+        label(remote, "Remote Play", 43.0, 11.0, 103.0, 14.0, 0.22, TEXT)
+        bind(mut screen, remote, .RemotePlay, "Remote Play", "Open this game in Steam to stream from a PC", true)
+        library_icon(mut screen, screen.root, .SteamStore, "Steam store", "bag", X + 684.0, 353.0, TEXT)
+    }
+    if !options || (!pc_only && !pane.client.is_empty()) {
+        let other = panel(screen.root, X + 361.0, 351.0, 184.0, 40.0, FILL, 9.0)
+        let caption = if options { "Install via Steam" } else { "Windows options" }
+        center_label(other, caption, 0.0, 11.0, 184.0, 14.0, 0.22, TEXT)
+        bind(mut screen, other, if options { .MacInstall } else { .WindowsOptions }, caption, caption, true)
+    }
+    let link = panel(screen.root, X + 557.0, 353.0, 117.0, 36.0, FILL, 9.0)
+    symbol(link, "link", 12.0, 9.0, 18.0, TEXT)
+    let action = if linked { "Unlink app" } else { "Link app" }
+    label(link, action, 38.0, 9.0, 77.0, 13.0, 0.21, TEXT)
+    bind(mut screen, link, .SteamApp, action, "Choose a local Mac app or CrossOver shortcut", true)
+}
+
+// Leave the field editor and selection intact while the results change.
+priv fn draw_library_shelf(mut screen: Screen, state: Library) needs { Kit } {
+    let .Some(field) = screen.search else { return }
+    let parent = screen.root
+    let child = Kit.init_view(Kit.alloc(Kit.named(c"NSView")), Kit.bounds(parent))
+    Kit.position(parent, child, -1, field)
+    Kit.release(child)
+    if screen.shelf is .Some(old) { Kit.remove(old) }
+    screen.shelf = .Some(child)
+    screen.buttons = []
+    screen.root = child
+    library_sidebar(mut screen, state)
+    steam_view(mut screen, state.steam)
+    screen.root = parent
+    Kit.dirty(parent, true)
+}
+
+priv fn steam_view(mut screen: Screen, pane: SteamPane) needs { Kit } {
+    let root = screen.root
+    label(root, "Library", X, 42.0, 295.0, 29.0, 0.45, TEXT)
+    library_icon(mut screen, root, .Recheck, "Refresh", "arrow.clockwise", X + 684.0, 43.0, TEXT)
+    let n = pane.visible.len()
+    if n == 0 {
+        let empty = panel(root, X, 105.0, WIDTH, 423.0, SIDEBAR, 14.0)
+        symbol(empty, "square.grid.2x2", 335.0, 110.0, 50.0, ACCENT)
+        let filtered = pane.filter != 0 || !pane.query.is_empty()
+        let msg = if filtered { "No matching games" } else { "Bring your Steam games here" }
+        center_label(empty, msg, 0.0, 183.0, WIDTH, 23.0, 0.35, TEXT)
+        center_label(empty, if filtered { "Try another search or switch back to All games." } else { "Sign in to Steam on this Mac, then refresh your library." }, 0.0, 226.0, WIDTH, 15.0, 0.08, MUTED)
+        let btn = panel(empty, 267.0, 274.0, 186.0, 40.0, ACCENT, 9.0)
+        let title = if filtered { "Show all games" } else { "Connect Steam" }
+        center_label(btn, title, 0.0, 11.0, 186.0, 14.0, 0.3, DARK)
+        bind(mut screen, btn, if filtered { .SteamFilter(0) } else { .SteamConnect }, title, title, true)
+        if !filtered {
+            let more = panel(empty, 267.0, 325.0, 186.0, 40.0, FILL, 9.0)
+            center_label(more, "Windows options", 0.0, 11.0, 186.0, 14.0, 0.3, TEXT)
+            bind(mut screen, more, .WindowsOptions, "Windows options", "Open MacNative or get setup help", true)
+        }
+        return
+    }
+    feature(mut screen, pane)
+    let first = pane.page
+    let end = std.num.min(first + 5, n)
+    let heading = if !pane.query.is_empty() { "Search results" } else if pane.filter == 1 { "Installed" } else if pane.filter == 2 { "Favorites" } else { "Steam games" }
+    label(root, "$heading    $n", X, 418.0, 394.0, 18.0, 0.34, TEXT)
+    if n > 5 {
+        right_label(root, "${first + 1} to $end of $n", X + 425.0, 424.0, 192.0, 12.0, 0.1, MUTED, false)
+        if first > 0 { library_icon(mut screen, root, .SteamPick(pane.visible[first - 5]), "Previous page", "chevron.left", X + 638.0, 412.0, TEXT) }
+        if end < n { library_icon(mut screen, root, .SteamPick(pane.visible[end]), "Next page", "chevron.right", X + 684.0, 412.0, TEXT) }
+    }
+    for j in first..end {
+        let i = pane.visible[j]
+        let g = pane.games[i]
+        let x = X + (j - first).to_f64() * 147.0
+        let selected = i == pane.index
+        let card = panel(root, x, 457.0, 132.0, 198.0, 0x273344, 10.0)
+        let cover = if j - first < pane.covers.len() { pane.covers[j - first].clone() } else { "" }
+        if !artwork(card, cover, 0.0, 0.0, 132.0, 198.0) {
+            symbol(card, "gamecontroller.fill", 44.0, 53.0, 44.0, 0x88a5ba)
+            center_label(card, g.title, 8.0, 114.0, 116.0, 14.0, 0.36, TEXT)
+        }
+        if selected { edge(card, ACCENT, 3.0) }
+        bind(mut screen, card, .SteamPick(i), g.title, "${g.title} · ${steam_source(pane, g.id)}", true)
+    }
+}

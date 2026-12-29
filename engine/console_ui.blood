@@ -1,0 +1,227 @@
+namespace engine
+
+// Only the console's own AppKit events enter this queue. It contains UTF-8
+// key text or an ANSI arrow sequence, never global keyboard state.
+pub struct ConsoleUI {
+    priv term: vt.Terminal
+    priv app: WObject
+    priv window: WObject
+    priv view: WObject
+    priv queue: Vec<str> = []
+    priv first: u64 = 0
+    priv paint_at: u64 = 0
+    priv dirty: bool = false
+}
+
+priv fn term_open(front: bool) -> ConsoleUI needs { WindowKit, ConsoleKit } fails { WFailure } {
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    let app = wneed(WindowKit.app(wclass(c"NSApplication")?), "console application")?
+    let _ = WindowKit.policy(app, if front { 0 } else { 1 })
+    if front { WindowKit.launch(app) }
+    let screen = wneed(WindowKit.screen(wclass(c"NSScreen")?), "main screen")?
+    let visible = WindowKit.visible_frame(screen)
+    let scale = std.num.min(0.5, std.num.min(visible.w * 0.9 / TERM_W.to_f64(), visible.h * 0.85 / TERM_H.to_f64()))
+    let rect = WRect { x: 0.0, y: 0.0, w: TERM_W.to_f64() * scale, h: TERM_H.to_f64() * scale }
+    let obj = wneed(WindowKit.alloc(wclass(c"NSWindow")?), "console window allocation")?
+    let window = wneed(WindowKit.init_window(obj, move rect, 15, 2, false), "console window")?
+    errdefer WindowKit.release(window)
+    WindowKit.auto_release(window, false)
+    WindowKit.title(window, wstring("ArmArc Console")?)
+    WindowKit.aspect(window, WSize { w: TERM_W.to_f64(), h: TERM_H.to_f64() })
+    let view = wnew(c"NSImageView")?
+    defer WindowKit.release(view)
+    ConsoleKit.scaling(view, 3) // NSImageScaleProportionallyUpOrDown
+    ConsoleKit.content(window, view)
+    let term = term_new()
+    ConsoleKit.background(window, term_color(wclass(c"NSColor")?, term.palette_color(.Background)))
+    WindowKit.center(window)
+    if front {
+        WindowKit.show(window, .None)
+        WindowKit.activate(app)
+        WindowKit.update(app)
+    }
+    ConsoleUI { term: move term, app, window, view }
+}
+
+pub fn console_open() -> Option<ConsoleUI> needs { WindowKit, ConsoleKit } {
+    if WindowKit.is_main_thread() == 0 { return .None }
+    (try term_open(true)).ok()
+}
+
+pub fn console_close(move ui: ConsoleUI) needs { WindowKit } {
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    if WindowKit.visible(ui.window) || WindowKit.minimized(ui.window) { WindowKit.close(ui.window) }
+    WindowKit.release(ui.window)
+}
+
+// Parse every write immediately, including split escape and UTF-8 sequences.
+// Paint once per burst and force a flush before waiting for keyboard input.
+priv fn term_feed(mut ui: ConsoleUI, bytes: [u8]) {
+    ui.term.feed(bytes)
+    // Never forward a title change, clipboard operation, path, URL or
+    // command response to the host. Only screen contents are displayed.
+    let ignored: Vec<vt.Event> = []
+    ui.term.drain_events(mut ignored)
+    ui.dirty = true
+}
+
+priv fn term_flush(mut ui: ConsoleUI) -> bool needs { WindowKit, ConsoleKit } {
+    if !ui.dirty { return true }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    term_present(ui.term, ui.view, ui.window) catch { WFailure { .. } => return false }
+    ui.dirty = false
+    ui.paint_at = std.perf.now_ns() + 16666667
+    true
+}
+
+pub fn console_write(mut ui: ConsoleUI, bytes: [u8]) -> bool needs { WindowKit, ConsoleKit } {
+    if WindowKit.is_main_thread() == 0 { return false }
+    term_feed(mut ui, bytes)
+    if std.perf.now_ns() < ui.paint_at { return true }
+    console_pump(mut ui)
+}
+
+priv fn term_key(code: u16, text: str) -> str {
+    match code {
+        0x7b => "\x1b[D", 0x7c => "\x1b[C", 0x7d => "\x1b[B", 0x7e => "\x1b[A",
+        0x24 | 0x4c => "\n",
+        0x33 | 0x75 => "\x08",
+        0x30 => "\t",
+        _ => {
+            // Function keys use AppKit private-use characters. Don't insert
+            // those, or controls from a modified key, as text.
+            if text.len() > 64 { return "" }
+            for cp in text.chars() {
+                if cp < 32 || cp == 127 || (cp >= 0xf700 && cp <= 0xf8ff) { return "" }
+            }
+            text.clone()
+        }
+    }
+}
+
+priv fn term_push(mut ui: ConsoleUI, code: u16, modifiers: u64, chars: str) -> bool {
+    if (modifiers & 0x100000) != 0 { return code != 0x0c && code != 0x0d } // Command-Q/W
+    if code == 0x35 || ((modifiers & 0x40000) != 0 && code == 0x08) { return false } // Esc or Ctrl-C
+    if ui.queue.len() >= 512 { return true }
+    let data = term_key(code, chars)
+    if !data.is_empty() { ui.queue.push(move data) }
+    true
+}
+
+priv fn term_events(mut ui: ConsoleUI, wait: bool) -> bool needs { WindowKit, ConsoleKit } fails { WFailure } {
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    let mode = wstring("kCFRunLoopDefaultMode")?
+    let limit: Option<WObject> = if wait { .Some(ConsoleKit.after(wclass(c"NSDate")?, 0.05)) } else { .None }
+    for _ in 0..128 {
+        let .Some(event) = WindowKit.event(ui.app, std.u64.MAX, limit, mode, true) else { break }
+        limit = .None
+        if WindowKit.event_type(event) == 10 && WindowKit.key_window(ui.window) {
+            if WindowKit.event_window(event) is .Some(owner) && owner.raw == ui.window.raw {
+                let flags = WindowKit.modifiers(event)
+                let text = ""
+                if ConsoleKit.chars(event) is .Some(value) {
+                    if ConsoleKit.utf8(value) is .Some(cstr) { text = cstr.to_str() ?? "" }
+                }
+                if !term_push(mut ui, WindowKit.code(event), flags, text) { return false }
+                if (flags & 0x100000) == 0 { continue }
+            }
+        }
+        WindowKit.dispatch(ui.app, event)
+    }
+    WindowKit.update(ui.app)
+    WindowKit.visible(ui.window) || WindowKit.minimized(ui.window) || WindowKit.hidden(ui.app)
+}
+
+pub fn console_pump(mut ui: ConsoleUI) -> bool needs { WindowKit, ConsoleKit } {
+    if WindowKit.is_main_thread() == 0 { return false }
+    if !(term_events(mut ui, false) ?? false) { return false }
+    std.perf.now_ns() < ui.paint_at || term_flush(mut ui)
+}
+
+priv fn term_next(mut ui: ConsoleUI) -> Option<str> {
+    if ui.first == ui.queue.len() { return .None }
+    let text = std.mem.take(mut ui.queue[ui.first])
+    ui.first += 1
+    if ui.first == ui.queue.len() {
+        ui.queue.clear()
+        ui.first = 0
+    }
+    .Some(move text)
+}
+
+// Erasing text uses terminal cells. A wide character can occupy two, and a
+// wrapped line can put the last character on the preceding row.
+priv fn term_backspace(mut ui: ConsoleUI) {
+    let at = ui.term.cursor()
+    let row = at.row
+    let col = at.col
+    if !at.pending_wrap {
+        if col > 0 {
+            col -= 1
+        } else if row > 0 {
+            row -= 1
+            col = TERM_COLUMNS - 1
+        } else { return }
+    }
+    let width: u64 = 1
+    if col > 0 && ui.term.cell(row, col).width() == .WideTail {
+        col -= 1
+        width = 2
+    }
+    term_feed(mut ui, "\x1b[${row + 1};${col + 1}H\x1b[${width}X")
+}
+
+// ReadFile uses local line editing and echo. ReadConsoleInputW receives a
+// single key per call and the Win32 layer produces its down and up records.
+pub fn console_read(mut ui: ConsoleUI, mode: u64) -> Option<Vec<u8>> needs { WindowKit, ConsoleKit } {
+    if WindowKit.is_main_thread() == 0 || (mode != 1 && mode != 2) { return .None }
+    let line: Vec<str> = []
+    let size: u64 = 0
+    if !term_flush(mut ui) { return .None }
+    loop {
+        let .Some(key) = term_next(mut ui) else {
+            if !term_flush(mut ui) { return .None }
+            if !(term_events(mut ui, true) ?? false) { return .None }
+            continue
+        }
+        if mode == 2 { return .Some(std.bytes.of_str(key)) }
+        if key == "\n" {
+            term_feed(mut ui, "\r\n")
+            if !term_flush(mut ui) { return .None }
+            let text = std.text.join(line, "")
+            text.push("\n")
+            return .Some(std.bytes.of_str(text))
+        }
+        if key == "\x08" {
+            if (try line.pop()) is .Ok(last) {
+                size -= last.len()
+                term_backspace(mut ui)
+            }
+        } else if !key.starts_with("\x1b") && key != "\t" && size + key.len() <= 4096 {
+            size += key.len()
+            term_feed(mut ui, key)
+            line.push(move key)
+        }
+    }
+}
+
+// Final output remains visible until the player explicitly dismisses it.
+pub fn console_finish(mut ui: ConsoleUI) needs { WindowKit, ConsoleKit } {
+    if WindowKit.is_main_thread() == 0 || !term_flush(mut ui) { return }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    let title = wstring("ArmArc Console  ·  Finished. Press Return to close.") catch {
+        WFailure { .. } => return
+    }
+    WindowKit.title(ui.window, title)
+    ui.queue.clear()
+    ui.first = 0
+    while term_events(mut ui, true) ?? false {
+        if ui.queue.contains("\n") { return }
+        ui.queue.clear()
+    }
+}

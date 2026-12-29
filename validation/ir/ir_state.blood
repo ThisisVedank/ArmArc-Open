@@ -1,0 +1,169 @@
+namespace engine
+
+// A test image ends in two adjoining RW pages, a guard, read-only data,
+// one more RW page, another guard and the final RW stack page.
+priv const IR_DATA_BYTES: u64 = 7 * 4096
+priv const IR_STATUS_FLAGS: u64 = 0x8c5
+priv const IR_DIRECTION: u64 = 0x400
+
+priv struct IrState {
+    regs: Vec<u64>
+    memory: Vec<u8>
+}
+
+priv fn ir_boundary(base: u64, width: u64, i: u64) -> u64 {
+    let split = base + 4096
+    let guard = split + 4096
+    let ro = guard + 4096
+    let end = base + IR_DATA_BYTES
+    let addresses = [
+        base + 256, base + 259, split - width, split - width + 1, split - 1,
+        guard - width, guard - width + 1, guard - 1, guard, guard + 1, ro,
+        ro + 4096 - width, ro + 4095, ro + 4096, ro + 8191, IR_BASE,
+        IR_BASE - 1, end - 8, end - 7, end, end + 1, end - 4096, end - 4097, base
+    ]
+    addresses[i % addresses.len()]
+}
+
+priv fn ir_fill(mut mem: Vec<u8>, address: u64, value: u64) {
+    if address < IR_BASE { return }
+    let at = address - IR_BASE
+    if at >= mem.len() - IR_DATA_BYTES && at <= mem.len() - 8 {
+        mem.put_u64_le(at, value)
+    }
+}
+
+priv fn ir_string_state(mut r: [u64], data: u64, w: u64, trial: u64) {
+    let reverse = trial % 2 != 0
+    let scenario = trial / 2
+    let counts = [0u64, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+    r[XFLAGS] = (r[XFLAGS] & IR_STATUS_FLAGS) | (trial % 2) * IR_DIRECTION
+    r[6] = data + 4096
+    r[7] = data + 2048
+    if scenario < counts.len() {
+        r[1] = counts[scenario]
+        if scenario == 0 {
+            r[6] = data + 8192
+            r[7] = data + 8192
+        }
+        if scenario % 3 == 1 { r[7] = if reverse { r[6] - w } else { r[6] + w } }
+        if scenario % 3 == 2 { r[7] = if reverse { r[6] - 1 } else { r[6] + 1 } }
+        return
+    }
+    r[1] = 8
+    // Stop while reading or writing the first, second, third or fourth
+    // element. An incomplete operation must retain the failed pointers.
+    let good = (scenario - 16) % 4
+    let cursor = if reverse { data + 6 * 4096 + good * w - w } else { data + 8192 - good * w }
+    if scenario < 20 { r[6] = cursor } else { r[7] = cursor }
+}
+
+priv fn ir_divide_state(mut r: [u64], mut mem: Vec<u8>, data: u64, spec: IrSpec, trial: u64) {
+    let bits = spec.width * 8
+    let mask = std.u64.MAX >> (64 - bits)
+    let top = 1u64 << (bits - 1)
+    let lo = r[0] & mask
+    let hi = r[2] & mask
+    let divisor = r[3] & mask
+    // The high word, low word and divisor form a 2w-by-w division.
+    // Include the most negative signed word divided by minus one.
+    let cases = [
+        [hi, lo, 0], [0, lo, 1], [mask, top, mask], [3, lo, 3], [1, lo, 3],
+        [mask, lo, mask - 2], [0, top, top], [mask - 1, mask, mask],
+        [0, top - 1, 1], [mask, top, 1]
+    ]
+    let id = trial % 16
+    if id < cases.len() {
+        hi = cases[id][0]
+        lo = cases[id][1]
+        divisor = cases[id][2]
+    }
+    r[0] = (r[0] & ~mask) | lo
+    if spec.width == 1 { r[0] = (r[0] & 0xffffffffffff00ff) | (hi << 8) }
+    else { r[2] = (r[2] & ~mask) | hi }
+    r[3] = (r[3] & ~mask) | divisor
+    if spec.mode == 2 || spec.mode == 3 {
+        r[7] = if trial >= 60 { data + 8192 - (trial - 60) } else { data + 4093 }
+        ir_fill(mut mem, r[7], divisor)
+    }
+}
+
+priv fn ir_arrange(mut regs: [u64], mut mem: Vec<u8>, spec: IrSpec, trial: u64, callee: u64) {
+    let data = IR_BASE + mem.len() - IR_DATA_BYTES
+    // Make writes, overlapping copies and stack accesses visible even
+    // when the computed value happens to be all zeros.
+    for i in 0..32 {
+        let word = regs[24 + i]
+        mem.put_u64_le(data - IR_BASE + 4096 - 128 + 8 * i, word)
+        mem.put_u64_le(data - IR_BASE + 8192 - 256 + 8 * i, word)
+        mem.put_u64_le(mem.len() - 4096 + 8 * i, word)
+    }
+    match spec.name {
+        "indirect" => {
+            regs[10] = if trial % 4 == 0 { XRETURN } else { callee }
+            regs[11] = XRETURN
+            ir_fill(mut mem, regs[7], regs[10])
+            ir_fill(mut mem, regs[7] + 8, XRETURN)
+            if trial % 4 == 2 { regs[4] = data + 6 * 4096 + 4 }
+            if trial % 4 == 3 { regs[7] = data + 8191 }
+        },
+        "index" => {
+            regs[12] = trial
+            regs[7] = data + 4096
+        },
+        "stream" => ir_stream_state(mut regs, data, spec, trial),
+        "pressure" if trial >= 16 => regs[7] = ir_boundary(data, 8, trial - 12),
+        "memory" | "vector" => regs[7] = ir_boundary(data, spec.width, trial),
+        "stack" => {
+            let loc = ir_boundary(data, 8, trial)
+            if spec.mode == 7 { regs[5] = loc } else { regs[4] = loc }
+            ir_fill(mut mem, loc, XRETURN)
+            ir_fill(mut mem, loc + 8, XRETURN)
+            if spec.mode == 5 || spec.mode == 6 { regs[7] = ir_boundary(data, 8, (trial + 7) % 24) }
+        },
+        "region" => regs[7] = ir_boundary(data, 8, trial),
+        "string" => ir_string_state(mut regs, data, spec.width, trial),
+        "divide" => ir_divide_state(mut regs, mut mem, data, spec, trial),
+        "shift" => {
+            let values = [0u64, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 255]
+            if trial < values.len() { regs[1] = (regs[1] & ~255u64) | values[trial] }
+        },
+        _ => {}
+    }
+}
+
+priv fn ir_next(value: u64) -> u64 {
+    value.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+}
+
+// Keep the original seeded stream unchanged for the 256 loop programs.
+// Additional cases use a second deterministic stream.
+priv fn ir_initial(p: IrCorpus, i: u64, trial: u64, mut value: u64) -> IrState {
+    let edges: Vec<u64> = [0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 255,
+        32767, 32768, 65535, 0x80000000, 0xffffffff, 0x7fffffffffffffff, 0x8000000000000000, std.u64.MAX]
+    let a: Vec<u64> = Vec.filled(XSTATE, 0)
+    let mem = p.image.clone()
+    for j in 0..56 {
+        value = ir_next(value)
+        let word = if value >> 63 != 0 { edges[(value >> 24) % edges.len()] } else { value }
+        if j < 16 || j >= 24 { a[j] = word }
+        mem.put_u64_le(mem.len() - 2240 + 8 * j, word)
+    }
+    a[XRIP] = p.roots[i]
+    a[XFLAGS] = (value >> 17) & (IR_STATUS_FLAGS | IR_DIRECTION)
+    a[XBASE] = IR_BASE
+    a[XLIMIT] = IR_BASE + mem.len()
+    a[4] = a[XLIMIT] - 8
+    a[7] = a[XLIMIT] - 2048
+    a[6] = a[7] - (if trial % 2 == 0 { 4 } else { 64 })
+    if i >= IR_PROGRAMS {
+        // Carry stale host metadata across normal exits and partial
+        // budgets. A fault must overwrite both address and PC.
+        a[XFAULT_PC] = 0x1000affe0000 + i
+        a[XFAULT_ADDR] = 0x1234567890abcdef
+        a[23] = 0x0dd70dd7
+        for j in 56..XSTATE { a[j] = 0x71e80000 + j }
+        ir_arrange(mut a, mut mem, p.specs[i], trial, p.roots[IR_PROGRAMS])
+    }
+    IrState { regs:move a, memory:move mem }
+}

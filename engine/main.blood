@@ -1,0 +1,236 @@
+namespace engine
+
+priv fn help() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: armarc-engine inspect|emit|compile FILE.exe\n       armarc-engine export FILE.exe NEW_GAME.app\n       armarc-engine run|interpret|play FILE.exe [ARG ...]\n       armarc-engine capture FILE.exe NEW_FILE.ppm FRAME [ARG ...]\nFRAME counts from 1. Only run trusted, legally acquired programs.")
+    2
+}
+
+priv fn settings_for(args: [str]) -> Result<RunOptions,str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let settings = RunOptions {
+        visible: args[0] == "play",
+        controller: std.sys.Env.var("ARMARC_CONTROLLER") ?? "",
+        mute: (std.sys.Env.var("ARMARC_MUTE") ?? "") == "1",
+        statistics: (std.sys.Env.var("ARMARC_STATS") ?? "") == "1",
+        queued: (std.sys.Env.var("ARMARC_PRESENT_QUEUE") ?? "") == "1",
+        dxmt: std.sys.Env.var("ARMARC_DXMT") ?? "",
+        launch_token: if args[0] == "play" { std.sys.Env.var("ARMARC_LAUNCH_TOKEN") ?? "" } else { "" },
+        spatial: (std.sys.Env.var("ARMARC_SPATIAL") ?? "") == "1",
+        vsync: (std.sys.Env.var("ARMARC_VSYNC") ?? "") != "0"
+    }
+    if !settings.dxmt.is_empty() && !settings.dxmt.starts_with("/") {
+        return .Err("ARMARC_DXMT must be the absolute path of the native D3D11 library")
+    }
+    if !settings.controller.is_empty() && settings.controller != "0" &&
+        settings.controller != "keyboard" && settings.controller != "1" {
+        return .Err("ARMARC_CONTROLLER must be 0, 1 or keyboard")
+    }
+    let limit = std.sys.Env.var("ARMARC_FRAME_LIMIT") ?? "0"
+    settings.stop_after = std.num.parse_u64(limit) ?? std.u64.MAX
+    if settings.stop_after > 1000000 { return .Err("ARMARC_FRAME_LIMIT must be a decimal count up to 1000000") }
+    let budget = std.sys.Env.var("ARMARC_BUDGET") ?? "2000000000"
+    settings.budget = std.num.parse_u64(budget) ?? 0
+    if settings.budget == 0 || settings.budget > 10000000000 { return .Err("ARMARC_BUDGET must be between 1 and 10000000000") }
+    if args[0] == "capture" {
+        settings.snapshot = args[2].clone()
+        settings.stop_after = std.num.parse_u64(args[3]) ?? 0
+        if settings.snapshot.is_empty() || settings.stop_after == 0 || settings.stop_after > 1000000 {
+            return .Err("Choose a new file and a frame number starting at 1")
+        }
+        if std.sys.Fs.exists(settings.snapshot)? { return .Err("Capture destination already exists") }
+    }
+    settings.trace = (std.sys.Env.var("ARMARC_TRACE") ?? "") == "1"
+    let input = std.sys.Env.var("ARMARC_INPUT") ?? ""
+    if !input.is_empty() {
+        if settings.visible { return .Err("Use run, interpret or capture for keyboard replay") }
+        let data = std.sys.Fs.read_regular_bounded(input, 1048576)?
+        let changes = parse_replay(std.text.from_utf8_lossy(data.view_of()))
+        if changes is .Err(reason) { return .Err(reason.clone()) }
+        let .Ok(list) = move changes else { return .Err("Invalid keyboard replay") }
+        settings.changes = move list
+    }
+    let mouse = std.sys.Env.var("ARMARC_MOUSE") ?? ""
+    if !mouse.is_empty() {
+        if settings.visible { return .Err("Use run, interpret or capture for mouse replay") }
+        let data = std.sys.Fs.read_regular_bounded(mouse, 1048576)?
+        let changes = mouse_replay(std.text.from_utf8_lossy(data.view_of()))
+        if changes is .Err(reason) { return .Err(reason.clone()) }
+        let .Ok(events) = move changes else { return .Err("Invalid mouse replay") }
+        settings.mouse = move events
+    }
+    if args[0] == "run" || args[0] == "interpret" {
+        settings.stdin_file = std.sys.Env.var("ARMARC_STDIN") ?? ""
+    }
+    if !settings.visible {
+        if std.sys.Env.var("ARMARC_TEST_RDRAND") is .Some(raw) {
+            let value: Option<u64> = try std.num.parse_u64(raw)
+            let .Some(bits) = value else { return .Err("Expected an unsigned test RDRAND value") }
+            settings.fixed_random = .Some(bits)
+        }
+        if std.sys.Env.var("ARMARC_TEST_MILLIS") is .Some(raw) {
+            let ms = std.num.parse_u64(raw) ?? std.u64.MAX
+            if ms > 4294967295 { return .Err("Expected a 32-bit test tick count") }
+            settings.fixed_millis = .Some(ms)
+        }
+    }
+    .Ok(move settings)
+}
+
+priv fn engine_job(args: [str], app: Option<ExportedApp>) -> u8 needs { Native, WindowKit, GpuKit, Dxmt, ConsoleKit, AudioKit, ControllerKit, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() < 2 { return help() }
+    let mode = args[0].clone()
+    let valid = match mode {
+        "inspect" | "emit" | "compile" => args.len() == 2,
+        "run" | "interpret" | "play" => true,
+        "capture" => args.len() >= 4,
+        "export" => args.len() == 3,
+        _ => false
+    }
+    if !valid { return help() }
+    let options = settings_for(args)?
+    if options is .Err(reason) {
+        std.sys.Stdio.eprintln(reason)
+        return 2
+    }
+    let .Ok(settings) = move options else { return 2 }
+    let start = std.perf.now_ns()
+    let bytes = if app is .Some(_) { std.sys.Fs.read_regular_bounded_nofollow(args[1], 268435456)? }
+        else { std.sys.Fs.read_regular_bounded(args[1], 268435456)? }
+    // Check the exact immutable bytes passed to the translator, before any
+    // inspection, cache lookup, link or execution. Exports check their own manifest.
+    if app.is_none() && std.sys.Env.var("ARMARC_EXPECTED_SHA256") is .Some(expected) {
+        if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != expected {
+            std.sys.Stdio.eprintln("ArmArc launch canceled: executable changed. Check the file again.")
+            return 9
+        }
+    }
+    if mode == "inspect" {
+        let parsed = xinspect(bytes.view_of())
+        if parsed is .Ok(info) {
+            std.sys.Stdio.write_out("PE machine=${guest_hex(info.machine)} image_bytes=${info.image_size} sections=${info.sections} imports=${info.imports.len()}\n")?
+            if !info.dlls.is_empty() {
+                std.sys.Stdio.write_out("Libraries: ${std.text.join(info.dlls, ", ")}\n")?
+            }
+        }
+    }
+    let attempt = bind_guest(bytes.view_of())
+    if attempt is .Err(reason) {
+        std.sys.Stdio.eprintln("ArmArc cannot translate this program: $reason")
+        return 4
+    }
+    let .Ok(t) = move attempt else { return 4 }
+    let bound = std.perf.now_ns()
+    let native = NativeCode { handle: 0, entry: 0 }
+    if mode != "interpret" {
+        let optimize = (std.sys.Env.var("ARMARC_OPT") ?? "") != "0"
+        let afp = optimize && (std.sys.Env.var("ARMARC_AFP") ?? "") != "0" && cpu_supports_afp()
+        if app is .Some(bundle) {
+            optimize = bundle.optimized
+            afp = bundle.afp
+            if afp && !cpu_supports_afp() {
+                std.sys.Stdio.eprintln("This app needs hardware support for alternate floating-point behavior. Export again on this Mac.")
+                return 5
+            }
+        }
+        let result = if afp { assemble_target(t.graph, t.image.base, optimize, true) }
+            else { assemble_guest(t.graph, t.image.base, optimize) }
+        if result is .Err(reason) {
+            std.sys.Stdio.eprintln(reason)
+            return 4
+        }
+        let .Ok(assembly) = move result else { return 4 }
+        let emitted = std.perf.now_ns()
+        if mode == "inspect" {
+            std.sys.Stdio.write_out("ArmArc can translate ${t.graph.ops.len()} instructions in ${t.graph.blocks.len()} blocks. Runtime support is unverified.\n")?
+            return 0
+        }
+        if mode == "emit" {
+            std.sys.Stdio.write_out(assembly)?
+            return 0
+        }
+        let cache = std.sys.Env.var("ARMARC_NATIVE_CACHE") ?? ""
+        let artifact = if app is .Some(bundle) { exported_artifact(bundle, bytes.view_of(), assembly)? }
+            else { native_cache(bytes.view_of(), assembly, cache)? }
+        if artifact is .Err(reason) {
+            std.sys.Stdio.eprintln(reason)
+            return 5
+        }
+        let .Ok(module) = move artifact else { return 5 }
+        let state = if app is .Some(_) { "embedded" } else if module.hit { "hit" } else { "miss" }
+        let cached = std.perf.now_ns()
+        if settings.statistics {
+            std.sys.Stdio.eprintln("cache=$state load_ns=${bound-start} emit_ns=${emitted-bound} cache_ns=${cached-emitted} asm_bytes=${assembly.len()} instructions_static=${t.graph.ops.len()}")
+        }
+        if mode == "compile" {
+            std.sys.Stdio.write_out("$state ${module.path}\n")?
+            return 0
+        }
+        if mode == "export" {
+            let outcome = export_app(args[2], args[1], bytes.view_of(), module, assembly, optimize, afp)?
+            if outcome is .Err(reason) {
+                std.sys.Stdio.eprintln(reason)
+                return 5
+            }
+            if outcome is .Ok(path) { std.sys.Stdio.write_out("$path\n")? }
+            return 0
+        }
+        let code = link_native(module)
+        if code is .Err(reason) {
+            std.sys.Stdio.eprintln(reason)
+            return 5
+        }
+        let .Ok(linked) = code else { return 5 }
+        native = linked
+    }
+    defer {
+        if native.handle != 0 { let _ = Native.close(native.handle) }
+    }
+    let argv: Vec<str> = [if app is .Some(bundle) { bundle.name.clone() } else { args[1].clone() }]
+    let first: u64 = if mode == "capture" { 4 } else { 2 }
+    for i in first..args.len() { argv.push(args[i].clone()) }
+    let ready = prepare_guest(move t, guest_command(argv), settings.budget)
+    if ready is .Err(reason) {
+        std.sys.Stdio.eprintln(reason)
+        return 5
+    }
+    let .Ok(g) = move ready else { return 5 }
+    let assets = std.sys.Env.var("ARMARC_ASSETS") ?? ""
+    if !assets.is_empty() {
+        let snapshot = win_assets_load(mut g.win, assets)?
+        if snapshot is .Err(reason) {
+            std.sys.Stdio.eprintln(reason)
+            return 5
+        }
+        if settings.statistics && snapshot is .Ok(n) { std.sys.Stdio.eprintln("assets=$n") }
+    }
+    if settings.statistics { std.sys.Stdio.eprintln("setup_ns=${std.perf.now_ns() - start}") }
+    launch_guest(move g, native, settings)?
+}
+
+priv fn engine_cli(args: [str]) -> u8 needs { Native, WindowKit, GpuKit, Dxmt, ConsoleKit, AudioKit, ControllerKit, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let current = current_export()?
+    match move current {
+        .Ok(.None) => engine_job(args, .None)?,
+        .Ok(.Some(app)) => {
+            let launch: Vec<str> = ["play", app.guest.clone()]
+            for arg in args { if !arg.starts_with("-psn_") { launch.push(arg.clone()) } }
+            engine_job(launch, .Some(move app))?
+        },
+        .Err(reason) => {
+            std.sys.Stdio.eprintln(reason)
+            5
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide { Native, WindowKit, GpuKit, Dxmt, ConsoleKit, AudioKit, ControllerKit, std.os.Libc } {
+            engine_cli(std.os.args()) catch {
+                std.sys.IoError { path, kind, .. } => {
+                    std.sys.Stdio.eprintln("ArmArc I/O failure at $path ($kind)")
+                    6
+                }
+            }
+        }
+    }
+}

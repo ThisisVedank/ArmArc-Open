@@ -1,0 +1,181 @@
+namespace engine
+
+priv struct AmCase {
+    k: str
+    w: u64
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    incoming: u64 = 0
+    result: Option<u64> = .None
+    flags: u64 = 0
+    live: u64 = AM_ALL
+    arity: u64 = 2
+    source_width: u64 = 0
+    ax: u64 = 0
+    dx: u64 = 0
+    ax_out: Option<u64> = .None
+    dx_out: Option<u64> = .None
+    fault: bool = false
+}
+
+priv fn am_cases() -> Vec<AmCase> {
+    let max = std.u64.MAX
+    let top: u64 = 0x8000000000000000
+    [
+        AmCase { k:"add", w:1, a:127, b:1, result:.Some(128), flags:0x880 },
+        AmCase { k:"adc", w:1, result:.Some(0), flags:0x44 },
+        AmCase { k:"sbb", w:1, b:255, incoming:1, result:.Some(0), flags:0x45 },
+        AmCase { k:"adc", w:2, a:65535, incoming:1, result:.Some(0), flags:0x45 },
+        AmCase { k:"sbb", w:2, b:65535, incoming:1, result:.Some(0), flags:0x45 },
+        AmCase { k:"sub", w:4, a:0x80000000, b:1, result:.Some(0x7fffffff), flags:0x804 },
+        AmCase { k:"neg", w:8, a:top, result:.Some(top), flags:0x885 },
+        AmCase { k:"inc", w:1, a:255, incoming:1, result:.Some(0), flags:0x45 },
+        AmCase { k:"dec", w:2, result:.Some(65535), flags:0x84 },
+        AmCase { k:"test", w:2, a:0x20, b:0x10, incoming:0x801, flags:0x44 },
+        AmCase { k:"cmp", w:8, a:top, b:top, flags:0x40, live:AM_ZF },
+        AmCase { k:"xor", w:4, a:1, b:3, result:.Some(2) },
+        AmCase { k:"bt", w:8, a:top, b:127, incoming:0x840, flags:0x841 },
+        AmCase { k:"bt", w:2, a:1, b:17, incoming:0x41, flags:0x40 },
+        AmCase { k:"rol", w:1, a:128, b:1, incoming:0x44, result:.Some(1), flags:0x845 },
+        AmCase { k:"ror", w:2, a:1, b:1, result:.Some(0x8000), flags:0x801 },
+        AmCase { k:"sar", w:1, a:0x81, b:1, result:.Some(0xc0), flags:0x85 },
+        AmCase { k:"shr", w:8, a:top, b:1, result:.Some(top / 2), flags:0x804 },
+        AmCase { k:"shl", w:2, a:1, b:32, incoming:0x8c5, result:.Some(1), flags:0x8c5 },
+        AmCase { k:"shld", w:2, a:0x8001, b:0xcafe, c:1, result:.Some(3), flags:0x805 },
+        AmCase { k:"shrd", w:4, a:1, b:1, c:1, result:.Some(0x80000000), flags:0x885 },
+        AmCase { k:"shld", w:2, a:0x123, b:0x4567, c:19, result:.Some(0x2b38) },
+        AmCase { k:"movsx", w:8, b:0x80, source_width:1, result:.Some(max-127) },
+        AmCase { k:"movzx", w:4, b:0xffff, source_width:2, result:.Some(65535) },
+        AmCase { k:"bswap", w:4, a:0x10203040, result:.Some(0x40302010) },
+        AmCase { k:"imul", w:4, a:0x80000000, b:0xffffffff, result:.Some(0x80000000), flags:0x801 },
+        AmCase { k:"imul", w:2, arity:3, b:0xfffb, c:3, result:.Some(0xfff1) },
+        AmCase { k:"mul", w:1, arity:1, a:2, ax:0xdead00ff, ax_out:.Some(0xdead01fe), flags:0x801 },
+        AmCase { k:"imul", w:2, arity:1, a:0xffff, ax:0xdead8000, dx:0x12345, dx_out:.Some(0x10000), flags:0x801 },
+        AmCase { k:"imul", w:8, arity:1, a:max, ax:top, flags:0x801 },
+        AmCase { k:"mul", w:8, arity:1, a:max, ax:max, ax_out:.Some(1), dx_out:.Some(max-1), flags:0x801 },
+        AmCase { k:"idiv", w:1, arity:1, a:2, ax:0xfff9, ax_out:.Some(0xfffd) },
+        AmCase { k:"idiv", w:2, arity:1, a:0xfffc, ax:0xffed, dx:0xffff, ax_out:.Some(4), dx_out:.Some(0xfffd) },
+        AmCase { k:"idiv", w:4, arity:1, a:3, ax:max-6, dx:max, ax_out:.Some(0xfffffffe), dx_out:.Some(0xffffffff) },
+        AmCase { k:"div", w:8, arity:1, a:3, dx:1, ax_out:.Some(max/3), dx_out:.Some(1) },
+        AmCase { k:"idiv", w:8, arity:1, a:max-2, dx:1, ax_out:.Some(max-max/3+1), dx_out:.Some(1) },
+        AmCase { k:"idiv", w:8, arity:1, a:3, dx:max, ax_out:.Some(max-max/3+1), dx_out:.Some(max) },
+        AmCase { k:"div", w:8, arity:1, a:max, dx:max-1, ax:max },
+        AmCase { k:"div", w:2, arity:1, a:0, ax:123, dx:7, fault:true },
+        AmCase { k:"div", w:8, arity:1, a:3, ax:1, dx:3, fault:true },
+        AmCase { k:"idiv", w:4, arity:1, a:0xffffffff, ax:0x80000000, dx:0xffffffff, fault:true },
+        AmCase { k:"idiv", w:8, arity:1, a:max, ax:top, dx:max, fault:true },
+        AmCase { k:"cwd", w:2, ax:0x8000, dx:0x12345, dx_out:.Some(0x1ffff) },
+        AmCase { k:"cdq", w:4, ax:0x80000000, dx:max, dx_out:.Some(0xffffffff) },
+        AmCase { k:"cqo", w:8, ax:top, dx_out:.Some(max) }
+    ]
+}
+
+// Use assembler literal loads so the test oracle never depends on the
+// production constant emitter. A failed case returns its 1-based index.
+priv fn am_expect(mut s: str, reg: u64, expected: u64) {
+    s.push("    ldr x12, =$expected\n    cmp x$reg, x12\n    b.ne Lfailed\n")
+}
+
+priv fn am_case_code(mut s: str, v: AmCase, i: u64) {
+    let a = XArg { tag:1, reg:0, width:v.w }
+    let b = if v.arity > 1 { XArg { tag:1, reg:1, width:if v.source_width > 0 { v.source_width } else { v.w } } } else { XArg {} }
+    let c = if v.arity == 3 || v.k == "shld" || v.k == "shrd" { a } else { XArg {} }
+    let op = XIns { pc:i, size:1, kind:v.k.clone(), dst:a, src:b, aux:c }
+    s.push("    mov w20, #$i\n    mov w8, #4242\n    ldr x0, =${v.a}\n    ldr x1, =${v.b}\n    ldr x2, =${v.c}\n")
+    // Every arithmetic case also carries a set direction flag.
+    s.push("    ldr x25, =${v.incoming | 1024}\n    ldr x9, =${v.ax}\n    ldr x10, =${v.dx}\n    str x9, [x19]\n    str x10, [x19, #16]\n")
+    if v.fault { s.push("    adr x26, Ltrapped$i\n") }
+    else { s.push("    adr x26, Lfailed\n") }
+    assert arm_math_mask(mut s, op, v.live)
+    if v.fault { s.push("    b Lfailed\nLtrapped$i:\n") }
+    if v.result is .Some(n) {
+        if v.w < 8 { s.push("    ubfx x0, x0, #0, #${v.w * 8}\n") }
+        am_expect(mut s, 0, n)
+    }
+    s.push("    ldr x9, [x19]\n    ldr x10, [x19, #16]\n    ldr x11, =${v.live | 1024}\n    and x25, x25, x11\n")
+    am_expect(mut s, 8, 4242)
+    am_expect(mut s, 9, v.ax_out ?? v.ax)
+    am_expect(mut s, 10, v.dx_out ?? v.dx)
+    am_expect(mut s, 25, v.flags | 1024)
+}
+
+priv fn am_native_suite() -> str {
+    let s = r#".text
+.p2align 2
+.globl _main
+_main:
+    stp x19, x20, [sp, #-160]!
+    stp x25, x26, [sp, #16]
+    add x19, sp, #32
+"#
+    let vectors = am_cases()
+    for i in 0..vectors.len() { am_case_code(mut s, vectors[i], i + 1) }
+    // Each output bit indicates that the respective condition is true.
+    let states = [0u64, AM_CF, AM_PF, AM_ZF, AM_SF, AM_OF]
+    let answers = [0xaaaau64, 0xaa66, 0xa6aa, 0x6a5a, 0x59aa, 0x5aa9]
+    for i in 0..states.len() {
+        s.push("    mov w20, #${100 + i}\n    mov w25, #${states[i]}\n    mov x11, xzr\n")
+        for cc in 0..16 {
+            assert arm_condition(mut s, cc)
+            s.push("    orr x11, x11, x3, lsl #$cc\n")
+        }
+        am_expect(mut s, 11, answers[i])
+        s.push("    mov w20, #${110 + i}\n    mov x11, xzr\n")
+        for cc in 0..16 {
+            assert arm_jump_false(mut s, cc)
+            s.push("    orr x11, x11, #${1u64 << cc}\n91:\n")
+        }
+        am_expect(mut s, 11, answers[i])
+    }
+    am_select_suite(mut s)
+    am_shift_suite(mut s)
+    s.push(r#"    mov w20, #0
+Lfailed:
+    mov w0, w20
+    ldp x25, x26, [sp, #16]
+    ldp x19, x20, [sp], #160
+    ret
+Lfault:
+    br x26
+"#)
+    s
+}
+
+@target(os: "macos")
+@timeout(ms: 30000)
+test "native ARM64 arithmetic preserves registers, flags and precise divide faults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("armarc-math-")?
+        defer { dir.close_quiet() }
+        std.sys.write_text(dir.join("suite.s")?, am_native_suite())?
+        let build = std.sys.command("/usr/bin/xcrun")
+        build.cwd = dir.path().clone()
+        build.timeout_ns = 20000000000
+        build.args = ["clang", "-arch", "arm64", "suite.s", "-o", "suite"]
+        let built = std.sys.Process.run_status(build)?
+        if built.status != .Code(0) { std.sys.Stdio.eprintln(built.stderr) }
+        assert built.status == .Code(0)
+        let cmd = std.sys.command(dir.join("suite")?)
+        cmd.timeout_ns = 3000000000
+        let output = std.sys.Process.run_status(cmd)?
+        assert output.status == .Code(0)
+    }
+}
+
+test "math rejects unsupported forms and elides dead flag work" {
+    let s = ""
+    let arg = XArg { tag:1, reg:0, width:4 }
+    let op = XIns { pc:0, size:1, kind:"cmp", dst:arg, src:arg }
+    assert arm_math_mask(mut s, op, 0) && s.is_empty()
+    assert !arm_condition(mut s, 16)
+    assert !arm_jump_false(mut s, 16)
+    op.kind = "bt"
+    op.dst.tag = 3
+    assert !arm_math_mask(mut s, op, AM_ALL)
+    op.dst = arg
+    op.src.tag = 2
+    assert arm_math_mask(mut s, op, AM_ALL) && s.contains("bfi x25")
+    op.kind = "unsupported"
+    assert !arm_math_mask(mut s, op, 0)
+}

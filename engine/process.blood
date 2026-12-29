@@ -1,0 +1,227 @@
+namespace engine
+
+priv struct Translation {
+    image: XModule
+    graph: XGraph
+}
+
+priv struct Guest {
+    unsupported_service: bool = false
+    regs: Vec<u64>
+    callbacks: Vec<CallbackFrame> = []
+    stack_bottom: u64
+    stack_top: u64
+    arena: VirtualState = VirtualState {}
+    win: WinState
+    controller: XInput = XInput {}
+    audio: AudioState = AudioState {}
+    d3d: D3DState
+    d11: D11State = D11State {}
+    image: XModule
+    graph: XGraph
+}
+
+priv fn guest_hex(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_be(n)
+    "0x${std.enc.hex_str(b.view_of())}"
+}
+
+priv fn bind_guest(input: [u8]) -> Result<Translation, str> {
+    let loaded = xload(input)
+    if loaded is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(m) = move loaded else { return .Err("Cannot load image") }
+    let terminal: Set<u64> = Set.new()
+    let blocked: Vec<str> = []
+    for i in 0..m.imports.len() {
+        let f = m.imports[i]
+        let d3d = f.dll == "d3d9.dll" && f.name == "Direct3DCreate9"
+        let d11 = f.dll == "d3d11.dll" && f.name == "D3D11CreateDeviceAndSwapChain"
+        if !d3d && !d11 && !virtual_supported(f.dll, f.name) && xinput_arity(f.dll, f.name).is_none() && !audio_supported(f.dll, f.name) && !win_supported(f.dll, f.name) {
+            if blocked.len() < 6 { blocked.push("${f.dll}!${f.name}") }
+            continue
+        }
+        let off = f.slot - m.base
+        if f.name == "ExitProcess" && (m.permissions[off / 4096] & 2) == 0 {
+            let _ = terminal.insert(f.slot)
+        }
+        // These are synthetic guest tokens, never host function pointers.
+        m.bytes.put_u64_le(off, if d3d { XD3D_GATE } else if d11 { XD11_GATE } else { XIMPORT + 8 * i })
+    }
+    if !blocked.is_empty() { return .Err("Unsupported imports: ${std.text.join(blocked, ", ")}") }
+    let lifted = if terminal.is_empty() {
+        xlift(m.bytes, m.permissions, m.base, [m.entry])
+    } else {
+        xlift_bound(m.bytes, m.permissions, m.base, [m.entry], terminal)
+    }
+    if lifted is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(initial) = move lifted else { return .Err("Cannot lift entry point") }
+    let callbacks = xcallback_graph(m, terminal, move initial)
+    if callbacks is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(with_callbacks) = move callbacks else { return .Err("Cannot lift guest callbacks") }
+    let switches = xswitch_graph(m, terminal, move with_callbacks)
+    if switches is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(g) = move switches else { return .Err("Cannot lift switch targets") }
+    .Ok(Translation { image: move m, graph: move g })
+}
+
+priv fn guest_pages(mut m: XModule, count: u64, mode: u8) -> u64 {
+    let before = m.bytes.len()
+    m.bytes.resize_u8(before + 4096 * count, 0)
+    for _ in 0..count { m.permissions.push(mode) }
+    m.base + before
+}
+
+priv fn prepare_guest(move t: Translation, command: str, budget: u64) -> Result<Guest, str> {
+    let Translation { image, graph } = move t
+    // Guard pages separate the PE, synthetic COM objects, 8 MiB heap and
+    // 2 MiB stack. Initialization runs before the guest has control.
+    let _ = guest_pages(mut image, 1, 0)
+    let objects = guest_pages(mut image, 16, 1)
+    let _ = guest_pages(mut image, 1, 0)
+    let arena = VirtualState {}
+    let textures: u64 = 0
+    let graphics: u64 = 0
+    for imp in image.imports {
+        if imp.dll == "kernel32.dll" && imp.name == "VirtualAlloc" && arena.size == 0 {
+            let pages = (image.base + image.bytes.len()) / 4096
+            let _ = guest_pages(mut image, (16 - pages % 16) % 16, 0)
+            if XGATE - image.base - image.bytes.len() < 100663296 { return .Err("No space for the virtual allocation arena") }
+            arena.start = guest_pages(mut image, 16384, 0)
+            arena.size = 67108864
+            let _ = guest_pages(mut image, 1, 0)
+        }
+        if imp.dll == "d3d9.dll" && textures == 0 {
+            textures = guest_pages(mut image, 1024, 3)
+            let _ = guest_pages(mut image, 1, 0)
+        }
+        if imp.dll == "d3d11.dll" && graphics == 0 {
+            graphics = guest_pages(mut image, 257, 1)
+            let _ = guest_pages(mut image, 1, 0)
+        }
+    }
+    let heap = guest_pages(mut image, 2048, 3)
+    let heap_end = guest_pages(mut image, 1, 0)
+    let bottom = guest_pages(mut image, 512, 3)
+    let top = guest_pages(mut image, 1, 0)
+    let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+    regs[XRIP] = image.entry
+    regs[XBASE] = image.base
+    regs[XLIMIT] = image.base + image.bytes.len()
+    regs[XLEFT] = budget
+    regs[4] = top - 40
+    image.bytes.put_u64_le(regs[4] - image.base, XRETURN)
+    let host = win_init(mut regs, mut image.bytes, image.permissions, heap, heap_end, command)
+    if host is .Err(reason) { return .Err(reason.clone()) }
+    let glue = d3d_init(mut image.bytes, image.base, objects)
+    if glue is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(win) = move host else { return .Err("Windows startup failed") }
+    let .Ok(d3d) = move glue else { return .Err("Direct3D startup failed") }
+    if textures != 0 {
+        let locked = d3d_texture_heap(mut d3d, image.bytes, image.permissions, textures, 4194304)
+        if locked is .Err(reason) { return .Err(reason.clone()) }
+    }
+    let d11 = if graphics == 0 { D11State {} } else {
+        let start = d11_init(mut image.bytes, image.base, graphics)
+        if start is .Err(reason) { return .Err(reason.clone()) }
+        let .Ok(state) = move start else { return .Err("Direct3D 11 startup failed") }
+        move state
+    }
+    .Ok(Guest { regs: move regs, win: move win,
+        stack_bottom: bottom, stack_top: top, arena: move arena, d3d: move d3d, d11: move d11, image: move image, graph: move graph })
+}
+
+priv const HOST_RESUME: u64 = 0
+priv const HOST_BLIT: u64 = 1
+priv const HOST_EXIT: u64 = 2
+priv const HOST_WAIT: u64 = 3
+priv const HOST_WRITE: u64 = 4
+priv const HOST_PRESENT: u64 = 5
+priv const HOST_READBACK: u64 = 6
+priv const HOST_CONSOLE: u64 = 7
+priv const HOST_D11_PRESENT: u64 = 10
+priv const HOST_D11_COPY: u64 = 11
+
+// All API calls arrive here with their Windows stack still intact. Capture
+// the return address first in case the API writes into an aliased buffer.
+priv fn guest_service(mut p: Guest) -> Result<u64, str> needs { AudioKit } {
+    let pc = p.regs[XRIP]
+    if pc == XCALL_RETURN { return guest_callback_end(mut p) }
+    if pc == XRETURN {
+        p.win.exit_code = p.regs[0] & 0xffffffff
+        return .Ok(HOST_EXIT)
+    }
+    let d3d = pc >= XD3D_GATE && pc < XD3D_GATE + 65536
+    let d11 = pc >= XD11_GATE && pc < XD11_GATE + 65536
+    if !d3d && !d11 && (pc < XIMPORT || (pc - XIMPORT) % 8 != 0 || (pc - XIMPORT) / 8 >= p.image.imports.len()) {
+        return .Err("Control transfer outside translated code at ${guest_hex(pc)}")
+    }
+    let sp = p.regs[4]
+    let .Some(at) = win_span(p.image.base, p.image.bytes.len(), p.image.permissions, sp, 8, 1) else {
+        return .Err("Invalid API return slot at ${guest_hex(sp)}")
+    }
+    let next = std.bytes.load_u64_le(p.image.bytes, at)
+    let result = if d11 {
+        d11_call(mut p.d11, pc, mut p.regs, mut p.image.bytes, p.image.permissions)
+    } else if d3d {
+        d3d_call(mut p.d3d, pc, mut p.regs, mut p.image.bytes, p.image.permissions)
+    } else {
+        let imp = p.image.imports[(pc - XIMPORT) / 8]
+        if virtual_supported(imp.dll, imp.name) {
+            virtual_call(mut p.arena, imp.dll, imp.name, mut p.regs, mut p.image.bytes, mut p.image.permissions)
+        } else if xinput_arity(imp.dll, imp.name).is_some() {
+            xinput_call(mut p.controller, imp.name, mut p.regs, mut p.image.bytes, p.image.permissions)
+        } else if audio_supported(imp.dll, imp.name) {
+            audio_call(mut p.audio, imp.name, mut p.regs, mut p.image.bytes, p.image.permissions, p.win.elapsed_ns)
+        } else {
+            win_call(mut p.win, imp.dll, imp.name, mut p.regs, mut p.image.bytes, p.image.permissions)
+        }
+    }
+    if result is .Err(reason) {
+        p.unsupported_service = unsupported_service(reason)
+        return .Err("${guest_hex(next)}: $reason")
+    }
+    let .Ok(event) = result else { return .Err("Invalid Windows service") }
+    p.regs[4] = sp + 8
+    p.regs[XRIP] = next
+    if d3d || d11 {
+        if event == 1 { return .Ok(if d11 { HOST_D11_PRESENT } else { HOST_PRESENT }) }
+        if event == 2 { return .Ok(if d11 { HOST_D11_COPY } else { HOST_READBACK }) }
+        if event != 0 { return .Err("Unsupported Direct3D event $event") }
+    }
+    if event == HOST_CALLBACK { return guest_callback(mut p) }
+    .Ok(event)
+}
+
+// Match the usual Win32 quoting rules, including a run of backslashes
+// immediately before a double quote or the closing delimiter.
+priv fn win_quote(arg: str) -> str {
+    if !arg.is_empty() && !arg.contains(" ") && !arg.contains("\t") && !arg.contains("\"") { return arg.clone() }
+    let out: Vec<u8> = []
+    out.push(34)
+    let slash: u64 = 0
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == 92 { slash += 1
+            continue }
+        for _ in 0..slash { out.push(92) }
+        if b == 34 {
+            for _ in 0..slash + 1 { out.push(92) }
+        }
+        slash = 0
+        out.push(b)
+    }
+    for _ in 0..slash * 2 { out.push(92) }
+    out.push(34)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn guest_command(args: [str]) -> str {
+    let command = ""
+    for i in 0..args.len() {
+        if i > 0 { command.push(" ") }
+        let item = if i == 0 { std.path.file_name(args[i]) ?? args[i].clone() } else { args[i].clone() }
+        command.push(win_quote(item))
+    }
+    command
+}

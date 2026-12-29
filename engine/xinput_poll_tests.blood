@@ -1,0 +1,64 @@
+namespace engine
+
+test "XInput physical normalized inputs quantize to signed axes and byte triggers" {
+    assert xi_axis(-2.0) == 0x8000 && xi_axis(-1.0) == 0x8000
+    assert xi_axis(-0.5) == 0xc000 && xi_axis(-0.000001) == 0
+    assert xi_axis(0.0) == 0 && xi_axis(0.5) == 0x4000
+    assert xi_axis(1.0) == 0x7fff && xi_axis(3.0) == 0x7fff
+    assert xi_trigger(0.0) == 0 && xi_trigger(-3.0) == 0
+    assert xi_trigger(0.5) == 128 && xi_trigger(1.5) == 255
+    for bad in [0x7fc00000u32, 0x7f800000u32, 0xff800000u32] {
+        assert xi_axis(std.f32.from_bits(bad)) == 0
+        assert xi_trigger(std.f32.from_bits(bad)) == 0
+    }
+    assert xi_due(.None, 0)
+    assert !xi_due(.Some(0), 3999999)
+    assert xi_due(.Some(1), 4000001)
+    assert xi_due(.Some(55), 0)
+}
+
+test "XInput deterministic keyboard rows are immediate and leave host keys alone" {
+    provide { ControllerKit } {
+        let pad = XInput {}
+        let keys: Vec<u8> = Vec.filled(256, 0)
+        xinput_poll(mut pad, "", keys, 0)
+        assert pad.slots[0].token == 0
+        for code in [0x26u64,0x27,0x0d,0x08,0x5a,0x56,0x51,0x45,0x20,0x42,0x58,0x59,0x10,0x11,0x41,0x57,0x4c,0x4b] {
+            keys[code] = 1
+        }
+        xinput_poll(mut pad, "keyboard", keys, 0)
+        assert pad.slots[0].packet == 1
+        assert pad.slots[0].frame.buttons == 0xfffff3f9
+        assert pad.slots[0].frame.left == 0x7fff8000
+        assert pad.slots[0].frame.right == 0x80007fff
+        assert pad.slots[1].token == 0
+        xinput_poll(mut pad, "keyboard", keys, 0)
+        assert pad.slots[0].packet == 1 && keys[0x20] == 1
+        for code in [0x28u64,0x25,0x44,0x53,0x4a,0x49] { keys[code] = 1 }
+        xinput_poll(mut pad, "keyboard", keys, 0)
+        assert pad.slots[0].packet == 2
+        assert pad.slots[0].frame.left == 0 && pad.slots[0].frame.right == 0
+        assert pad.slots[0].frame.buttons == 0xfffff3f0
+        xinput_poll(mut pad, "true", keys, 0)
+        assert pad.slots[0].token == 0 && pad.previous_poll.is_none()
+        assert xi_keyboard([]).buttons == 0
+    }
+}
+
+test "XInput reserves stable player slots across removal and discovery reordering" {
+    let pad = XInput {}
+    for i in 0..4 { xi_update(mut pad, i, (i + 1) * 10, XiFrame {}, XI_BUTTONS) }
+    let roster = XiRoster {}
+    for id in [55u64,40,10,55,44,33,77,88] {
+        xi_add(mut roster, pad, XiDevice { token: id, profile: XiObject { raw: id } })
+    }
+    xi_assign(mut roster)
+    let expected: [u64; 4] = [10,55,44,40]
+    for i in 0..4 {
+        let .Some(device) = roster.active[i] else {
+            assert false
+            return
+        }
+        assert device.token == expected[i]
+    }
+}

@@ -1,0 +1,115 @@
+namespace revisions
+
+// Three consecutive rounds place every revision in every slot for each
+// workload. Reverse the rotation for the next three to cover all six orders.
+priv fn revision_at(round: u64, work: u64, position: u64) -> u64 {
+    let step: u64 = if round / 3 % 2 == 0 { 1 } else { 2 }
+    (round + work + position * step) % 3
+}
+
+priv fn command(base: str, rev: str, w: Work, log: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("$base/bin/$rev")
+    cmd.cwd = base.clone()
+    cmd.args = ["run", "$base/guests/${w.file}", w.flag.clone()]
+    cmd.timeout_ns = 180000000000
+    cmd.stdout = .File { path: "$log.stdout" }
+    cmd.stderr = .File { path: "$log.stderr" }
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "TZ=UTC", "ARMARC_STATS=1",
+        "ARMARC_OPT=1", "ARMARC_BUDGET=4000000000", "ARMARC_MUTE=1",
+        "ARMARC_VSYNC=0", "ARMARC_FRAME_LIMIT=0", "ARMARC_NATIVE_CACHE=$base/cache-${w.name}-$rev"
+    ]
+    for key in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd
+}
+
+priv fn sample(base: str, w: Work, rev: str, phase: str, trial: u64, order: u64, mut raw: str) -> Option<Measurement>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let log = "$base/logs/${w.name}-$rev-$phase-$trial"
+    let cache = if phase == "prime" { "miss" } else { "hit" }
+    let cmd = command(base, rev, w, log)
+    let begin = std.perf.now_ns()
+    let result = std.sys.Process.run_status(cmd)?
+    let total = std.perf.now_ns() - begin
+    let out = std.sys.Fs.read_regular_bounded_nofollow("$log.stdout", 4096)?
+    let err = std.sys.Fs.read_regular_bounded_nofollow("$log.stderr", 65536)?
+    let stats = std.text.from_utf8_lossy(err.view_of())
+    let .Some(m) = checked(w, result.status, out.view_of(), stats, cache, total) else {
+        std.sys.Stdio.eprintln("Invalid ${w.name} $rev $phase $trial (status ${result.status}, expected cache=$cache). See $log.stdout and $log.stderr")
+        return .None
+    }
+    raw.push("${w.name}\t$rev\t$phase\t$trial\t$order\t$cache\t0\t${w.instructions}\t${w.events}\t${m.static_ops}\t${m.assembly}")
+    raw.push("\t${out.len()}\t${digest(out.view_of())}\t${m.setup}\t${m.cache_ns}\t${m.run}\t${m.dispatch}\t${m.total}")
+    if w.timed {
+        raw.push("\t${m.clock.hz}\t${m.clock.ticks}\t${m.clock.ns}\n")
+    } else {
+        raw.push("\t\t\t\n")
+    }
+    .Some(m)
+}
+
+priv fn collect(base: str, works: [Work], trials: u64, mut raw: str) -> Option<Vec<Sample>>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let names = revisions_list()
+    let rows: Vec<Sample> = []
+    for i in 0..(trials + 2) {
+        let phase = if i == 0 { "prime" } else if i == 1 { "warmup" } else { "warm" }
+        let trial: u64 = if i < 2 { 0 } else { i - 1 }
+        let round: u64 = if i < 2 { i + 4 } else { i - 2 }
+        for offset in 0..works.len() {
+            let w = (offset + round) % works.len()
+            for pos in 0..names.len() {
+                let r = revision_at(round, w, pos)
+                let .Some(m) = sample(base, works[w], names[r], phase, trial, pos + 1, mut raw)? else { return .None }
+                // Static graph size may change between compiler revisions.
+                // Within an engine, the same translation must be reused.
+                for old in rows {
+                    if old.work != w || old.revision != r { continue }
+                    if old.value.assembly != m.assembly || old.value.static_ops != m.static_ops || old.value.clock.hz != m.clock.hz {
+                        std.sys.Stdio.eprintln("Translation metadata or frequency changed for ${works[w].name} ${names[r]}.")
+                        return .None
+                    }
+                    break
+                }
+                rows.push(Sample { work: w, revision: r, trial, value: m })
+            }
+        }
+    }
+    .Some(move rows)
+}
+
+priv fn cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 2 || args[0] != "--trials" { return 2 }
+    let trials = std.num.parse_u64(args[1]) ?? 0
+    if trials < 2 || trials > 100 { return 2 }
+    let exe = std.path.resolve(std.sys.Process.self_path()?)?
+    let .Ok(bin) = try std.path.parent(exe) else { return 2 }
+    let .Ok(base) = try std.path.parent(bin) else { return 2 }
+    let works = workloads()
+    let before = manifest(base, works)?
+    std.sys.Fs.write_atomic("$base/binaries.sha256", before)?
+    let raw = "workload\trevision\tphase\ttrial\torder\tcache\texit\tinstructions\thost_events\tinstructions_static\tasm_bytes\tstdout_bytes\tstdout_sha256\tsetup_ns\tcache_ns\trun_ns\tdispatch_ns\ttotal_ns\tqpc_hz\tqpc_ticks\tqpc_ns\n"
+    std.sys.Stdio.eprintln("Checking 9 private caches and timing $trials warm rounds.")
+    let .Some(rows) = collect(base, works, trials, mut raw)? else { return 3 }
+    if manifest(base, works)? != before {
+        std.sys.Stdio.eprintln("An engine or game changed during measurement. Discarding the batch.")
+        return 3
+    }
+    let report = summary(works, rows, trials)
+    std.sys.Fs.write_atomic("$base/raw.tsv", raw)?
+    std.sys.Fs.write_atomic("$base/summary.tsv", report)?
+    std.sys.Stdio.write_out(report)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cli(std.os.args()) catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("Revision benchmark: $path: $kind")
+            4
+        }
+    }
+}

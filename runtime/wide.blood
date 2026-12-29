@@ -1,0 +1,38 @@
+namespace runtime
+
+// Register numbers 0..15 use x86 ModR/M order. 16 means no register,
+// 17 means next-instruction RIP. Displacements are sign extended to u64.
+pub struct WideOp {
+    pub kind: str
+    pub dst: u64 = 16
+    pub src: u64 = 16
+    pub imm: u64 = 0
+    pub width: u64 = 8
+    pub size: u64
+}
+
+pub struct WideStep {
+    pub pc: u64
+    pub target: u64
+    pub op: WideOp
+}
+
+pub struct Region {
+    pub start: u64
+    pub writable: bool
+    pub bytes: Vec<u8>
+}
+
+pub struct Layout {
+    pub regions: Vec<Region>
+    pub imports: Map<u64, str>
+}
+
+pub struct WideResult {
+    pub value: u32
+    pub output: Vec<u8>
+    pub fault: bool
+}
+
+pub const STACK_BASE: u64 = 0x00007fff00000000
+pub const STACK_SIZE: u64 = 65536

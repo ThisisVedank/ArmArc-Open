@@ -1,0 +1,122 @@
+namespace verify
+
+// A strict reader for the native engine's own capture output. No image
+// assets or upstream code are needed to check the replay.
+priv const HEADER: str = "P6\n800 800\n255\n"
+priv const EMPTY: u64 = 0x222222
+priv const BROWN: u64 = 0x8b4513
+priv const RED: u64 = 0xff0000
+
+priv fn valid_image(data: [u8]) -> bool {
+    data.len() == HEADER.len() + 800 * 800 * 3 && std.bytes.eq(data[..HEADER.len()], HEADER)
+}
+
+priv fn color(data: [u8], x: u64, y: u64) -> u64 {
+    let i = HEADER.len() + (y * 800 + x) * 3
+    data[i].to_u64() * 65536 + data[i + 1].to_u64() * 256 + data[i + 2].to_u64()
+}
+
+// Adjacent layers in each bottle share a one-pixel white edge.
+priv fn cell(data: [u8], x: u64, y: u64, shade: u64) -> bool {
+    for row in 0..76 {
+        for col in 0..77 {
+            let edge = row == 0 || row == 75 || col == 0 || col == 76
+            let expected = if edge { 0xffffff } else { shade }
+            if color(data, x + col, y + row) != expected { return false }
+        }
+    }
+    true
+}
+
+// Every starting color fills four cells. Two bottles start completely empty.
+priv fn initial(data: [u8]) -> bool {
+    let palette: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for bottle in 0..14 {
+        for layer in 0..4 {
+            let x = 57 + bottle % 7 * 114
+            let y = 87 + bottle / 7 * 400 + layer * 75
+            let shade = color(data, x, y)
+            if !cell(data, x - 38, y - 37, shade) { return false }
+            if bottle >= 12 {
+                if shade != EMPTY { return false }
+                continue
+            }
+            if shade == EMPTY || shade == 0xffffff { return false }
+            let index = palette.len()
+            for i in 0..palette.len() {
+                if palette[i] == shade {
+                    index = i
+                    break
+                }
+            }
+            if index == palette.len() {
+                palette.push(shade)
+                counts.push(0)
+            }
+            counts[index] += 1
+        }
+    }
+    if palette.len() != 12 { return false }
+    for count in counts { if count != 4 { return false } }
+    color(data, 57, 87) == BROWN && color(data, 57, 162) == 0x2f4f4f && color(data, 285, 87) == RED
+}
+
+// The first move is legal but leaves the puzzle unsolvable. The game's
+// renderer paints the full screen red, then fills a 779 by 779 inner box.
+// A move from the third bottle leaves a solution and has no red border.
+priv fn poured(before: [u8], after: [u8], left: u64, shade: u64, warning: bool) -> bool {
+    for y in 0..800 {
+        for x in 0..800 {
+            let from = color(before, x, y)
+            let to = color(after, x, y)
+            if x >= left && x < left + 75 && y >= 51 && y < 125 {
+                if from != shade || to != EMPTY { return false }
+            } else if x >= 590 && x < 665 && y >= 676 && y < 750 {
+                if from != EMPTY || to != shade { return false }
+            } else if x < 10 || y < 10 || x >= 789 || y >= 789 {
+                let expected = if warning { RED } else { EMPTY }
+                if from != EMPTY || to != expected { return false }
+            } else if from != to { return false }
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--compare" { return compare(15) }
+    if args.len() == 1 && args[0] == "--compare-full" { return compare(350) }
+    if args.len() == 1 && args[0] == "--route" {
+        std.sys.Stdio.write_out(route()) catch { std.sys.IoError { .. } => return 2 }
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--victory" { return victory() }
+    if !args.is_empty() { return 1 }
+    let .Ok(a) = try std.sys.Fs.read_regular_bounded_nofollow("initial.ppm", 1920100) else { return 2 }
+    let .Ok(b) = try std.sys.Fs.read_regular_bounded_nofollow("poured.ppm", 1920100) else { return 2 }
+    let .Ok(c) = try std.sys.Fs.read_regular_bounded_nofollow("undo.ppm", 1920100) else { return 2 }
+    let .Ok(d) = try std.sys.Fs.read_regular_bounded_nofollow("solvable.ppm", 1920100) else { return 2 }
+    if !valid_image(a.view_of()) || !valid_image(b.view_of()) || !valid_image(c.view_of()) || !valid_image(d.view_of()) {
+        std.sys.Stdio.eprintln("Expected four 800 by 800 captures in ArmArc's P6 format.")
+        return 3
+    }
+    if !initial(a.view_of()) {
+        std.sys.Stdio.eprintln("Unexpected initial bottle contents or outlines.")
+        return 4
+    }
+    if !poured(a.view_of(), b.view_of(), 20, BROWN, true) {
+        std.sys.Stdio.eprintln("Expected a brown pour and a red unsolvable warning.")
+        return 5
+    }
+    if !std.bytes.eq(a.view_of(), c.view_of()) {
+        std.sys.Stdio.eprintln("Undo did not restore the initial frame.")
+        return 6
+    }
+    if !poured(a.view_of(), d.view_of(), 248, RED, false) {
+        std.sys.Stdio.eprintln("Expected a red pour with no warning or unrelated changes.")
+        return 7
+    }
+    std.sys.Stdio.write_out("PASS 56 cells, 12 colors, 11,100 pixels per pour, 33,159 warning pixels, byte-identical undo.\n") catch { std.sys.IoError { .. } => return 8 }
+    0
+}

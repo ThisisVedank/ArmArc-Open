@@ -1,0 +1,134 @@
+namespace engine
+
+// RFLAGS bits represented by the integer backend. Every other bit is
+// outside the contract of both the interpreter and the native generator.
+priv const XLIFT_CF: u64 = 0x001
+priv const XLIFT_PF: u64 = 0x004
+priv const XLIFT_ZF: u64 = 0x040
+priv const XLIFT_SF: u64 = 0x080
+priv const XLIFT_OF: u64 = 0x800
+
+priv fn xlift_cc(cc: u64) -> u64 {
+    match cc {
+        0 | 1 => XLIFT_OF,
+        2 | 3 => XLIFT_CF,
+        4 | 5 => XLIFT_ZF,
+        6 | 7 => XLIFT_CF | XLIFT_ZF,
+        8 | 9 => XLIFT_SF,
+        10 | 11 => XLIFT_PF,
+        12 | 13 => XLIFT_SF | XLIFT_OF,
+        14 | 15 => XLIFT_SF | XLIFT_OF | XLIFT_ZF,
+        _ => XLIFT_ALL_FLAGS
+    }
+}
+
+// A CL count could be zero. Never discard incoming flags on that path.
+// For counts larger than the operand, retain flags with undefined results.
+priv fn xlift_shift_writes(op: XIns) -> u64 {
+    let arg = if op.kind == "shld" || op.kind == "shrd" { op.aux } else { op.src }
+    if arg.tag != 2 { return 0 }
+    let mask: u64 = if op.dst.width == 8 { 63 } else { 31 }
+    let count = arg.value & mask
+    if count == 0 || count >= op.dst.width * 8 { return 0 }
+    let rotate = op.kind == "rol" || op.kind == "ror"
+    let writes = if rotate { XLIFT_CF } else { XLIFT_ALL_FLAGS ^ XLIFT_OF }
+    if count == 1 { return writes | XLIFT_OF }
+    writes
+}
+
+@derive(Copy)
+priv struct XFlagEffect {
+    reads: u64 = 0
+    writes: u64 = 0
+}
+
+priv fn xlift_effect(op: XIns) -> XFlagEffect {
+    match op.kind {
+        "add" | "sub" | "neg" | "cmp" | "and" | "or" | "xor" | "test" |
+        "comiss" | "comisd" | "ucomiss" | "ucomisd" | "rdrand" =>
+            XFlagEffect { writes: XLIFT_ALL_FLAGS },
+        "adc" | "sbb" => XFlagEffect { reads: XLIFT_CF, writes: XLIFT_ALL_FLAGS },
+        "inc" | "dec" => XFlagEffect { writes: XLIFT_ALL_FLAGS ^ XLIFT_CF },
+        "bt" => XFlagEffect { writes: XLIFT_CF },
+        "mul" | "imul" => XFlagEffect { writes: XLIFT_CF | XLIFT_OF },
+        "shl" | "shr" | "sar" | "rol" | "ror" | "shld" | "shrd" =>
+            XFlagEffect { writes: xlift_shift_writes(op) },
+        "jcc" | "cmovcc" | "setcc" => XFlagEffect { reads: xlift_cc(op.cc) },
+        "mov" | "movsx" | "movzx" | "lea" | "xchg" | "bswap" | "not" |
+        "div" | "idiv" | "cwd" | "cdq" | "cqo" | "nop" | "push" | "pop" |
+        "call" | "leave" | "ret" | "jmp" | "loop" | "int3" | "cpuid" |
+        "rep_stos" | "rep_movs" | "lods" | "stos" => XFlagEffect {},
+        // Other XMM operations in the decoder preserve RFLAGS. A new
+        // integer instruction might observe every incoming flag.
+        _ => if xsimd_operation(op) { XFlagEffect {} }
+            else { XFlagEffect { reads: XLIFT_ALL_FLAGS } }
+    }
+}
+
+// Direct jumps have a single outgoing target. Store the reverse edges as
+// lists of instruction indices, plus at most one predecessor by fallthrough.
+@derive(Copy)
+priv struct XFlagNode {
+    first: u64
+    next: u64
+    fallthrough: bool = false
+    keeps: u64 = 0
+    needed: u64 = 0
+    after: u64 = 0
+}
+
+priv fn xlift_propagate(mut nodes: Vec<XFlagNode>, mut todo: Vec<u64>, i: u64, requested: u64) {
+    nodes[i].after |= requested
+    let before = nodes[i].needed | (nodes[i].keeps & requested)
+    if before != nodes[i].needed {
+        nodes[i].needed = before
+        todo.push(i)
+    }
+}
+
+// A changed flag requirement travels backwards at most once per bit per
+// edge. Cycles converge without recursively walking the guest call stack.
+priv fn xlift_flags(ops: [XIns], pcmap: Map<u64, u64>) -> Vec<u64> {
+    let count = ops.len()
+    let nodes = Vec.filled(count, XFlagNode { first: count, next: count })
+    let todo: Vec<u64> = []
+    for i in 0..count {
+        let op = ops[i]
+        let effect = xlift_effect(op)
+        nodes[i].keeps = XLIFT_ALL_FLAGS ^ effect.writes
+        let external = op.kind == "call" || xlift_ends(op)
+        if op.kind == "jmp" || xlift_conditional(op) {
+            let target = if op.dst.tag == 2 { pcmap.get(op.dst.value) ?? count } else { count }
+            if target < count {
+                nodes[i].next = nodes[target].first
+                nodes[target].first = i
+            } else {
+                external = true
+            }
+        }
+        if !external && op.kind != "jmp" {
+            if i + 1 < count && ops[i + 1].pc == op.pc + op.size {
+                nodes[i + 1].fallthrough = true
+            } else {
+                external = true
+            }
+        }
+        // Preserve all five bits at calls, returns and unknown transfers.
+        if external { nodes[i].after = XLIFT_ALL_FLAGS }
+        nodes[i].needed = effect.reads | (nodes[i].keeps & nodes[i].after)
+        if nodes[i].needed != 0 { todo.push(i) }
+    }
+    while !todo.is_empty() {
+        let i = todo.pop() ?? 0
+        let needed = nodes[i].needed
+        if nodes[i].fallthrough { xlift_propagate(mut nodes, mut todo, i - 1, needed) }
+        let edge = nodes[i].first
+        while edge < count {
+            xlift_propagate(mut nodes, mut todo, edge, needed)
+            edge = nodes[edge].next
+        }
+    }
+    let flags: Vec<u64> = Vec.with_capacity(count)
+    for node in nodes { flags.push(node.after) }
+    flags
+}

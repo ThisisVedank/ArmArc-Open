@@ -1,0 +1,60 @@
+namespace engine
+
+// REP iterations commit one at a time. The outer block has already charged
+// the first iteration (or empty operation). On an invalid access the faulting
+// iteration leaves both pointer registers and RCX exactly as they were.
+priv fn ax_string(mut s: str, op: XIns, live: bool) -> bool {
+    let width = op.dst.width
+    if width != op.src.width || (width != 1 && width != 2 && width != 4 && width != 8) { return false }
+    let repeated = op.kind == "rep_movs" || op.kind == "rep_stos"
+    if repeated {
+        ax_get(mut s, 3, 8, 8, live)
+        s.push("    cbz x3, 714f\n711:\n")
+    }
+    ax_read(mut s, op.src, 0, op.pc + op.size, 1, live)
+    if op.dst.tag == 3 {
+        ax_address(mut s, op.dst, op.pc + op.size, 0, live)
+        s.push("    bl Lcheck2_$width\n")
+    }
+    ax_write(mut s, op.dst, 0, live)
+    s.push("    mov x2, #$width\n    tst x25, #1024\n    cneg x2, x2, ne\n")
+    if op.src.tag == 3 {
+        s.push("    ldr x1, [x19, #48]\n    add x1, x1, x2\n    str x1, [x19, #48]\n")
+    }
+    if op.dst.tag == 3 {
+        s.push("    ldr x1, [x19, #56]\n    add x1, x1, x2\n    str x1, [x19, #56]\n")
+    }
+    if repeated {
+        s.push("    sub x3, x3, #1\n")
+        ax_put(mut s, 3, 8, 8, live)
+        s.push(r#"    cbz x3, 714f
+    cbnz x24, 713f
+    b Lbudget
+713:
+    sub x24, x24, #1
+    b 711b
+714:
+"#)
+    }
+    true
+}
+
+priv fn ax_system(mut s: str, op: XIns, live: bool) -> bool {
+    match op.kind {
+        "lods" | "stos" | "rep_movs" | "rep_stos" => return ax_string(mut s, op, live),
+        "int3" => s.push("    b Lfault\n"),
+        "loop" => {
+            if op.dst.tag != 2 { return false }
+            ax_get(mut s, 3, 8, 8, live)
+            s.push("    sub x3, x3, #1\n")
+            ax_put(mut s, 3, 8, 8, live)
+            s.push("    cbz x3, 715f\n    b Lb${op.dst.value}\n715:\n")
+        },
+        "cpuid" | "rdrand" => {
+            let code = if op.kind == "cpuid" { XCPUID } else { XRANDOM }
+            s.push("    mov x26, x27\n    mov x0, #$code\n    b Ldone\n")
+        },
+        _ => return false
+    }
+    true
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "guest"
+    version: "0.1.0"
+    entry: "guest.main"
+    caps: [.Stdio, .Env, .Clock]
+    ffi: Ffi {
+        symbols: ["replay_guest"]
+        macos: Link { libs: ["workload"], lib_dirs: ["lib"] }
+    }
+}

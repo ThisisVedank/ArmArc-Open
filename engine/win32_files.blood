@@ -1,0 +1,176 @@
+namespace engine
+
+// Handles refer only to the in-memory snapshot. These services require no
+// filesystem capability. A failed Win32 operation sets the thread error.
+priv const WIN_FILE_MISSING: u64 = 2
+priv const WIN_PATH_MISSING: u64 = 3
+priv const WIN_TOO_MANY_FILES: u64 = 4
+priv const WIN_ACCESS_DENIED: u64 = 5
+priv const WIN_BAD_HANDLE: u64 = 6
+priv const WIN_SHARING_VIOLATION: u64 = 32
+priv const WIN_BAD_PARAMETER: u64 = 87
+priv const WIN_BAD_NAME: u64 = 123
+priv const WIN_NEGATIVE_SEEK: u64 = 131
+priv const WIN_NOACCESS: u64 = 998
+
+priv fn win_file_error(mut win: WinState, mut regs: [u64], error: u64, sentinel: u64) -> Result<u64,str> {
+    win.last_error = error
+    regs[0] = sentinel
+    .Ok(0)
+}
+
+priv fn win_file_index(store: WinAssetStore, token: u64) -> Option<u64> {
+    for i in 0..store.handles.len() {
+        if store.handles[i].handle == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn win_asset_open(mut win: WinState, wide: bool, mut regs: [u64], memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let fail_value = std.u64.MAX
+    let access = regs[2] & WIN_MASK
+    let share = regs[8] & WIN_MASK
+    let existing = win_arg(regs, memory, 4) & WIN_MASK
+    let flags = win_arg(regs, memory, 5) & WIN_MASK
+    let template = win_arg(regs, memory, 6)
+    // Permit GENERIC_READ, FILE_GENERIC_READ or metadata-only access.
+    if existing != 3 || (access & 0x80120089) != access || (flags & 0x04000000) != 0 {
+        return win_file_error(mut win, mut regs, WIN_ACCESS_DENIED, fail_value)
+    }
+    if share > 7 || regs[9] != 0 || template != 0 || (flags & 0x18000081) != flags {
+        return win_file_error(mut win, mut regs, WIN_BAD_PARAMETER, fail_value)
+    }
+    let .Some(path) = win_label(regs[XBASE], memory, perms, regs[1], wide) else {
+        return win_file_error(mut win, mut regs, WIN_NOACCESS, fail_value)
+    }
+    let .Some(key) = win_asset_name(path) else { return win_file_error(mut win, mut regs, WIN_BAD_NAME, fail_value) }
+    let .Some(index) = win.assets.names.lookup(key) else {
+        for pos in 0..key.len() {
+            if key.byte(pos) == 47 && win.assets.names.lookup_str(key[0..pos]) != .Some(WIN_ASSET_DIRECTORY) {
+                return win_file_error(mut win, mut regs, WIN_PATH_MISSING, fail_value)
+            }
+        }
+        return win_file_error(mut win, mut regs, WIN_FILE_MISSING, fail_value)
+    }
+    if index == WIN_ASSET_DIRECTORY { return win_file_error(mut win, mut regs, WIN_ACCESS_DENIED, fail_value) }
+    if win.assets.handles.len() >= WIN_ASSET_HANDLES || win.next_handle >= 0xffffffff {
+        return win_file_error(mut win, mut regs, WIN_TOO_MANY_FILES, fail_value)
+    }
+    let readable = (access & 0x80000001) != 0
+    let shared = (share & 1) != 0
+    for held in win.assets.handles {
+        if held.index == index && ((held.readable && !shared) || (readable && !held.shared)) {
+            return win_file_error(mut win, mut regs, WIN_SHARING_VIOLATION, fail_value)
+        }
+    }
+    let handle = win.next_handle
+    win.next_handle += 1
+    win.assets.handles.push(WinFileHandle { handle, index, readable, shared })
+    regs[0] = handle
+    .Ok(0)
+}
+
+priv fn win_asset_read(mut win: WinState, slot: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let file = win.assets.handles[slot]
+    if !file.readable { return win_file_error(mut win, mut regs, WIN_ACCESS_DENIED, 0) }
+    let requested = regs[8] & WIN_MASK
+    if win_arg(regs, memory, 4) != 0 || requested > WIN_ASSET_FILE_BYTES {
+        return win_file_error(mut win, mut regs, WIN_BAD_PARAMETER, 0)
+    }
+    let .Some(count) = win_span(regs[XBASE], memory.len(), perms, regs[9], 4, 2) else {
+        return win_file_error(mut win, mut regs, WIN_NOACCESS, 0)
+    }
+    let length = win.assets.files[file.index].len()
+    let n = if file.position >= length { 0 } else { std.num.min(requested, length - file.position) }
+    if n > 0 {
+        let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[2], n, 2) else {
+            win_put32(mut memory, count, 0)
+            return win_file_error(mut win, mut regs, WIN_NOACCESS, 0)
+        }
+        let source = win.assets.files[file.index].view_of()
+        for i in 0..n { memory[at + i] = source[file.position + i] }
+        win.assets.handles[slot].position += n
+    }
+    win_put32(mut memory, count, n)
+    regs[0] = 1
+    .Ok(0)
+}
+
+priv fn win_asset_seek(mut win: WinState, slot: u64, extended: bool, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let file = win.assets.handles[slot]
+    let fail_value = if extended { 0 } else { WIN_MASK }
+    if !file.readable { return win_file_error(mut win, mut regs, WIN_ACCESS_DENIED, fail_value) }
+    let method = regs[9] & WIN_MASK
+    let start = match method {
+        0 => 0,
+        1 => file.position,
+        2 => win.assets.files[file.index].len(),
+        _ => return win_file_error(mut win, mut regs, WIN_BAD_PARAMETER, fail_value)
+    }
+    let output = regs[8]
+    let at: u64 = 0
+    if output != 0 {
+        let target = if extended { win_span(regs[XBASE], memory.len(), perms, output, 8, 2) }
+            else { win_span(regs[XBASE], memory.len(), perms, output, 4, 3) }
+        let .Some(off) = target else { return win_file_error(mut win, mut regs, WIN_NOACCESS, fail_value) }
+        at = off
+    }
+    let low = regs[2] & WIN_MASK
+    let delta = if extended { regs[2] }
+        else if output != 0 { low | (std.bytes.load_u32_le(memory, at).to_u64() << 32u64) }
+        else if low >= 0x80000000 { low | 0xffffffff00000000 }
+        else { low }
+    // Work on unsigned bit patterns so INT64_MIN and unrepresentable
+    // sums fail cleanly without wrapping into the mapped guest image.
+    let position: u64 = 0
+    if delta >= 0x8000000000000000 {
+        if extended && method == 0 { return win_file_error(mut win, mut regs, WIN_BAD_PARAMETER, fail_value) }
+        let magnitude = 0u64.wrapping_sub(delta)
+        if magnitude > start { return win_file_error(mut win, mut regs, WIN_NEGATIVE_SEEK, fail_value) }
+        position = start - magnitude
+    } else {
+        if delta > 0x7fffffffffffffff - start { return win_file_error(mut win, mut regs, WIN_BAD_PARAMETER, fail_value) }
+        position = start + delta
+    }
+    if !extended && output == 0 && position > WIN_MASK {
+        return win_file_error(mut win, mut regs, WIN_BAD_PARAMETER, fail_value)
+    }
+    if output != 0 {
+        if extended { win_put64(mut memory, at, position) }
+        else { win_put32(mut memory, at, position >> 32u64) }
+    }
+    win.assets.handles[slot].position = position
+    regs[0] = if extended { 1 } else { position & WIN_MASK }
+    if regs[0] == WIN_MASK { win.last_error = 0 }
+    .Ok(0)
+}
+
+priv fn win_file_call(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let .Some(slot) = win_file_index(win.assets, regs[1]) else {
+        let sentinel = if name == "GetFileSize" || name == "SetFilePointer" { WIN_MASK } else { 0 }
+        return win_file_error(mut win, mut regs, WIN_BAD_HANDLE, sentinel)
+    }
+    match name {
+        "ReadFile" => return win_asset_read(mut win, slot, mut regs, mut memory, perms),
+        "WriteFile" => return win_file_error(mut win, mut regs, WIN_ACCESS_DENIED, 0),
+        "SetFilePointer" | "SetFilePointerEx" => return win_asset_seek(mut win, slot, name == "SetFilePointerEx", mut regs, mut memory, perms),
+        "CloseHandle" => {
+            let _ = win.assets.handles.try_remove(slot)
+            regs[0] = 1
+        },
+        "GetFileSize" | "GetFileSizeEx" => {
+            let size = win.assets.files[win.assets.handles[slot].index].len()
+            let extended = name == "GetFileSizeEx"
+            if extended || regs[2] != 0 {
+                let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[2], if extended { 8 } else { 4 }, 2) else {
+                    return win_file_error(mut win, mut regs, WIN_NOACCESS, if extended { 0 } else { WIN_MASK })
+                }
+                if extended { win_put64(mut memory, at, size) }
+                else { win_put32(mut memory, at, size >> 32u64) }
+            }
+            regs[0] = if extended { 1 } else { size & WIN_MASK }
+        },
+        _ => return .Err("Unsupported virtual file operation")
+    }
+    .Ok(0)
+}

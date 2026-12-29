@@ -1,0 +1,101 @@
+namespace metalfx
+
+@repr(transparent)
+@derive(Copy)
+priv struct Handle { priv raw: u64 }
+
+priv extern service Metal {
+    fn pool_start() -> Handle = "objc_autoreleasePoolPush"
+    fn pool_end(pool: Handle) = "objc_autoreleasePoolPop"
+    fn release(obj: Handle) = "objc_release"
+    fn default_device() -> Option<Handle> = "MTLCreateSystemDefaultDevice"
+    fn descriptor(name: std.ffi.CStr) -> Option<Handle> = "objc_lookUpClass"
+    @objc("name") fn device_name(device: Handle) -> Option<Handle>
+    @objc("UTF8String") fn utf8(name: Handle) -> Option<std.ffi.CStr>
+    @objc("supportsDevice:") fn supports(cls: Handle, device: Handle) -> bool
+}
+
+// Each descriptor ships with supportsDevice:. Looking it up by name keeps
+// the macOS 26 interpolator optional when running on macOS 15.
+priv fn query(name: std.ffi.CStr, device: Handle) -> Option<bool> needs { Metal } {
+    let .Some(cls) = Metal.descriptor(name) else { return .None }
+    .Some(Metal.supports(cls, device))
+}
+
+priv fn status(value: Option<bool>) -> str {
+    match value {
+        .None => "unavailable",
+        .Some(true) => "supported",
+        .Some(false) => "unsupported",
+    }
+}
+
+priv struct Capabilities {
+    device: str
+    spatial: Option<bool>
+    temporal: Option<bool>
+    interpolation: Option<bool>
+}
+
+priv fn probe() -> Option<Capabilities> needs { Metal } {
+    let pool = Metal.pool_start()
+    defer Metal.pool_end(pool)
+    let .Some(device) = Metal.default_device() else { return .None }
+    defer Metal.release(device)
+    let .Some(name) = Metal.device_name(device) else { return .None }
+    let .Some(raw) = Metal.utf8(name) else { return .None }
+    let label = raw.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(Capabilities {
+        device: label,
+        spatial: query(c"MTLFXSpatialScalerDescriptor", device),
+        temporal: query(c"MTLFXTemporalScalerDescriptor", device),
+        interpolation: query(c"MTLFXFrameInterpolatorDescriptor", device)
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Metal } {
+        let .Some(caps) = probe() else {
+            std.sys.Stdio.eprintln("Could not identify a default Metal device.")
+            return 1
+        }
+        std.sys.Stdio.write_out("device=\"${caps.device}\" probe=capability_only\n")?
+        std.sys.Stdio.write_out("spatial=${status(caps.spatial)} temporal=${status(caps.temporal)} frame_interpolation=${status(caps.interpolation)}\n")?
+        if caps.spatial.is_none() || caps.temporal.is_none() {
+            std.sys.Stdio.eprintln("MetalFX scaler descriptors are missing. Check framework linkage.")
+            return 2
+        }
+        0
+    }
+}
+
+test "missing classes are distinct from unsupported hardware" {
+    assert status(.None) == "unavailable"
+    assert status(.Some(false)) == "unsupported"
+    assert status(.Some(true)) == "supported"
+}
+
+test "native MetalFX scaler descriptors resolve on an Apple silicon Mac" {
+    provide { Metal } {
+        let .Some(caps) = probe() else {
+            assert false
+            return
+        }
+        assert !caps.device.is_empty()
+        assert caps.spatial.is_some()
+        assert caps.temporal.is_some()
+    }
+}
+
+test "absent optional descriptor sends no message" {
+    provide { Metal } {
+        let pool = Metal.pool_start()
+        defer Metal.pool_end(pool)
+        let .Some(device) = Metal.default_device() else {
+            assert false
+            return
+        }
+        defer Metal.release(device)
+        assert query(c"ArmArcAbsentMetalFXDescriptor", device).is_none()
+    }
+}

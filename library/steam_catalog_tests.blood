@@ -1,0 +1,76 @@
+namespace library
+
+test "Steam portable catalog handles CRLF, LF and UTF-8" {
+    let input = "ARMARC-STEAM-1\r\n9876543\t12345678\tExample Game\r\n7\t0\tA 🎮"
+    let .Ok(games) = steam_catalog(input) else { assert false; return }
+    assert games.len() == 2
+    assert games[0].title == "A 🎮" && games[0].id == "7"
+    assert games[1].build == "12345678"
+    assert steam_catalog("ARMARC-STEAM-1\n1\t2\tA\n").is_ok()
+    assert steam_id("4294967295")
+    for bad in ["", "0", "01", "4294967296", "-1", "12/13", "1\n", " +44", "４", "1;echo"] {
+        assert !steam_id(bad)
+    }
+}
+
+test "Steam catalog rejects mixed invalid rows without a partial import" {
+    for bad in ["", "ARMARC-STEAM-2\n1\t2\tA", "ARMARC-STEAM-1\r"] {
+        assert steam_catalog(bad).is_err()
+    }
+    for bad in ["", "2", "1\t2\tDuplicate", "2\t\tTitle", "2\t3\t   ", "3\t123\tA\tB",
+        "3\t18446744073709551616\tOverflow", "3\t1\tBad\u{202e}", "4\t1\tHi\u{0}", "3\t1\tBad\rX"] {
+        assert steam_catalog("ARMARC-STEAM-1\n1\t2\tOne\n$bad\n").is_err()
+    }
+}
+
+@timeout(ms: 20000)
+test "Steam catalog enforces the 3000 game limit" {
+    let text = "ARMARC-STEAM-1\n"
+    for i in 1..=3000 { text.push("$i\t0\tTitle\n") }
+    assert steam_catalog(text).is_ok()
+    text.push("3001\t1\tExtra\n")
+    assert steam_catalog(text).is_err()
+}
+
+priv fn steam_fixture(id: str, state: str, title: str) -> str {
+    "\"AppState\" { \"appid\" \"$id\" \"StateFlags\" \"$state\" \"name\" \"$title\" \"buildid\" \"891\" \"Nested\" { \"name\" \"ignored\" } }"
+}
+
+test "Steam scan finds external libraries and prefers the first installed copy" {
+    provide { std.sys.MemFs } {
+        let primary = "/Users/local/Steam/steamapps"
+        let external = "/Volumes/Game Drive/SteamLibrary/steamapps"
+        std.sys.Fs.make_dir_all(primary)?
+        std.sys.Fs.make_dir_all(external)?
+        let folders = "\u{feff}\"libraryfolders\"\r\n{ // example\n\"0\" { \"path\" \"/Users/local/Steam\" } \"1\" { \"path\" \"/Volumes/Game Drive/SteamLibrary\" \"apps\" { \"3\" \"200\" } } }"
+        std.sys.Fs.write_atomic("$primary/libraryfolders.vdf", folders)?
+        std.sys.Fs.write_atomic("$primary/appmanifest_2.acf", steam_fixture("2", "6", "B \\\"two\\\""))?
+        std.sys.Fs.write_atomic("$external/appmanifest_2.acf", steam_fixture("2", "4", "Other"))?
+        std.sys.Fs.write_atomic("$external/appmanifest_3.acf", steam_fixture("3", "4", "A"))?
+        let games = steam_scan("/Users/local/Steam")
+        assert games.len() == 2
+        assert games[0].title == "A" && games[0].id == "3"
+        assert games[1].title == "B \"two\"" && games[1].build == "891"
+    }
+}
+
+test "Steam scan excludes malformed manifests, mismatched IDs, symlinks and uninstalled games" {
+    provide { std.sys.MemFs } {
+        let dir = "/Steam/steamapps"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("/Other/steamapps")?
+        std.sys.Fs.write_atomic("$dir/appmanifest_1.acf", steam_fixture("2", "4", "Bad ID"))?
+        std.sys.Fs.write_atomic("$dir/appmanifest_2.acf", steam_fixture("2", "2", "Incomplete"))?
+        std.sys.Fs.write_atomic("$dir/appmanifest_3.acf", steam_fixture("3", "4", "OK"))?
+        std.sys.Fs.write_atomic("$dir/appmanifest_4.acf", "\"AppState\" { \"appid\" \"4\"")?
+        std.sys.Fs.write_atomic("$dir/appmanifest_5.acf", steam_fixture("5", "4", "Bad").replace("\"891\"", "\"891\" \"Name\" \"Duplicate\""))?
+        std.sys.Fs.write_atomic("/Other/steamapps/appmanifest_6.acf", steam_fixture("6", "4", "Outside"))?
+        std.sys.Fs.symlink("/Other/steamapps/appmanifest_6.acf", "$dir/appmanifest_6.acf")?
+        std.sys.Fs.symlink("/Other", "/Linked")?
+        std.sys.Fs.write_atomic("$dir/libraryfolders.vdf", "\"libraryfolders\" { \"0\" \"/Steam/../Other\" \"1\" \"/Linked\" \"2\" { \"apps\" { \"path\" \"/Other\" } } }")?
+        let games = steam_scan("/Steam")
+        assert games.len() == 1 && games[0].id == "3"
+        assert steam_scan("Steam").is_empty()
+        assert steam_scan("/Steam/../Other").is_empty()
+    }
+}

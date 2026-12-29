@@ -1,0 +1,130 @@
+namespace engine
+
+test "reference carry borrow parity and signed overflow across integer sizes" {
+    for width in [1u64,2,4,8] {
+        let mask = xr_mask(width)
+        let sign = 1u64 << (width * 8 - 1)
+        let add = xr_alu("adc", width, sign - 1, 0, XR_CF)?
+        assert add.value == sign && (add.flags & (XR_OF | XR_SF | XR_CF)) == (XR_OF | XR_SF)
+        let wrap = xr_alu("adc", width, mask, mask, XR_CF)?
+        assert wrap.value == mask && wrap.flags == (XR_CF | XR_PF | XR_SF)
+        let borrow = xr_alu("sbb", width, 0, mask, XR_CF)?
+        assert borrow.value == 0 && borrow.flags == (XR_CF | XR_PF | XR_ZF)
+        let sub = xr_alu("sub", width, sign, 1, 0)?
+        assert sub.value == sign - 1 && (sub.flags & (XR_OF | XR_CF)) == XR_OF
+        let neg = xr_alu("neg", width, sign, 0, 0)?
+        assert neg.value == sign && (neg.flags & (XR_CF | XR_OF)) == (XR_CF | XR_OF)
+        let inc = xr_alu("inc", width, mask, 0, 0)?
+        assert inc.value == 0 && inc.flags == (XR_PF | XR_ZF)
+        let dec = xr_alu("dec", width, 0, 0, XR_CF)?
+        assert dec.value == mask && dec.flags == (XR_CF | XR_PF | XR_SF)
+    }
+    for i in 0..256 {
+        let bits: u64 = 0
+        for j in 0..8 { bits += (i >> j) & 1 }
+        assert ((xr_szp(0xf000 + i, 0x8000) & XR_PF) != 0) == (bits % 2 == 0)
+    }
+}
+
+test "reference condition nibble and branch inversion use signed or unsigned flags" {
+    // CMP 0x80, 1 in byte operands. Signed -128 < 1, unsigned 128 > 1.
+    let status = xr_alu("cmp", 1, 128, 1, 0)?
+    let expected = [true, false, false, false, false, false, true, true]
+    for i in 0..8 {
+        assert xr_condition(i * 2, status.flags)? == expected[i]
+        assert xr_condition(i * 2 + 1, status.flags)? != expected[i]
+    }
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 4)
+    regs[0] = 128
+    regs[1] = 42
+    // CMP AL,1 / SETL DL / SETA BL / CMOVL EAX,ECX
+    let code: Vec<u8> = [0x3c,1,0x0f,0x9c,0xc2,0x0f,0x97,0xc3,0x0f,0x4c,0xc1]
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[0] == 42 && regs[2] == 1 && regs[3] == 1
+}
+
+test "reference masked shifts rotate and double shift edge counts" {
+    let keep = xr_shift("shr", 8, 0x123, 0, 64, XR_ALL)?
+    assert keep.value == 0x123 && keep.flags == XR_ALL
+    let left = xr_shift("shl", 1, 0xc1, 0, 1, 0)?
+    assert left.value == 0x82 && left.flags == (XR_CF | XR_PF | XR_SF)
+    let sar = xr_shift("sar", 2, 0x8001, 0, 31, 0)?
+    assert sar.value == 0xffff && sar.flags == (XR_CF | XR_SF | XR_PF)
+    let roll = xr_shift("rol", 1, 0x81, 0, 1, XR_ZF)?
+    assert roll.value == 3 && roll.flags == (XR_CF | XR_OF | XR_ZF)
+    let ror = xr_shift("ror", 4, 1, 0, 1, 0)?
+    assert ror.value == 0x80000000 && ror.flags == (XR_CF | XR_OF)
+    let shrd = xr_shift("shrd", 8, 1, 5, 63, 0)?
+    assert shrd.value == 10
+    let shld = xr_shift("shld", 4, 0x01112233, 0x55667788, 8, 0)?
+    assert shld.value == 0x11223355
+}
+
+test "reference full width multiply and divide reconstruct the input" {
+    let flags: u64 = XR_ZF
+    let product = xr_multiply(8, std.u64.MAX, std.u64.MAX, false, mut flags)
+    assert product.high == std.u64.MAX - 1 && product.low == 1
+    assert flags == (XR_CF | XR_OF | XR_ZF)
+    let small = xr_multiply(8, std.u64.MAX, std.u64.MAX, true, mut flags)
+    assert small.high == 0 && small.low == 1 && flags == XR_ZF
+    let values = [0u64, 1, 3, 0x8000, 0x7fffffff, 0x100000001, 0x4a5b37a89f98d134, 0x8000000000000000, std.u64.MAX]
+    for a in values {
+        for b in values {
+            if b == 0 { continue }
+            for signed in [true, false] {
+                let p = xr_multiply(8, a, b, signed, mut flags)
+                let q = xr_divide(8, p, b, signed)?
+                assert q.low == a && q.high == 0
+            }
+        }
+    }
+}
+
+test "reference IDIV handles negative remainder and faults with no partial write" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 3)
+    // CQO / IDIV RCX
+    let code: Vec<u8> = [0x48,0x99,0x48,0xf7,0xf9]
+    regs[0] = std.u64.MAX - 9
+    regs[1] = 3
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[0] == std.u64.MAX - 2 && regs[2] == std.u64.MAX
+    for divisor in [0u64, std.u64.MAX] {
+        regs[0] = 0x8000000000000000
+        regs[1] = divisor
+        regs[2] = 0
+        regs[XLEFT] = 2
+        regs[XRIP] = XR_TEST_BASE
+        assert xr_run(code, mut regs, mut memory, []) == XFAULT
+        assert regs[0] == 0x8000000000000000 && regs[2] == std.u64.MAX
+        assert regs[XLEFT] == 0 && regs[XRIP] == XR_TEST_BASE + 2
+        assert regs[XFAULT_PC] == regs[XRIP]
+    }
+    // DIV CL returns AH:AL = remainder:quotient from AX.
+    let bytecode: Vec<u8> = [0xf6,0xf1]
+    regs[0] = 0xaaaa00000101
+    regs[1] = 16
+    regs[XRIP] = XR_TEST_BASE
+    regs[XLEFT] = 1
+    assert xr_run(bytecode, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[0] == 0xaaaa00000110
+}
+
+test "reference BT masks register and immediate bit offsets without changing source" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 2)
+    regs[2] = 0x8000000000000001
+    regs[0] = 127
+    regs[XFLAGS] = XR_ZF | XR_OF
+    // BT RDX,RAX / SETC CL
+    let code: Vec<u8> = [0x48,0x0f,0xa3,0xc2,0x0f,0x92,0xc1]
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[1] == 1 && regs[XFLAGS] == (XR_CF | XR_ZF | XR_OF)
+    regs[XLEFT] = 1
+    regs[XRIP] = XR_TEST_BASE
+    // BT RDX,65 tests bit 1
+    let imm: Vec<u8> = [0x48,0x0f,0xba,0xe2,0x41]
+    assert xr_run(imm, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[2] == 0x8000000000000001 && regs[XFLAGS] == (XR_ZF | XR_OF)
+}

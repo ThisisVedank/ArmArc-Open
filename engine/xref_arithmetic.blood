@@ -1,0 +1,150 @@
+namespace engine
+
+priv const XR_CF: u64 = 1
+priv const XR_PF: u64 = 4
+priv const XR_ZF: u64 = 64
+priv const XR_SF: u64 = 128
+priv const XR_OF: u64 = 2048
+priv const XR_ALL: u64 = 0x8c5
+
+@derive(Copy)
+priv struct XrValue {
+    value: u64
+    flags: u64
+}
+
+@inline(always)
+priv fn xr_condition(cc: u64, flags: u64) -> bool fails { XrTrap } {
+    let yes = match cc / 2 {
+        0 => (flags & XR_OF) != 0,
+        1 => (flags & XR_CF) != 0,
+        2 => (flags & XR_ZF) != 0,
+        3 => (flags & (XR_CF | XR_ZF)) != 0,
+        4 => (flags & XR_SF) != 0,
+        5 => (flags & XR_PF) != 0,
+        6 => ((flags & XR_SF) != 0) != ((flags & XR_OF) != 0),
+        7 => (flags & XR_ZF) != 0 || ((flags & XR_SF) != 0) != ((flags & XR_OF) != 0),
+        _ => fail XrTrap { code: XUNSUPPORTED }
+    }
+    yes != ((cc & 1) != 0)
+}
+
+// PF counts only the low byte. Fold it to a nibble and index the even parity table.
+priv fn xr_szp(value: u64, sign: u64) -> u64 {
+    let folded = (value ^ (value >> 4)) & 15
+    let flags = ((0x9669u64 >> folded) & 1) << 2
+    if value == 0 { flags |= XR_ZF }
+    if (value & sign) != 0 { flags |= XR_SF }
+    flags
+}
+
+@inline(always)
+priv fn xr_add(width: u64, left: u64, right: u64, carry: u64, flags: u64, keep_carry: bool) -> XrValue {
+    let sign = 1u64 << (width * 8 - 1)
+    let result = left.wrapping_add(right).wrapping_add(carry) & xr_mask(width)
+    let status = flags & (std.u64.MAX ^ XR_ALL)
+    if ((result ^ left) & (result ^ right) & sign) != 0 { status |= XR_OF }
+    if keep_carry {
+        status |= flags & XR_CF
+    } else if result < left || (carry != 0 && result == left) {
+        status |= XR_CF
+    }
+    XrValue { value: result, flags: status | xr_szp(result, sign) }
+}
+
+@inline(always)
+priv fn xr_sub(width: u64, left: u64, right: u64, borrow: u64, flags: u64, keep_carry: bool) -> XrValue {
+    let sign = 1u64 << (width * 8 - 1)
+    let result = left.wrapping_sub(right).wrapping_sub(borrow) & xr_mask(width)
+    let status = flags & (std.u64.MAX ^ XR_ALL)
+    if ((left ^ right) & (left ^ result) & sign) != 0 { status |= XR_OF }
+    if keep_carry {
+        status |= flags & XR_CF
+    } else if left < right || (borrow != 0 && left == right) {
+        status |= XR_CF
+    }
+    XrValue { value: result, flags: status | xr_szp(result, sign) }
+}
+
+priv fn xr_alu(kind: str, width: u64, a: u64, b: u64, flags: u64) -> XrValue fails { XrTrap } {
+    let mask = xr_mask(width)
+    let sign = 1u64 << (width * 8 - 1)
+    let result: u64 = 0
+    let status = flags & (std.u64.MAX ^ XR_ALL)
+    match kind {
+        "add" => return xr_add(width, a, b, 0, flags, false),
+        "adc" => return xr_add(width, a, b, flags & XR_CF, flags, false),
+        "inc" => return xr_add(width, a, 1, 0, flags, true),
+        "sub" | "cmp" => return xr_sub(width, a, b, 0, flags, false),
+        "sbb" => return xr_sub(width, a, b, flags & XR_CF, flags, false),
+        "dec" => return xr_sub(width, a, 1, 0, flags, true),
+        "neg" => return xr_sub(width, 0, a, 0, flags, false),
+        "and" | "test" => { result = a & b },
+        "or" => { result = a | b },
+        "xor" => { result = a ^ b },
+        "not" => return XrValue { value: a ^ mask, flags },
+        "bswap" => {
+            for i in 0..width { result = (result << 8) | ((a >> (8 * i)) & 255) }
+            return XrValue { value: result, flags }
+        },
+        _ => fail XrTrap { code: XUNSUPPORTED }
+    }
+    XrValue { value: result, flags: status | xr_szp(result, sign) }
+}
+
+priv fn xr_shift(kind: str, width: u64, a: u64, b: u64, raw: u64, flags: u64) -> XrValue fails { XrTrap } {
+    let mask = xr_mask(width)
+    let bits = width * 8
+    let sign = 1u64 << (bits - 1)
+    let count = raw & (if width == 8 { 63 } else { 31 })
+    if count == 0 { return XrValue { value: a, flags } }
+    let result: u64 = 0
+    let carry = false
+    let rotate = kind == "rol" || kind == "ror"
+    match kind {
+        "shl" => {
+            result = (a << count) & mask
+            carry = count <= bits && ((a >> (bits - count)) & 1) != 0
+        },
+        "shr" | "sar" => {
+            let signed = kind == "sar"
+            result = if signed { (xr_extend(a, width).to_i64() >> count.to_i64()).to_u64() & mask } else { a >> count }
+            carry = if count > bits { signed && (a & sign) != 0 } else { ((a >> (count - 1)) & 1) != 0 }
+        },
+        "rol" | "ror" => {
+            let left = if kind == "rol" { count % bits } else { (bits - count % bits) % bits }
+            result = if left == 0 { a } else { ((a << left) | (a >> (bits - left))) & mask }
+            carry = if kind == "rol" { (result & 1) != 0 } else { (result & sign) != 0 }
+        },
+        "shld" | "shrd" => {
+            // For a 16-bit double shift by 17..31, use the concatenated
+            // operands rotated by the masked count. Hardware leaves it undefined.
+            if width == 1 { fail XrTrap { code: XUNSUPPORTED } }
+            let left = kind == "shld"
+            let first = if count > bits { b } else { a }
+            let second = if count > bits { a } else { b }
+            let n = if count > bits { count - bits } else { count }
+            if left {
+                result = ((first << n) | (second >> (bits - n))) & mask
+                carry = ((first >> (bits - n)) & 1) != 0
+            } else {
+                result = ((first >> n) | (second << (bits - n))) & mask
+                carry = ((first >> (n - 1)) & 1) != 0
+            }
+        },
+        _ => fail XrTrap { code: XUNSUPPORTED }
+    }
+    let status = flags & (std.u64.MAX ^ XR_CF)
+    if !rotate {
+        status &= std.u64.MAX ^ (XR_SF | XR_ZF | XR_PF)
+        status |= xr_szp(result, sign)
+    }
+    if carry { status |= XR_CF }
+    // Only count one has defined OF. For all shifts and rotates this is
+    // the change in the sign bit, including ROR and arithmetic shift right.
+    if count == 1 {
+        status &= std.u64.MAX ^ XR_OF
+        if ((a ^ result) & sign) != 0 { status |= XR_OF }
+    }
+    XrValue { value: result, flags: status }
+}

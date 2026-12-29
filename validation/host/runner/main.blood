@@ -1,0 +1,94 @@
+namespace hostcompare
+
+priv fn raw(rows: [Sample]) -> str {
+    let report = "game\troute\tphase\ttrial\tposition\twall_ns\trun_ns\tcache\tsetup_ns\tdispatch_ns\tinstructions\tstdout_sha256\n"
+    for row in rows {
+        let phase = match row.round { 0 => "first", 1 => "warmup", _ => "repeat" }
+        let trial = if row.round > 1 { row.round - 1 } else { 0 }
+        let c = row.metrics
+        report.push("${row.name}\t${row.route}\t$phase\t$trial\t${row.position}\t${row.wall}\t${c.run}\t${c.cache}\t")
+        if row.route == "armarc" { report.push("${c.setup}\t${c.dispatch}\t${c.instructions}") }
+        else { report.push("\t\t") }
+        report.push("\t${row.tag}\n")
+    }
+    report
+}
+
+priv fn summary(rows: [Sample], games: [Work], opt: Options) -> str {
+    let table = "game\troute\tn\tfirst_wall_ns\tmedian_wall_ns\tp95_wall_ns\tmedian_run_ns\tp95_run_ns\twall_vs_arm64\trun_vs_arm64\n"
+    for game in games {
+        let wall_base: u64 = 0
+        let run_base: u64 = 0
+        for route in routes(0, opt.rosetta) {
+            let first: u64 = 0
+            let walls: Vec<u64> = []
+            let runs: Vec<u64> = []
+            for row in rows {
+                if row.name != game.name || row.route != route { continue }
+                if row.round == 0 { first = row.wall }
+                if row.round < 2 { continue }
+                walls.push(row.wall)
+                runs.push(row.metrics.run)
+            }
+            assert walls.len() == opt.trials && runs.len() == opt.trials
+            let (wall, p95_wall) = quantiles(mut walls)
+            let (run, p95_run) = quantiles(mut runs)
+            if route == "arm64" {
+                wall_base = wall
+                run_base = run
+            }
+            table.push("${game.name}\t$route\t${opt.trials}\t$first\t$wall\t$p95_wall\t$run\t$p95_run\t")
+            table.push("${ratio(wall, wall_base)}\t${ratio(run, run_base)}\n")
+        }
+    }
+    table
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(opt) = parse(args) else {
+        std.sys.Stdio.eprintln("Usage: ./validation/host/run.sh [--trials 1..100] [--rosetta]")
+        return 2
+    }
+    let binary = std.path.resolve(std.sys.Process.self_path()?)?
+    let .Ok(base) = try std.path.parent(binary) else { return 2 }
+    if std.sys.Fs.exists("$base/cache")? {
+        std.sys.Stdio.eprintln("This run directory has already been used. Start a fresh build with run.sh.")
+        return 2
+    }
+    let games = workloads()
+    let before = manifest(base, games, opt.rosetta)?
+    std.sys.Stdio.eprintln("Private workload comparison in $base")
+    std.sys.Fs.write_atomic("$base/inputs.sha256", before)?
+    std.sys.Fs.write_atomic("$base/host.txt", description(base, opt)?)?
+    let samples: Vec<Sample> = []
+    for round in 0..(opt.trials + 2) {
+        let position: u64 = 0
+        for slot in 0..games.len() {
+            let index = (slot + round / 2) % games.len()
+            let order = routes(round + index, opt.rosetta)
+            for route in order {
+                position += 1
+                let .Some(row) = measure(base, games[index], route, round, position)? else { return 3 }
+                samples.push(move row)
+            }
+        }
+    }
+    if before != manifest(base, games, opt.rosetta)? {
+        std.sys.Stdio.eprintln("An input changed during measurement. Discarding timings.")
+        return 4
+    }
+    let table = summary(samples, games, opt)
+    std.sys.Fs.write_atomic("$base/samples.tsv", raw(samples))?
+    std.sys.Fs.write_atomic("$base/summary.tsv", table)?
+    std.sys.Stdio.write_out(table)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    run(std.os.args()) catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("Host comparison failed at $path ($kind)")
+            5
+        }
+    }
+}

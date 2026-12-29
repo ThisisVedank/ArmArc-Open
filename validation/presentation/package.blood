@@ -1,0 +1,6 @@
+Package {
+    name: "presentation"
+    version: "0.1.0"
+    entry: "presentation.main"
+    caps: [.Fs, .Process, .Env, .Stdio]
+}

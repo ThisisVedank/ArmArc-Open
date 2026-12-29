@@ -1,0 +1,69 @@
+namespace library
+
+priv fn macnative_fixture(id: str, title: str, state: str) -> str {
+    "{\"id\":\"steam:$id\",\"source\":\"steam\",\"externalID\":\"$id\",\"title\":\"$title\",\"installState\":\"$state\",\"config\":{\"args\":[\"--ignore\"]},\"executablePath\":\"/ignored.exe\"}"
+}
+
+test "MacNative keeps installed and available Steam games separate and ignores launch options" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/Test")
+        let app = "/Users/Test/Applications/MacNative.app"
+        let dir = "/Users/Test/Library/Application Support/MacNative"
+        let a = macnative_fixture("620", "Portal 2", "installed")
+        let b = macnative_fixture("7", "Été", "notInstalled")
+        let c = macnative_fixture("620", "stale", "notInstalled")
+        let d = macnative_fixture("1", "A", "installed")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/library.json", "[$c,$a,$b,$b,$d]")?
+        assert macnative_games().is_empty()
+        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+        std.sys.Fs.write_atomic("$app/Contents/Info.plist", "plist")?
+        assert macnative_app().is_empty()
+        std.sys.Fs.write_atomic("$app/Contents/MacOS/MacNative", "binary")?
+        assert macnative_app() == app
+        let games = macnative_games()
+        assert games.len() == 2
+        assert games[0].title == "A" && games[1].id == "620" && games[1].title == "Portal 2"
+        assert games[1].build == "0" && games[1].platforms.is_empty()
+        let available = macnative_catalog()
+        assert available.len() == 1 && available[0].id == "7" && available[0].title == "Été"
+        std.sys.Fs.make_dir_all("$app/Contents/Resources")?
+        std.sys.Fs.write_atomic("$app/Contents/Resources/portable-data-path", "/alternate")?
+        assert macnative_games().is_empty() && macnative_catalog().is_empty()
+    }
+}
+
+test "MacNative skips invalid records and other stores" {
+    let a = macnative_fixture("1", "A", "installed")
+    for bad in [a.replace("steam:1", "steam:2"), a.replace("steam", "gog"), a.replace("steam", "custom"),
+        a.replace("steam:1", "custom:1"), a.replace("installed", "installing"), macnative_fixture("0", "A", "installed"),
+        macnative_fixture("01", "A", "notInstalled"), macnative_fixture("1", "A\\nB", "installed"), "{}"] {
+        let library = macnative_parse("[$bad]")
+        assert library.installed.is_empty() && library.available.is_empty()
+        assert macnative_parse("[$bad,$a]").installed.len() == 1
+    }
+    for malformed in ["", "null", "{}", "[$a,", "[{\"externalID\":2}]"] {
+        let library = macnative_parse(malformed)
+        assert library.installed.is_empty() && library.available.is_empty()
+    }
+}
+
+test "MacNative ignores symlinks in the data directory or metadata file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/Test")
+        let app = "/Applications/MacNative.app"
+        let dir = "/Users/Test/Library/Application Support/MacNative"
+        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+        std.sys.Fs.write_atomic("$app/Contents/Info.plist", "plist")?
+        std.sys.Fs.write_atomic("$app/Contents/MacOS/MacNative", "binary")?
+        assert macnative_app() == app
+        let a = macnative_fixture("1", "A", "installed")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("/other.json", "[$a]")?
+        std.sys.Fs.symlink("/other.json", "$dir/library.json")?
+        assert macnative_games().is_empty()
+        std.sys.Fs.symlink("/Users/Test", "/alias")?
+        assert !macnative_directory("/alias/Library/Application Support/MacNative")
+        assert !macnative_directory("/Users/Test/../Test")
+    }
+}

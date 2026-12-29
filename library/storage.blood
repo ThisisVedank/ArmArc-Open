@@ -1,0 +1,240 @@
+namespace library
+
+// Relative keys identify bundled games, so moving the app preserves settings.
+// Imported games use the original absolute path, independent of list order.
+priv const CATALOGUE_LIMIT: u64 = 8388608
+
+@derive(std.Json)
+priv struct SavedOptions {
+    key: str
+    options: GameOptions
+}
+
+@derive(std.Json)
+priv struct Saved {
+    version: u64
+    games: Vec<str>
+    metalfx: Vec<str>
+    settings: Vec<SavedOptions> = []
+    failures: Vec<NativeFailure> = []
+    steam_list: str = ""
+    steam_owned: str = ""
+    stars: Vec<str> = []
+    shortcuts: Vec<SteamShortcut> = []
+    apps: Vec<AppLink> = []
+    ratings: Vec<Rating> = []
+}
+
+priv fn saved_games(move paths: Vec<str>) -> Saved {
+    Saved { version: 2, games: move paths, metalfx: [] }
+}
+
+priv struct Store {
+    path: str
+    original: str = ""
+    warning: str = ""
+}
+
+priv fn storage_path() -> str needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return "" }
+    if !home.starts_with("/") { return "" }
+    std.path.join(home, "Library/Application Support/ArmArc/library.json")
+}
+
+priv fn read_list(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if path.is_empty() { return .Err("ArmArc could not locate your home directory.") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CATALOGUE_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok("")
+        std.sys.IoError { .. } => return .Err("ArmArc could not read its library at $path.")
+    }
+    let .Ok(data) = try bytes.to_str() else { return .Err("Library paths must use UTF-8.") }
+    if data.is_empty() { return .Err("The library file is empty.") }
+    .Ok(move data)
+}
+
+priv fn game_key(state: Library, index: u64) -> str {
+    if index == 0 { return PRISM_KEY }
+    if index == 1 { return ASTER_KEY }
+    state.games[index].path.clone()
+}
+
+priv fn preferences(state: Library, removed: Option<u64>) -> Saved {
+    let data = saved_games(user_paths(state, removed))
+    for item in state.ratings {
+        if removed is .Some(index) && game_key(state, index) == item.key { continue }
+        data.ratings.push(item.clone())
+    }
+    data.steam_owned = state.steam.owned.clone()
+    data.stars = state.steam.stars.clone()
+    data.steam_list = state.steam.imported_list.clone()
+    data.shortcuts = state.steam.shortcuts.clone()
+    for failure in state.failures {
+        if removed is .Some(index) && game_key(state, index) == failure.key { continue }
+        data.failures.push(failure.clone())
+    }
+    for i in 0..state.games.len() {
+        if removed == .Some(i) { continue }
+        if i >= 2 && !state.games[i].linked.is_empty() {
+            data.apps.push(AppLink { exe: game_key(state, i), path: state.games[i].linked.clone() })
+        }
+        if state.games[i].spatial { data.metalfx.push(game_key(state, i)) }
+        if customized(state.games[i].options) {
+            data.settings.push(SavedOptions { key: game_key(state, i), options: state.games[i].options.clone() })
+        }
+    }
+    data
+}
+
+priv fn hydrate(root: str, saved: Saved) -> Library {
+    let state = catalogue(root, saved.games)
+    state.failures = saved.failures.clone()
+    state.ratings = saved.ratings.clone()
+    state.steam.owned = saved.steam_owned.clone()
+    state.steam.stars = saved.stars.clone()
+    state.steam.imported_list = saved.steam_list.clone()
+    state.steam.shortcuts = saved.shortcuts.clone()
+    for i in 0..state.games.len() {
+        let key = game_key(state, i)
+        for app in saved.apps {
+            if app.exe == key { state.games[i].linked = app.path.clone() }
+        }
+        for chosen in saved.metalfx {
+            if key == chosen { state.games[i].spatial = true }
+        }
+        for item in saved.settings {
+            if key == item.key { state.games[i].options = item.options.clone() }
+        }
+    }
+    state
+}
+
+priv fn validate_list(saved: Saved) -> Option<str> {
+    if saved.version != 2 { return .Some("This version of ArmArc cannot read the library format.") }
+    if saved.games.len() > MAX_GAMES { return .Some("You can add up to $MAX_GAMES games.") }
+    if !valid_ratings(saved.ratings, saved.games) { return .Some("Invalid personal ratings.") }
+    let stars: Set<str> = Set.new()
+    if saved.stars.len() > STEAM_ROWS { return .Some("Too many favorites.") }
+    for id in saved.stars {
+        if !steam_id(id) || !stars.insert(id.clone()) { return .Some("Invalid favorite.") }
+    }
+    if !valid_steam_data(saved.steam_owned, []) { return .Some("Invalid account list.") }
+    if !valid_steam_data(saved.steam_list, saved.shortcuts) { return .Some("Invalid Steam library or shortcuts.") }
+    let allowed: Set<str> = Set.new()
+    let _ = allowed.insert(PRISM_KEY.clone())
+    let _ = allowed.insert(ASTER_KEY.clone())
+    for path in saved.games {
+        if !executable_path(path) || !allowed.insert(path.clone()) {
+            return .Some("The saved library contains invalid or duplicate paths.")
+        }
+    }
+    let linked: Set<str> = Set.new()
+    for app in saved.apps {
+        if !executable_path(app.exe) || !allowed.contains(app.exe) || !shortcut_path(app.path) || !linked.insert(app.exe.clone()) {
+            return .Some("Invalid game app link.")
+        }
+    }
+    let values: Set<str> = Set.new()
+    for path in saved.metalfx {
+        if !allowed.contains(path) || !values.insert(path.clone()) {
+            return .Some("The saved library contains invalid display preferences.")
+        }
+    }
+    let chosen: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    for failure in saved.failures {
+        if !allowed.contains(failure.key) || !seen.insert(failure.key.clone())
+            || !valid_digest(failure.game) || !valid_digest(failure.engine) {
+            return .Some("The saved library contains invalid compatibility records.")
+        }
+    }
+    for item in saved.settings {
+        if !allowed.contains(item.key) || !chosen.insert(item.key.clone()) || !valid_options(item.options) {
+            return .Some("The saved library contains invalid game settings.")
+        }
+    }
+    .None
+}
+
+priv fn parse_list(data: str) -> Result<Saved, str> {
+    if data.is_empty() { return .Ok(saved_games([])) }
+    let saved = if data.trim().starts_with("[") {
+        let .Ok(paths) = try std.json.decode<Vec<str>>(data) else {
+            return .Err("ArmArc could not read the saved paths.")
+        }
+        saved_games(move paths)
+    } else {
+        let .Ok(values) = try std.json.decode<Saved>(data) else {
+            return .Err("ArmArc could not read the saved library format.")
+        }
+        move values
+    }
+    if saved.version == 1 && saved.settings.is_empty() { saved.version = 2 }
+    if validate_list(saved) is .Some(reason) { return .Err(reason.clone()) }
+    .Ok(move saved)
+}
+
+priv fn restore(mut store: Store, root: str) -> Library needs { std.sys.Fs } {
+    let data = match read_list(store.path) {
+        .Ok(s) => s.clone()
+        .Err(warning) => {
+            store.warning = warning.clone()
+            return catalogue(root, [])
+        }
+    }
+    store.original = data.clone()
+    match parse_list(data) {
+        .Ok(saved) => hydrate(root, saved)
+        .Err(warning) => {
+            store.warning = warning.clone()
+            catalogue(root, [])
+        }
+    }
+}
+
+priv fn persist(mut store: Store, saved: Saved) -> Result<bool, str> needs { std.sys.Fs } {
+    if !store.warning.is_empty() { return .Err(store.warning.clone()) }
+    if validate_list(saved) is .Some(reason) { return .Err(reason.clone()) }
+    let path = store.path.clone()
+    let data = std.json.encode(saved)
+    if data.len() > CATALOGUE_LIMIT { return .Err("The saved library would exceed 8 MiB.") }
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() || (try std.sys.Fs.make_dir_all(folder)).is_err() {
+        return .Err("ArmArc could not create its library folder.")
+    }
+    let lock = std.sys.Fs.try_lock_path("$path.lock") catch {
+        std.sys.IoError { .. } => return .Err("ArmArc could not lock its library for writing.")
+    }
+    let .Some(guard) = move lock else { return .Err("Another window is updating your library. Try again.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    let .Ok(current) = read_list(path) else { return .Err("ArmArc could not read $path.") }
+    if current != store.original { return .Err("The library changed in another window. Reopen ArmArc to load it.") }
+    if (try std.sys.Fs.write_atomic(path, data)).is_err() {
+        return .Err("ArmArc could not save the library at $path.")
+    }
+    store.original = move data
+    .Ok(true)
+}
+
+priv fn toggle_spatial(mut store: Store, mut state: Library) -> Option<str> needs { std.sys.Fs } {
+    if state.route != .Native || !ready(state) { return .None }
+    let i = state.index
+    let old = state.games[i].spatial
+    state.games[i].spatial = !old
+    if persist(mut store, preferences(state, .None)) is .Err(reason) {
+        state.games[i].spatial = old
+        return .Some(reason.clone())
+    }
+    .None
+}
+
+priv fn save_options(mut store: Store, mut state: Library, options: GameOptions) -> Option<str> needs { std.sys.Fs } {
+    if !valid_options(options) { return .Some("Check the game controller and asset folder.") }
+    let i = state.index
+    let before = state.games[i].options.clone()
+    state.games[i].options = options.clone()
+    if persist(mut store, preferences(state, .None)) is .Err(reason) {
+        state.games[i].options = move before
+        return .Some(reason.clone())
+    }
+    .None
+}

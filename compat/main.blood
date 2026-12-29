@@ -1,0 +1,151 @@
+namespace compat
+
+priv const LOCAL_ENGINE: str = ".tools/compat/11.23/Wine Devel.app/Contents/Resources/wine/bin/wine"
+
+priv fn executable(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+    info.kind == .File && info.len > 0 && (info.mode & 0o111) != 0
+}
+
+// Do not trust PATH, the process's working directory or the game folder
+// to choose a Wine loader. An explicit override always wins or fails closed.
+priv fn engine_path() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("ARMARC_WINE") is .Some(path) {
+        if !path.starts_with("/") || !valid_path(path) { return .None }
+        let .Ok(resolved) = try std.path.resolve(path) else { return .None }
+        if !valid_path(resolved) || !executable(resolved) { return .None }
+        return .Some(move resolved)
+    }
+    let .Ok(program) = try std.sys.Process.self_path() else { return .None }
+    let .Ok(binary) = try std.path.resolve(program) else { return .None }
+    let .Ok(bin) = try std.path.parent(binary) else { return .None }
+    let .Ok(root) = try std.path.parent(bin) else { return .None }
+    // Only local development builds include this path in the signed app.
+    // Never look beside a game, on PATH, or in the caller's directory.
+    if root.ends_with(".app/Contents/Resources") {
+        let setting = std.path.join(root, "OptionalWine.txt")
+        if (try std.sys.Fs.read_regular_bounded_nofollow(setting, 4096)) is .Ok(data) {
+            let installed = std.text.from_utf8_lossy(data.view_of())
+            if installed.starts_with("/") && valid_path(installed) && executable(installed) {
+                return .Some(move installed)
+            }
+        }
+    }
+    for candidate in [
+        std.path.join(root, LOCAL_ENGINE),
+        "/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine",
+        "/Applications/Wine Devel.app/Contents/Resources/wine/bin/wine",
+        "/Applications/Wine Staging.app/Contents/Resources/wine/bin/wine"
+    ] {
+        let .Ok(resolved) = try std.path.resolve(candidate) else { continue }
+        if valid_path(resolved) && executable(resolved) { return .Some(move resolved) }
+    }
+    .None
+}
+
+priv fn invocation(engine: str, game: str, extra: [str], p: Prefix) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(engine)
+    cmd.cwd = std.path.parent(game) ?? "/"
+    cmd.args.push(game.clone())
+    for value in extra { cmd.args.push(value.clone()) }
+    // Wine and its child processes see a private HOME and an allowlisted
+    // environment rather than developer credentials or another Wine prefix.
+    let env: Vec<str> = [
+        "HOME=${p.home}",
+        "WINEPREFIX=${p.wine}",
+        "WINEDLLOVERRIDES=winemenubuilder.exe=d",
+        "WINEDEBUG=-all,err+all",
+        "MVK_CONFIG_LOG_LEVEL=2",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+    ]
+    for key in ["USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd
+}
+
+priv fn help() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: armarc-compat status [FILE.exe]\n       armarc-compat dependencies FILE.exe\n       armarc-compat run FILE.exe [ARG ...]")
+    2
+}
+
+priv fn cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if args.is_empty() { return help() }
+    if args[0] == "dependencies" {
+        if args.len() != 2 || !valid_path(args[1]) { return help() }
+        let .Some(report) = dependency_report(args[1])? else {
+            std.sys.Stdio.eprintln("Cannot read direct imports from this executable. Expected an x86 or x64 Windows game with a supported import table.")
+            return 3
+        }
+        std.sys.Stdio.write_out(report)?
+        return 0
+    }
+    let status = args[0] == "status"
+    if (status && args.len() > 2) || (!status && (args[0] != "run" || args.len() < 2)) { return help() }
+    let engine = engine_path()
+    if status {
+        if engine is .Some(path) {
+            std.sys.Stdio.write_out("engine_state=available\nengine=$path\n")?
+        } else {
+            std.sys.Stdio.write_out("engine_state=missing\n")?
+        }
+        if args.len() == 1 { return if engine.is_some() { 0 } else { 4 } }
+    }
+    let file = args[1]
+    if !valid_path(file) { return help() }
+    let game = std.path.resolve(file)?
+    let .Some(cpu) = inspect_game(game)? else {
+        std.sys.Stdio.eprintln("Expected an x86 or x64 Windows .exe with a GUI or console subsystem.")
+        return 3
+    }
+    if !valid_path(game) { return help() }
+    let .Some(root) = prefix_root() else {
+        std.sys.Stdio.eprintln("Choose an absolute ARMARC_PREFIX_ROOT under a trusted parent directory.")
+        return 5
+    }
+    let p = prefix_for(root, game)
+    if status {
+        let state = prefix_status(p)?
+        std.sys.Stdio.write_out("game=$game\narchitecture=$cpu\nprefix_state=$state\nprefix=${p.wine}\n")?
+        if state == "unsafe" {
+            std.sys.Stdio.eprintln("Refusing an unrelated, linked or shared prefix. Choose a new private ARMARC_PREFIX_ROOT.")
+            return 5
+        }
+    }
+    // Validate as late as possible. Wine must still open the original path
+    // itself to preserve relative DLL and asset lookups.
+    if std.sys.Env.var("ARMARC_EXPECTED_SHA256") is .Some(expected) {
+        if !game_matches(game, expected)? {
+            std.sys.Stdio.eprintln("ArmArc launch canceled: executable changed. Check the file again.")
+            return 9
+        }
+    }
+    let .Some(path) = engine else {
+        std.sys.Stdio.eprintln("Wine is unavailable. Run scripts/compat-setup.sh or set ARMARC_WINE to an absolute executable path.")
+        return 4
+    }
+    if status { return 0 }
+    if !prepare_prefix(p)? {
+        std.sys.Stdio.eprintln("Could not initialize a private Wine prefix.")
+        return 5
+    }
+    let cmd = invocation(path, game, args[2..args.len()], p)
+    let result = std.sys.Process.run_status(cmd)?
+    match result.status {
+        .Code(code) => code,
+        .Signal(number) => if number < 128 { number + 128 } else { 255 },
+        .Unknown => 255
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    cli(std.os.args()) catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("ArmArc Wine launcher: $path: $kind")
+            6
+        }
+    }
+}

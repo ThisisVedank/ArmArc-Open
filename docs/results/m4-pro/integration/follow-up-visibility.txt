@@ -1,0 +1,4 @@
+visibility	pairs
+hidden	0
+visible99	1
+mixed	3

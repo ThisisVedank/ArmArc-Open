@@ -1,0 +1,6 @@
+Package {
+    name: "compatbench"
+    version: "0.3.0"
+    entry: "compatbench.main"
+    caps: [.Fs, .Stdio, .Env, .Process, .Clock]
+}

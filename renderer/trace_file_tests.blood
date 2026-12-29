@@ -1,0 +1,16 @@
+namespace renderer
+
+test "capture file loader reads valid text and rejects incomplete input before GPU submission" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("ok.trace", std.bytes.of_str("ClearRenderTargetView 63 64 128\nUpdateSubresource 63 31 64 32 1 2 3\nDraw 6 0"))?
+        let valid = read_capture("ok.trace")?
+        let pixels = reference(valid)?
+        let color: Vec<u8> = [1, 2, 3, 255]
+        assert pixels.slice(pixels.len() - 4, pixels.len()) == color
+        std.sys.Fs.write("bytes.trace", [255, 255])?
+        std.sys.Fs.write("big.trace", Vec.filled(65537, 32))?
+        assert (try read_capture("missing.trace")).is_err()
+        assert (try read_capture("bytes.trace")).is_err()
+        assert (try read_capture("big.trace")).is_err()
+    }
+}

@@ -1,0 +1,112 @@
+namespace engine
+
+// A pair of triangles covers a 5 x 3 target. The color stays constant so
+// each output channel can be checked independently of interpolation.
+priv fn d11_math_quad() -> Vec<u8> {
+    let data: Vec<u8> = []
+    let x: Vec<f32> = [-1.0, 1.0, 1.0, -1.0, 1.0, -1.0]
+    let y: Vec<f32> = [1.0, 1.0, -1.0, 1.0, -1.0, -1.0]
+    for i in 0..6 {
+        for value in [x[i], y[i], 0.5, 1.0, 0.125, 0.25, 0.5, 0.75] {
+            data.push_u32_le(value.to_bits())
+        }
+    }
+    move data
+}
+
+priv fn d11_math_draw(mut gpu: D11Gpu, vs: D11Shader, code: [u64], expected: [f32]) -> bool needs { GpuKit, std.sys.Stdio } {
+    let .Ok(ps) = d11_translate(d11_case_shader(false, code), false) else { return false }
+    let .Ok(msl) = d11_link(vs, ps) else { return false }
+    let frame = D11State {
+        width: 5, height: 3, clear: [0.0, 0.0, 0.0, 0.0], vertices: d11_math_quad(),
+        batches: [D11Batch { first: 0, count: 6, msl: move msl }]
+    }
+    let pixels: Vec<u8> = Vec.filled(60, 0)
+    if !d11gpu_draw(mut gpu, frame, mut pixels) {
+        std.sys.Stdio.eprintln(gpu.surface.last_error)
+        return false
+    }
+    let bgra = [2u64, 1, 0, 3]
+    for i in 0..60 {
+        let actual = pixels[i].to_f32()
+        let wanted = expected[bgra[i % 4]] * 255.0
+        if (wanted - actual).abs() > 1.01 {
+            std.sys.Stdio.eprintln("Shader word ${code[0]} byte $i produced $actual, expected $wanted")
+            return false
+        }
+    }
+    true
+}
+
+test "D3D11 Metal evaluates binary vector and dot product expressions" {
+    provide { GpuKit, std.sys.Host } {
+        let .Ok(gpu) = d11gpu_create(5, 3) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let .Ok(vs) = d11_translate(d11_case_passthrough(true), true) else {
+            assert false
+            return
+        }
+        for op in [0u64, 14, 15, 16, 17, 51, 52, 56] {
+            // ADD uses 0.125, DIV uses 2.0, all other operations use 0.5.
+            let right = match op { 0 => 0x3e000000u64, 14 => 0x40000000u64, _ => 0x3f000000u64 }
+            let code = [0x07000000u64 + op, 0x001020f2, 0, 0x00101e46, 1, 0x4001, right]
+            let expected: Vec<f32> = match op {
+                0 => [0.25, 0.375, 0.625, 0.875],
+                15 => [0.1875, 0.1875, 0.1875, 0.1875],
+                16 => [0.4375, 0.4375, 0.4375, 0.4375],
+                17 => [0.8125, 0.8125, 0.8125, 0.8125],
+                51 => [0.125, 0.25, 0.5, 0.5],
+                52 => [0.5, 0.5, 0.5, 0.75],
+                _ => [0.0625, 0.125, 0.25, 0.375]
+            }
+            assert d11_math_draw(mut gpu, vs, code, expected)
+        }
+        let mad: Vec<u64> = [0x09000032, 0x001020f2, 0, 0x00101e46, 1, 0x4001, 0x3f000000, 0x4001, 0x3e800000]
+        assert d11_math_draw(mut gpu, vs, mad, [0.3125, 0.375, 0.5, 0.625])
+        let negative_sat: Vec<u64> = [0x08002000, 0x001020f2, 0, 0x80101e46, 193, 1, 0x4001, 0x3f000000]
+        assert d11_math_draw(mut gpu, vs, negative_sat, [0.375, 0.25, 0.0, 0.0])
+        let masked: Vec<u64> = [
+            0x02000068, 1,
+            0x05000036, 0x001000f2, 0, 0x00101e46, 1,
+            0x05000036, 0x00100032, 0, 0x00100016, 0,
+            0x05000036, 0x001020f2, 0, 0x00100e46, 0
+        ]
+        assert d11_math_draw(mut gpu, vs, masked, [0.25, 0.125, 0.5, 0.75])
+    }
+}
+
+test "D3D11 Metal evaluates unary float instructions on all lanes" {
+    provide { GpuKit, std.sys.Host } {
+        let .Ok(gpu) = d11gpu_create(5, 3) else {
+            assert false
+            return
+        }
+        defer d11gpu_close(move gpu)
+        let .Ok(vs) = d11_translate(d11_case_passthrough(true), true) else {
+            assert false
+            return
+        }
+        for op in [25u64, 26, 47, 54, 64, 65, 66, 67, 68, 75] {
+            let arg = match op {
+                25 => 0xbf800000u64,   // exp2(-1)
+                26 => 0xbe800000u64,   // fract(-0.25)
+                47 => 0x3fb504f3u64,   // log2(sqrt(2))
+                68 => 0x40800000u64,   // rsqrt(4)
+                75 => 0x3d800000u64,   // sqrt(0.0625)
+                _ => 0x3f400000u64     // 0.75
+            }
+            let v: f32 = match op {
+                26 | 54 => 0.75,
+                64 | 66 => 1.0,
+                65 | 67 => 0.0,
+                75 => 0.25,
+                _ => 0.5
+            }
+            let code = [0x05000000u64 + op, 0x001020f2, 0, 0x4001, arg]
+            assert d11_math_draw(mut gpu, vs, code, [v, v, v, v])
+        }
+    }
+}

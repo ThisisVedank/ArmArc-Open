@@ -1,0 +1,243 @@
+namespace engine
+
+// Calling convention for integer expansions. The left, right and third
+// operands arrive in x0, x1 and x2. The host truncates x0 on writeback.
+// x19 points to the guest register file, x25 holds the guest status flags.
+// Only implicit multiply/divide and CWD/CDQ/CQO update that file here.
+priv const AM_CF: u64 = 1
+priv const AM_PF: u64 = 4
+priv const AM_ZF: u64 = 64
+priv const AM_SF: u64 = 128
+priv const AM_OF: u64 = 2048
+priv const AM_ALL: u64 = AM_CF | AM_PF | AM_ZF | AM_SF | AM_OF
+
+priv fn am_valid(width: u64) -> bool {
+    width == 1 || width == 2 || width == 4 || width == 8
+}
+
+// The even member of each x86 condition pair tests a single set bit.
+// BE, L and LE first combine flags so they too reduce to one bit test.
+@derive(Copy)
+priv struct AmCondition {
+    reg: u64
+    bit: u64
+}
+
+priv fn am_condition_bit(mut s: str, cc: u64) -> AmCondition {
+    match cc / 2 {
+        0 => AmCondition { reg:25, bit:11 },
+        1 => AmCondition { reg:25, bit:0 },
+        2 => AmCondition { reg:25, bit:6 },
+        3 => {
+            s.push("    orr w3, w25, w25, lsr #6\n")
+            AmCondition { reg:3, bit:0 }
+        },
+        4 => AmCondition { reg:25, bit:7 },
+        5 => AmCondition { reg:25, bit:2 },
+        6 => {
+            s.push("    eor w3, w25, w25, lsr #4\n")
+            AmCondition { reg:3, bit:7 }
+        },
+        _ => {
+            s.push("    eor w3, w25, w25, lsr #4\n    orr w3, w25, w3, lsr #1\n")
+            AmCondition { reg:3, bit:6 }
+        }
+    }
+}
+
+// Leave a normalized 0/1 in x3. Only x3 and NZCV are scratch.
+pub fn arm_condition(mut s: str, cc: u64) -> bool {
+    if cc > 15 { return false }
+    let b = am_condition_bit(mut s, cc)
+    s.push("    ubfx w3, w${b.reg}, #${b.bit}, #1\n")
+    if cc % 2 != 0 { s.push("    eor w3, w3, #1\n") }
+    true
+}
+
+// AArch64 test-and-branch has a short reach. Skip the caller's one
+// unconditional branch with a local forward target, never a guest VA.
+pub fn arm_jump_false(mut s: str, cc: u64) -> bool {
+    if cc > 15 { return false }
+    let b = am_condition_bit(mut s, cc)
+    let kind = if cc % 2 == 0 { "tbz" } else { "tbnz" }
+    s.push("    $kind w${b.reg}, #${b.bit}, 91f\n")
+    true
+}
+
+// All extensions give a full u64 bit pattern, including negative values.
+priv fn am_extend(mut s: str, d: u64, a: u64, width: u64, signed: bool) {
+    if signed {
+        match width {
+            1 => s.push("    sxtb x$d, w$a\n"),
+            2 => s.push("    sxth x$d, w$a\n"),
+            4 => s.push("    sxtw x$d, w$a\n"),
+            _ => { if d != a { s.push("    mov x$d, x$a\n") } }
+        }
+    } else {
+        match width {
+            1 => s.push("    uxtb w$d, w$a\n"),
+            2 => s.push("    uxth w$d, w$a\n"),
+            4 => s.push("    mov w$d, w$a\n"),
+            _ => { if d != a { s.push("    mov x$d, x$a\n") } }
+        }
+    }
+}
+
+priv fn am_insert_cc(mut s: str, bit: u64, cond: str) {
+    s.push("    cset w4, $cond\n    bfi x25, x4, #$bit, #1\n")
+}
+
+// NZCV already describes the width-adjusted result. PF is even parity
+// over only the low eight bits. Higher bits cannot reach bit zero here.
+priv fn am_status(mut s: str, flags: u64) {
+    if (flags & AM_ZF) != 0 { am_insert_cc(mut s, 6, "eq") }
+    if (flags & AM_SF) != 0 { am_insert_cc(mut s, 7, "mi") }
+    if (flags & AM_PF) != 0 {
+        s.push(r#"    eor w4, w0, w0, lsr #4
+    eor w4, w4, w4, lsr #2
+    eor w4, w4, w4, lsr #1
+    mvn w4, w4
+    bfi x25, x4, #2, #1
+"#)
+    }
+}
+
+priv fn am_test_status(mut s: str, width: u64, flags: u64) {
+    if (flags & (AM_SF | AM_ZF)) != 0 {
+        if width < 4 {
+            s.push("    lsl w4, w0, #${32 - width * 8}\n    tst w4, w4\n")
+        } else if width == 4 {
+            s.push("    tst w0, w0\n")
+        } else {
+            s.push("    tst x0, x0\n")
+        }
+    }
+    am_status(mut s, flags)
+}
+
+priv fn am_arith(mut s: str, kind: str, width: u64, flags: u64) {
+    let minus = kind == "sub" || kind == "cmp" || kind == "neg" || kind == "dec" || kind == "sbb"
+    let carry = kind == "adc" || kind == "sbb"
+    let single = kind == "inc" || kind == "dec"
+    let set_flags = (flags & (AM_CF | AM_ZF | AM_SF | AM_OF)) != 0
+    if kind == "cmp" && flags == 0 { return }
+    let code = if minus {
+        if carry { "sbc" } else { "sub" }
+    } else {
+        if carry { "adc" } else { "add" }
+    }
+    let suffix = if set_flags { "s" } else { "" }
+    let r = if width == 8 { "x" } else { "w" }
+    if carry {
+        // x86 subtraction consumes a borrow. ARM subtraction consumes C,
+        // the inverse of borrow.
+        s.push("    and w3, w25, #1\n")
+        if minus { s.push("    cmp wzr, w3\n") }
+        else { s.push("    cmp w3, #1\n") }
+    }
+    if set_flags && width < 4 {
+        // Align a narrow sign bit with bit 31 for native N, Z, C and V.
+        // ADC needs ones below the aligned destination so the incoming
+        // carry reaches bit pad. SBB already borrows through the zeros.
+        let pad = 32 - width * 8
+        if kind == "neg" {
+            s.push("    subs w0, wzr, w0, lsl #$pad\n")
+        } else {
+            if single { s.push("    mov w1, #1\n") }
+            s.push("    lsl w0, w0, #$pad\n")
+            if kind == "adc" {
+                let fill: u64 = if width == 1 { 0xffffff } else { 0xffff }
+                s.push("    orr w0, w0, #$fill\n")
+            }
+            if carry {
+                s.push("    lsl w1, w1, #$pad\n    ${code}s w0, w0, w1\n")
+            } else {
+                s.push("    ${code}s w0, w0, w1, lsl #$pad\n")
+            }
+        }
+        s.push("    lsr w0, w0, #$pad\n")
+    } else if kind == "neg" {
+        s.push("    neg$suffix ${r}0, ${r}0\n")
+    } else if single {
+        s.push("    $code$suffix ${r}0, ${r}0, #1\n")
+    } else {
+        s.push("    $code$suffix ${r}0, ${r}0, ${r}1\n")
+    }
+    if !single && (flags & AM_CF) != 0 {
+        am_insert_cc(mut s, 0, if minus { "cc" } else { "cs" })
+    }
+    if (flags & AM_OF) != 0 { am_insert_cc(mut s, 11, "vs") }
+    // The low padding bits of ADC/SBB can be nonzero even when the
+    // guest result is zero. Recheck Z on the narrowed result.
+    if carry && width < 4 && (flags & AM_ZF) != 0 {
+        am_test_status(mut s, width, flags)
+    } else {
+        am_status(mut s, flags)
+    }
+}
+
+priv fn am_logic(mut s: str, kind: str, width: u64, flags: u64) {
+    if kind == "test" && flags == 0 { return }
+    let mnemonic = match kind {
+        "xor" => "eor",
+        "or" => "orr",
+        _ => "and"
+    }
+    s.push("    $mnemonic x0, x0, x1\n")
+    // Clear only the requested bits. DF survives for guest string operations.
+    if (flags & AM_CF) != 0 { s.push("    bfi x25, xzr, #0, #1\n") }
+    if (flags & AM_OF) != 0 { s.push("    bfi x25, xzr, #11, #1\n") }
+    am_test_status(mut s, width, flags)
+}
+
+// flags names the guest status bits live on exit. Dead bits can retain
+// earlier values. Carry inputs are always consumed even with flags = 0.
+pub fn arm_math_mask(mut s: str, op: XIns, flags: u64) -> bool {
+    let w = op.dst.width
+    let k = op.kind.clone()
+    if k == "cdq" || k == "cqo" || k == "cwd" {
+        if k == "cwd" { s.push("    ldrsh w3, [x19]\n    asr w3, w3, #31\n    strh w3, [x19, #16]\n") }
+        else if k == "cdq" { s.push("    ldr w3, [x19]\n    asr w3, w3, #31\n    str x3, [x19, #16]\n") }
+        else { s.push("    ldr x3, [x19]\n    asr x3, x3, #63\n    str x3, [x19, #16]\n") }
+        return true
+    }
+    if !am_valid(w) { return false }
+    match k {
+        "mov" => s.push("    mov x0, x1\n"),
+        "movsx" | "movzx" => {
+            if !am_valid(op.src.width) || op.src.width > w { return false }
+            am_extend(mut s, 0, 1, op.src.width, k == "movsx")
+        },
+        "not" => s.push("    mvn x0, x0\n"),
+        "bt" => {
+            // A register bit base wraps the index at operand width.
+            // Memory bit strings have different addressing semantics.
+            if w < 2 || op.dst.tag != 1 || (op.src.tag != 1 && op.src.tag != 2) { return false }
+            if (flags & AM_CF) != 0 {
+                s.push("    and x3, x1, #${w * 8 - 1}\n    lsr x3, x0, x3\n    bfi x25, x3, #0, #1\n")
+            }
+        },
+        "bswap" => {
+            if w == 8 { s.push("    rev x0, x0\n") }
+            else if w == 4 { s.push("    rev w0, w0\n") }
+            else { return false }
+        },
+        "setcc" => {
+            if !arm_condition(mut s, op.cc) { return false }
+            s.push("    mov w0, w3\n")
+        },
+        "cmovcc" => {
+            if op.cc > 15 { return false }
+            let b = am_condition_bit(mut s, op.cc)
+            let cond = if op.cc % 2 == 0 { "ne" } else { "eq" }
+            s.push("    tst w${b.reg}, #${1u64 << b.bit}\n    csel x0, x1, x0, $cond\n")
+        },
+        "add" | "adc" | "sub" | "sbb" | "cmp" | "inc" | "dec" | "neg" => am_arith(mut s, k, w, flags),
+        "and" | "or" | "xor" | "test" => am_logic(mut s, k, w, flags),
+        "shl" | "shr" | "sar" | "shld" | "shrd" | "rol" | "ror" => return am_shift(mut s, op, flags),
+        "mul" | "imul" => return am_mul(mut s, op, flags),
+        "div" | "idiv" => return am_div(mut s, op),
+        _ => return false
+    }
+    true
+}

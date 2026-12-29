@@ -1,0 +1,19 @@
+Package {
+    name: "metalfx"
+    version: "0.2.0"
+    entry: "metalfx.main"
+    caps: [.Stdio]
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice"
+            "objc_autoreleasePoolPush"
+            "objc_autoreleasePoolPop"
+            "objc_release"
+            "objc_lookUpClass"
+            "name"
+            "UTF8String"
+            "supportsDevice:"
+        ]
+        macos: Link { frameworks: ["Metal", "MetalFX", "Foundation"], libs: ["objc"] }
+    }
+}

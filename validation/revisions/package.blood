@@ -1,0 +1,6 @@
+Package {
+    name: "revisions"
+    version: "0.1.0"
+    entry: "revisions.main"
+    caps: [.Fs, .Process, .Env, .Stdio]
+}

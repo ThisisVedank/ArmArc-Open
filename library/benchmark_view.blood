@@ -1,0 +1,189 @@
+namespace library
+
+priv const BENCH_BASELINE: u64 = 0xa6b8d8
+
+priv fn right_label(parent: Obj, value: str, x: f64, top: f64, width: f64, size: f64,
+                    weight: f64, rgb: u64, mono: bool) needs { Kit } {
+    let text = text_at(parent, value, x, top, width, size, weight, rgb, false, mono)
+    Kit.alignment(text, 2)
+}
+
+priv fn bench_header(mut screen: Screen, model: Benchmark) needs { Kit } {
+    let root = screen.root
+    label(root, "CPU benchmark", X, 39.0, 405.0, 31.0, 0.47, TEXT)
+    let detail = if model.phase == .Done { "Six pairs per game. All bars share a scale. Shorter bars mean less time." }
+        else { "Compare ArmArc's eager and optimized ARM64 translations of both built-in games." }
+    label(root, detail, X, 84.0, WIDTH, 15.0, 0.03, MUTED)
+    let running = model.phase == .Running
+    if !running {
+        let done = panel(root, X + 452.0, 39.0, 81.0, 43.0, FILL, 11.0)
+        center_label(done, "Done", 0.0, 12.0, 81.0, 15.0, 0.28, TEXT)
+        bind(mut screen, done, .Back, "Done", "Return to the selected game (Esc)", true)
+    }
+    let primary = panel(root, X + 546.0, 39.0, 174.0, 43.0, if running { FILL } else { ACCENT }, 11.0)
+    if running {
+        symbol(primary, "stop.fill", 21.0, 13.0, 16.0, TEXT)
+        center_label(primary, "Cancel", 40.0, 12.0, 70.0, 15.0, 0.32, TEXT)
+        label(primary, "Esc", 127.0, 13.0, 38.0, 13.0, 0.12, MUTED)
+        bind(mut screen, primary, .Back, "Cancel benchmark", "Stop and discard the current run (Esc)", true)
+    } else {
+        let title = if model.phase == .Ready { "Run benchmark" } else { "Run again" }
+        let icon_x = if model.phase == .Ready { 13.0 } else { 33.0 }
+        symbol(primary, if model.phase == .Ready { "play.fill" } else { "arrow.clockwise" }, icon_x, 12.0, 18.0, DARK)
+        center_label(primary, title, 23.0, 11.5, 147.0, 15.0, 0.4, DARK)
+        bind(mut screen, primary, .RunBenchmark, title, "Run both built-in CPU tests (Return)", true)
+    }
+}
+
+priv fn bench_art(parent: Obj, path: str, x: f64, y: f64, w: f64, h: f64) needs { Kit } {
+    let cover = panel(parent, x, y, w, h, FILL, 8.0)
+    if !artwork(cover, path, 0.0, 0.0, w, h) {
+        symbol(cover, "gamecontroller.fill", (w - 32.0) * 0.5, (h - 32.0) * 0.5, 32.0, MUTED)
+    }
+    edge(cover, LINE, 1.0)
+}
+
+priv fn bench_preview(card: Obj, aster: bool, game: Game, model: Benchmark) needs { Kit } {
+    bench_art(card, game.image, 20.0, 21.0, 272.0, 153.0)
+    let x = 316.0
+    let w = WIDTH - x - 20.0
+    label(card, game.title, x, 26.0, w, 22.0, 0.4, TEXT)
+    let task = if aster { "Simulate 120 steps and build each scene." }
+        else { "Simulate and draw 120 frames on the CPU." }
+    label(card, task, x, 63.0, w, 14.0, 0.02, MUTED)
+    let count = if aster { "38,979,475" } else { "165,483,566" }
+    label(card, "$count guest instructions per run", x, 86.0, w, 14.0, 0.02, MUTED)
+    let active = model.phase == .Running
+    let completed: u64 = 0
+    for i in 0..model.completed {
+        if bench_step(i).aster == aster { completed += 1 }
+    }
+    let step = bench_step(model.completed)
+    let current = active && step.aster == aster
+    if active {
+        let _ = panel(card, x, 137.0, w, 6.0, FILL, 3.0)
+        if completed > 0 {
+            let progress = w * completed.to_f64() / (BENCH_TOTAL / 2).to_f64()
+            let _ = panel(card, x, 137.0, progress, 6.0, if current { ACCENT } else { BENCH_BASELINE }, 3.0)
+        }
+        let caption = if completed == BENCH_TOTAL / 2 { "Verified" } else if current { "Running" } else { "Waiting" }
+        label(card, caption, x, 150.0, 150.0, 12.0, 0.22, if current { ACCENT } else { MUTED })
+        right_label(card, "$completed of ${BENCH_TOTAL / 2}", x + 210.0, 150.0, w - 210.0, 12.0, 0.1, MUTED, true)
+    } else {
+        symbol(card, "checkmark.shield", x, 134.0, 17.0, ACCENT)
+        let check = if aster { "Checks the simulation and triangle data" }
+            else { "Checks four rendered frames" }
+        label(card, check, x + 24.0, 134.0, w - 24.0, 13.0, 0.12, TEXT)
+    }
+}
+
+priv fn bench_bar(card: Obj, row: BenchRange, max_ns: u64, optimized: bool) needs { Kit } {
+    let y = if optimized { 150.0 } else { 113.0 }
+    let tint = if optimized { ACCENT } else { BENCH_BASELINE }
+    let title = if optimized { "Optimized" } else { "Eager" }
+    label(card, title, 20.0, y, 93.0, 14.0, 0.22, TEXT)
+    let bar = panel(card, 123.0, y + 5.5, 246.0, 10.0, FILL, 5.0)
+    let span = 246.0 * row.median.to_f64() / max_ns.to_f64()
+    let _ = panel(bar, 0.0, 0.0, span, 10.0, tint, 5.0)
+    let mid = "${bench_ms(row.median)} ms"
+    let range = "${bench_ms(row.low)} to ${bench_ms(row.high)} ms"
+    right_label(card, mid, 379.0, y + 1.0, 103.0, 13.0, 0.3, TEXT, true)
+    right_label(card, range, 486.0, y + 1.0, 214.0, 12.5, 0.04, MUTED, true)
+    Kit.tip(bar, ns("$title median $mid, range $range"))
+}
+
+priv fn bench_result(card: Obj, aster: bool, game: Game, summary: BenchSummary, scale: u64) needs { Kit } {
+    bench_art(card, game.image, 20.0, 16.0, 80.0, 45.0)
+    label(card, game.title, 114.0, 14.0, 210.0, 19.0, 0.38, TEXT)
+    let caption = if aster { "120 simulation steps" } else { "120 software-rendered frames" }
+    label(card, caption, 114.0, 42.0, 244.0, 13.0, 0.03, MUTED)
+    let color = if summary.optimized.median > summary.eager.median { ALERT }
+        else if summary.optimized.median == summary.eager.median { TEXT } else { ACCENT }
+    right_label(card, bench_comparison(summary), 338.0, 16.0, 362.0, 17.0, 0.36, color, false)
+    right_label(card, bench_pairs(summary), 340.0, 42.0, 360.0, 13.0, 0.08, MUTED, false)
+    let _ = panel(card, 20.0, 75.0, 680.0, 1.0, LINE, 0.0)
+    label(card, "Translation", 20.0, 86.0, 100.0, 12.0, 0.14, MUTED)
+    label(card, "Execution time", 123.0, 86.0, 245.0, 12.0, 0.14, MUTED)
+    right_label(card, "Median", 375.0, 86.0, 107.0, 12.0, 0.14, MUTED, false)
+    right_label(card, "Full range", 493.0, 86.0, 207.0, 12.0, 0.14, MUTED, false)
+    bench_bar(card, summary.eager, scale, false)
+    bench_bar(card, summary.optimized, scale, true)
+}
+
+priv fn bench_progress(step: BenchStep) -> str {
+    let game = bench_work(step.aster).title
+    let mode = if step.optimized { "Optimized" } else { "Eager" }
+    match step.pass {
+        .Build => "Compiling $game   ·   $mode"
+        .Warmup => "Warming up $game   ·   $mode"
+        .Timed => "$game   ·   $mode   ·   Pair ${step.pair} of $BENCH_PAIRS"
+    }
+}
+
+priv fn bench_status(mut screen: Screen, model: Benchmark) needs { Kit } {
+    let root = screen.root
+    let running = model.phase == .Running
+    let failed = model.phase == .Failed
+    let finished = model.phase == .Done
+    let tint = if failed { ALERT } else if finished || running { ACCENT } else { MUTED }
+    let icon = match model.phase {
+        .Ready => "cpu"
+        .Running => "speedometer"
+        .Done => "checkmark.circle.fill"
+        .Cancelled => "stop.circle"
+        .Failed => "exclamationmark.triangle.fill"
+    }
+    let title = match model.phase {
+        .Ready => "Six timed pairs per game"
+        .Running => bench_progress(bench_step(model.completed))
+        .Done => "All $BENCH_TOTAL runs matched the expected output and guest counts"
+        .Cancelled => "Benchmark cancelled"
+        .Failed => "Benchmark stopped"
+    }
+    symbol(root, icon, X, 566.0, 21.0, tint)
+    label(root, title, X + 30.0, 567.0, 590.0, 15.0, 0.3, if failed { ALERT } else { TEXT })
+    let detail = match model.phase {
+        .Ready => "After warmup, each pair runs both versions. The starting order alternates."
+        .Running => "Timing excludes the initial builds and warmup runs."
+        .Done => "A win means the optimized version took less time in that pair."
+        .Cancelled => "ArmArc discarded the partial results. Run again to start a new comparison."
+        .Failed => "ArmArc discarded the partial results. Open Details to see why."
+    }
+    if failed {
+        let more = panel(root, X + 628.0, 557.0, 92.0, 35.0, FILL, 9.0)
+        center_label(more, "Details", 0.0, 9.0, 92.0, 14.0, 0.24, TEXT)
+        bind(mut screen, more, .Details, "Benchmark error details", "Show the reason (⌘I)", true)
+    }
+    if running {
+        right_label(root, "${model.completed} of $BENCH_TOTAL", X + 594.0, 568.0, 126.0, 13.0, 0.18, MUTED, true)
+    }
+    label(root, detail, X, 599.0, WIDTH, 14.0, 0.03, MUTED)
+    label(root, "Warm execution times (run_ns) exclude startup and compilation. This test does not measure FPS.",
+        X, 628.0, WIDTH, 14.0, 0.03, MUTED)
+}
+
+priv fn benchmark_view(mut screen: Screen, state: Library) needs { Kit } {
+    let model = state.benchmark
+    bench_header(mut screen, model)
+    let summaries: Vec<BenchSummary> = []
+    let scale: u64 = 0
+    if model.phase == .Done {
+        for runs in [bench_summary(model.prism), bench_summary(model.aster)] {
+            if runs is .Some(summary) {
+                scale = std.num.max(scale, std.num.max(summary.eager.median, summary.optimized.median))
+                summaries.push(summary.clone())
+            }
+        }
+    }
+    for i in 0..2 {
+        let card = panel(screen.root, X, 126.0 + 211.0 * i.to_f64(), WIDTH, 195.0, SIDEBAR, 14.0)
+        edge(card, LINE, 1.0)
+        let game = state.games[i]
+        if summaries.len() == 2 {
+            bench_result(card, i == 1, game, summaries[i], scale)
+        } else {
+            bench_preview(card, i == 1, game, model)
+        }
+    }
+    bench_status(mut screen, model)
+}

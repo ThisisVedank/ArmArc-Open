@@ -1,0 +1,199 @@
+namespace engine
+
+priv fn d9_render_state(mut s: D3DState, kind: u64, value: u64) -> bool {
+    // Reject effects the renderer cannot represent.
+    match kind {
+        22 if value >= 1 && value <= 3 => {
+            s.cull = value
+            true
+        },
+        19 if value == 2 || value == 5 => {
+            s.texture.stage.src = value
+            true
+        },
+        20 if value == 1 || value == 2 || value == 6 => {
+            s.texture.stage.dest = value
+            true
+        },
+        27 if value <= 1 => {
+            s.texture.stage.blending = value
+            true
+        },
+        7 | 14 | 15 | 26 | 28 | 29 | 52 | 137 | 174 | 194 | 206 => value == 0,
+        8 => value == 3, // D3DFILL_SOLID
+        9 => value == 2, // D3DSHADE_GOURAUD
+        168 => value == 15, // all four color channels
+        171 => value == 1, // D3DBLENDOP_ADD
+        _ => false
+    }
+}
+
+priv fn d9_coord(memory: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(memory, at)).to_f64()
+}
+
+priv fn d9_visible(memory: [u8], a: u64, b: u64, c: u64, cull: u64) -> bool {
+    if cull == 1 { return true }
+    let ax = d9_coord(memory, a)
+    let ay = d9_coord(memory, a + 4)
+    let bx = d9_coord(memory, b)
+    let by = d9_coord(memory, b + 4)
+    let cx = d9_coord(memory, c)
+    let cy = d9_coord(memory, c + 4)
+    // D3D's screen Y points down. Positive area appears clockwise.
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if cull == 2 { area < 0.0 } else { area > 0.0 }
+}
+
+@derive(Copy)
+priv struct D9Stream {
+    at: u64
+    stride: u64
+    indices: u64 = 0
+    index_bytes: u64 = 0
+    first: u64 = 0
+}
+
+priv fn d9_index(data: [u8], stream: D9Stream, n: u64) -> u64 {
+    let p = stream.indices + n * stream.index_bytes
+    if stream.index_bytes == 2 { return std.bytes.load_u16_le(data, p).to_u64() }
+    if stream.index_bytes == 4 { return std.bytes.load_u32_le(data, p).to_u64() }
+    n
+}
+
+priv fn d9_at(data: [u8], stream: D9Stream, item: u64) -> u64 {
+    stream.at + (d9_index(data, stream, item) - stream.first) * stream.stride
+}
+
+priv fn d9_triangles(mut s: D3DState, memory: [u8], stream: D9Stream, kind: u64, count: u64, unit: u64) {
+    let pos = s.vertices.len()
+    let size = count * 3 * unit
+    s.vertices.resize_u8(pos + size, 0)
+    // Common case: one tightly packed triangle list, culling disabled.
+    if s.cull == 1 && kind == 4 && stream.stride == unit && stream.index_bytes == 0 {
+        s.vertices.copy_from_slice(pos, memory, stream.at, size)
+        return
+    }
+    for i in 0..count {
+        let first = if kind == 4 { i * 3 } else { i }
+        let a = d9_at(memory, stream, if kind == 6 { 0 } else { first })
+        let b = d9_at(memory, stream, first + 1)
+        let c = d9_at(memory, stream, first + 2)
+        if kind == 5 && i % 2 != 0 {
+            // A strip reverses winding on alternating triangles.
+            let temp = a
+            a = b
+            b = temp
+        }
+        if !d9_visible(memory, a, b, c, s.cull) { continue }
+        s.vertices.copy_from_slice(pos, memory, a, unit)
+        s.vertices.copy_from_slice(pos + unit, memory, b, unit)
+        s.vertices.copy_from_slice(pos + 2 * unit, memory, c, unit)
+        pos += 3 * unit
+    }
+    s.vertices.resize_u8(pos, 0)
+}
+
+// Keep the common diffuse-only validation loop independent of UV and index
+// handling. Return the first failed vertex or the count if all are valid.
+priv fn d9_positions(memory: [u8], at: u64, stride: u64, items: u64) -> u64 {
+    for i in 0..items {
+        if !d9_vertex_ok(memory, at + i * stride) { return i }
+    }
+    items
+}
+
+// UP draws snapshot the submitted stream now. Guest writes after returning
+// from these calls must have no effect on the pending commands.
+priv fn d9_draw(mut s: D3DState, mut regs: [u64], memory: [u8], perms: [u8], sp: u64, indexed: bool) -> Result<u64, str> {
+    if !s.scene || !s.cleared || (s.fvf != 0x44 && s.fvf != 0x144) {
+        return .Err("D3D9 draw needs a clear, an active scene and XYZRHW with diffuse color")
+    }
+    let kind = regs[2] & D9_MASK
+    let count = if indexed { std.bytes.load_u32_le(memory, sp + 40).to_u64() } else { regs[8] & D9_MASK }
+    let stride = std.bytes.load_u32_le(memory, sp + (if indexed { 72 } else { 40 })).to_u64()
+    if kind < 4 || kind > 6 {
+        return .Err("D3D9 supports triangle lists, strips and fans")
+    }
+    if count == 0 || count > D9_TRIANGLES - s.submitted {
+        return .Err("D3D9 requires a positive primitive count within the frame budget")
+    }
+    let uv = s.fvf == 0x144
+    let minimum = if uv { D9_UV_BYTES } else { D9_VERTEX_BYTES }
+    if stride < minimum || stride > 2048 || stride % 4 != 0 {
+        return .Err("D3D9 vertex stride must be a multiple of four in the range $minimum..2048")
+    }
+    let items = if kind == 4 { count * 3 } else { count + 2 }
+    let vertices = items
+    let data = regs[9]
+    let stream = D9Stream { at: 0, stride }
+    if indexed {
+        stream.first = regs[8] & D9_MASK
+        vertices = regs[9] & D9_MASK
+        data = std.bytes.load_u64_le(memory, sp + 64)
+        let index_data = std.bytes.load_u64_le(memory, sp + 48)
+        let format = std.bytes.load_u32_le(memory, sp + 56)
+        stream.index_bytes = match format {
+            101 => 2,
+            102 => 4,
+            _ => return .Err("D3D9 needs 16- or 32-bit vertex indices")
+        }
+        if vertices == 0 || vertices + stream.first > 0x100000000 {
+            return .Err("D3D9 indexed draw has an invalid vertex range")
+        }
+        let .Some(indices) = d9_span(s, memory, perms, index_data, items * stream.index_bytes, 1) else {
+            return .Err("D3D9 cannot read the complete index stream")
+        }
+        stream.indices = indices
+    }
+    // MinVertexIndex bounds the referenced indices, it is not added to
+    // them. Validate the declared range starting there, including padding.
+    let offset = stream.first * stride
+    let extent = (vertices - 1) * stride + minimum
+    if data < s.base || data == 0 || data > std.u64.MAX - offset {
+        return .Err("D3D9 invalid vertex data address")
+    }
+    let .Some(at) = d9_span(s, memory, perms, data + offset, extent, 1) else {
+        return .Err("D3D9 cannot read the complete vertex stream")
+    }
+    stream.at = at
+    if indexed {
+        for i in 0..items {
+            let index = d9_index(memory, stream, i)
+            if index < stream.first || index - stream.first >= vertices {
+                return .Err("D3D9 vertex index $index outside the declared range")
+            }
+            let p = at + (index - stream.first) * stride
+            if !d9_vertex_ok(memory, p) || (uv && !d9_uv_ok(memory, p)) {
+                return .Err("D3D9 invalid vertex coordinates or reciprocal W at index $index")
+            }
+        }
+    } else if uv {
+        for i in 0..items {
+            let p = at + i * stride
+            if !d9_vertex_ok(memory, p) || !d9_uv_ok(memory, p) {
+                return .Err("D3D9 invalid textured vertex at index $i")
+            }
+        }
+    } else {
+        let bad = d9_positions(memory, at, stride, items)
+        if bad != items { return .Err("D3D9 invalid vertex coordinates or reciprocal W at index $bad") }
+    }
+    if s.batches.is_empty() && s.texture.bound == 0 && s.texture.stage.blending == 0 {
+        d9_triangles(mut s, memory, stream, kind, count, D9_VERTEX_BYTES)
+    } else {
+        let plan = d9_plan_batch(s)
+        if plan is .Err(reason) { return .Err(reason.clone()) }
+        let .Ok(batch) = move plan else { return .Err("D3D9 invalid draw state") }
+        let unit = if batch.textured { D9_UV_BYTES } else { D9_VERTEX_BYTES }
+        let previous = batch.first
+        d9_triangles(mut s, memory, stream, kind, count, unit)
+        batch.count = (s.vertices.len() - previous) / unit
+        if batch.count != 0 && !d9_record_batch(mut s, move batch) {
+            s.vertices.resize_u8(previous, 0)
+            return .Err("D3D9 exceeded 4096 batches or 16 MiB of texture snapshots in one frame")
+        }
+    }
+    s.submitted += count
+    d9_result(mut regs, 0)
+}

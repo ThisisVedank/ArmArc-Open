@@ -1,0 +1,311 @@
+namespace engine
+
+// Exercise an unaligned *guest* MOVAPS store to a valid aligned host
+// pointer. Faults must preserve both halves of memory and report the VA.
+priv fn simd_alignment_probe(mut s: str) {
+    let .Some(op) = xdecode([0x44, 0x0f, 0x29, 0x3c, 0x24], 0) else {
+        assert false
+        return
+    }
+    s.push(r#"    mov x26, #1
+    mov x14, #4093
+    add x8, x19, #448
+    stp xzr, xzr, [x8]
+    movi v6.16b, #255
+    str q6, [x19, #432]
+"#)
+    assert arm_simd(mut s, op, 0x8c5)
+    s.push(r#"    b Lfailed
+Lbadmem:
+    cmp x26, #1
+    b.ne Lfailed
+    cmp x8, #4093
+    b.ne Lfailed
+    ldp x0, x1, [x19, #448]
+    orr x0, x0, x1
+    cbnz x0, Lfailed
+"#)
+}
+
+// Exercise every live mapping in a single dependency chain. A spill
+// after each instruction would hide accidental clobbers of other XMMs.
+priv fn simd_state_probe(mut s: str) {
+    for i in 0..16 {
+        s.push("    mov x0, #${i + 1}\n    mov x1, #${i + 33}\n    stp x0, x1, [x19, #${192 + 16 * i}]\n")
+    }
+    arm_simd_state(mut s, 0xffff, false)
+    for i in 1..16 {
+        let dst = XArg { tag: 5, reg: i, width: 16 }
+        let src = XArg { tag: 5, reg: i - 1, width: 16 }
+        let op = XIns { pc: 0, size: 4, kind: "paddd", dst, src }
+        assert arm_simd_live(mut s, op, 0)
+    }
+    arm_simd_state(mut s, 0xffff, true)
+    for i in 0..16 {
+        let low = (i + 1) * (i + 2) / 2
+        let high = low + (i + 1) * 32
+        s.push("    ldp x0, x1, [x19, #${192 + 16 * i}]\n")
+        s.push("    cmp x0, #$low\n    b.ne Lfailed\n    cmp x1, #$high\n    b.ne Lfailed\n")
+    }
+}
+
+// Running the portable suite must not require FEAT_AFP or Rosetta.
+priv fn simd_test_afp() -> bool needs { std.sys.Process } {
+    let feature = std.sys.command("/usr/sbin/sysctl")
+    feature.args = ["-n", "hw.optional.arm.FEAT_AFP"]
+    feature.timeout_ns = 2000000000
+    let .Ok(found) = try std.sys.Process.run_status(feature) else { return false }
+    found.status == .Code(0) && found.stdout.trim() == "1"
+}
+
+priv fn simd_test_fp(mut s: str, afp: bool) {
+    s.push("    mrs x9, fpcr\n    mrs x10, fpsr\n    stp x9, x10, [sp, #64]\n")
+    if afp { s.push("    mov x9, #6\n    msr fpcr, x9\n") }
+    else { s.push("    msr fpcr, xzr\n") }
+}
+
+// The executables have identical input and output layouts. No call
+// to the C runtime occurs in the instruction loop on either architecture.
+priv fn simd_suite(mode: str, cases: [SimdCase], rows: u64) -> str {
+    let arm = mode != "rosetta"
+    let afp = mode == "afp"
+    let s = ".text\n.globl _main\n_main:\n"
+    if arm {
+        s.push(r#"    stp x29, x30, [sp, #-80]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x25, x26, [sp, #48]
+"#)
+        simd_test_fp(mut s, afp)
+        s.push(r#"    sub sp, sp, #512
+    mov x19, sp
+    mov x26, #0
+    adrp x21, Lout@PAGE
+    add x21, x21, Lout@PAGEOFF
+"#)
+    } else {
+        s.push(r#"    .intel_syntax noprefix
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    stmxcsr [rsp + 16]
+    mov dword ptr [rsp + 20], 0x1f80
+    ldmxcsr [rsp + 20]
+    lea r13, [rip + Lout]
+"#)
+    }
+    for n in 0..cases.len() {
+        let op = cases[n].op
+        if arm {
+            s.push("    adrp x20, Ldata@PAGE\n    add x20, x20, Ldata@PAGEOFF\n    mov x22, #$rows\nLloop$n:\n")
+            s.push(r#"    ldp q6, q7, [x20]
+    str q6, [x19, #432]
+    str q7, [x19, #416]
+    ldr q6, [x20, #32]
+    ldp x0, x25, [x20, #48]
+    str x0, [x19]
+    add x8, x19, #448
+    mov x14, #1024
+"#)
+            if op.kind == "movups" || op.kind == "movupd" || op.kind == "movdqu" {
+                s.push("    add x8, x8, #1\n    add x14, x14, #1\n")
+            }
+            s.push("    str q6, [x8]\n")
+            if mode == "spill" {
+                assert arm_simd(mut s, op, 0x8c5)
+            } else {
+                let mask = arm_simd_mask(op)
+                arm_simd_state(mut s, mask, false)
+                if afp { assert arm_simd_target(mut s, op, 0x8c5, true) }
+                else { assert arm_simd_live(mut s, op, 0x8c5) }
+                arm_simd_state(mut s, mask, true)
+            }
+            s.push(r#"    ldr q6, [x19, #432]
+    ldr q7, [x19, #416]
+    stp q6, q7, [x21]
+    ldr q6, [x8]
+    str q6, [x21, #32]
+    ldr x0, [x19]
+    stp x0, x25, [x21, #48]
+    add x21, x21, #64
+    add x20, x20, #64
+    subs x22, x22, #1
+"#)
+            s.push("    b.ne Lloop$n\n")
+        } else {
+            s.push("    lea r12, [rip + Ldata]\n    mov r14, $rows\nLloop$n:\n")
+            s.push(r#"    movdqu xmm15, [r12]
+    movdqu xmm14, [r12 + 16]
+    movdqu xmm9, [r12 + 32]
+    movdqu [rsp], xmm9
+    mov rax, [r12 + 48]
+    mov rdx, [r12 + 56]
+    push rdx
+    popfq
+"#)
+            s.push("    .byte ")
+            for i in 0..cases[n].raw.len() {
+                if i != 0 { s.push(", ") }
+                s.push("${cases[n].raw[i]}")
+            }
+            s.push(r#"
+    pushfq
+    pop rdx
+    cld
+    and rdx, 0xcc5
+    movdqu [r13], xmm15
+    movdqu [r13 + 16], xmm14
+    movdqu xmm9, [rsp]
+    movdqu [r13 + 32], xmm9
+    mov [r13 + 48], rax
+    mov [r13 + 56], rdx
+    add r13, 64
+    add r12, 64
+    dec r14
+"#)
+            s.push("    jnz Lloop$n\n")
+        }
+    }
+    let bytes = cases.len() * rows * 64
+    if arm {
+        simd_state_probe(mut s)
+        simd_alignment_probe(mut s)
+        s.push("    mov x0, #1\n    adrp x1, Lout@PAGE\n    add x1, x1, Lout@PAGEOFF\n    mov x2, #${bytes & 0xffff}\n    movk x2, #${bytes >> 16}, lsl #16\n    bl _write\n")
+        s.push(r#"    mov w0, #0
+    b Ldone
+Lfailed:
+    mov w0, #1
+Ldone:
+    add sp, sp, #512
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x25, x26, [sp, #48]
+    ldp x9, x10, [sp, #64]
+    msr fpcr, x9
+    msr fpsr, x10
+    ldp x29, x30, [sp], #80
+    ret
+"#)
+    } else {
+        s.push("    ldmxcsr [rsp + 16]\n    mov edi, 1\n    lea rsi, [rip+Lout]\n    mov edx, $bytes\n    call _write\n")
+        s.push(r#"    xor eax, eax
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+"#)
+    }
+    s.push(".data\n.p2align 4\nLdata:\n    .incbin \"inputs.bin\"\n.zerofill __DATA,__bss,Lout,$bytes,4\n")
+    s
+}
+
+priv fn simd_build(cwd: str, arm: bool, suite: str, name: str) -> str
+        needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let arch = if arm { "arm64" } else { "x86_64" }
+    std.sys.write_text("$cwd/$name.s", suite)?
+    let build = std.sys.command("/usr/bin/xcrun")
+    build.cwd = cwd.clone()
+    build.args = ["clang", "--no-default-config", "-arch", arch.clone(), "$name.s", "-o", name.clone()]
+    build.timeout_ns = 20000000000
+    let built = std.sys.Process.run_status(build)?
+    if built.status != .Code(0) { std.sys.Stdio.eprintln(built.stderr) }
+    assert built.status == .Code(0)
+    "$cwd/$name"
+}
+
+priv fn simd_capture(program: str, bytes: u64) -> Vec<u8>
+        needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.timeout_ns = 20000000000
+    let result = std.sys.run_bytes(cmd, bytes + 4096)?
+    if result.status != .Code(0) { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(result.stderr)) }
+    assert result.status == .Code(0)
+    assert !result.truncated && !result.timed_out
+    assert result.stdout.len() == bytes
+    std.mem.take(mut result.stdout)
+}
+
+priv fn simd_reference(cases: [SimdCase], inputs: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(inputs.len() * cases.len())
+    let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+    let memory: Vec<u8> = Vec.filled(16, 0)
+    regs[XBASE] = 0x140000000
+    regs[XLIMIT] = regs[XBASE] + 16
+    regs[4] = regs[XBASE]
+    for item in cases {
+        for i in 0..inputs.len() / 64 {
+            let start = i * 64
+            for j in 0..4 {
+                regs[[54u64, 55, 52, 53][j]] = std.bytes.load_u64_le(inputs, start + 8 * j)
+            }
+            for j in 0..16 { memory[j] = inputs[start + 32 + j] }
+            regs[0] = std.bytes.load_u64_le(inputs, start + 48)
+            regs[XFLAGS] = std.bytes.load_u64_le(inputs, start + 56)
+            let result = try xr_simd(item.op, item.op.size, mut regs, mut memory, [3])
+            assert result is .Ok(_)
+            for index in [54u64, 55, 52, 53] { out.push_u64_le(regs[index]) }
+            out.push_bytes(memory)
+            out.push_u64_le(regs[0])
+            out.push_u64_le(regs[XFLAGS])
+        }
+    }
+    out.into_vec()
+}
+
+priv fn simd_match(cases: [SimdCase], inputs: [u8], native: [u8], expected: [u8])
+        needs { std.sys.Stdio } {
+    if std.bytes.eq(native, expected) { return }
+    assert native.len() == expected.len()
+    for record in 0..native.len() / 64 {
+        let start = record * 64
+        let end = start + 64
+        if std.bytes.eq(native[start..end], expected[start..end]) { continue }
+        let item = cases[start / inputs.len()]
+        let at = start % inputs.len()
+        std.sys.Stdio.eprintln("${item.op.kind} ${std.enc.hex_str(item.raw)} row ${at / 64}")
+        std.sys.Stdio.eprintln("input ${std.enc.hex_str(inputs[at..at+64])}")
+        std.sys.Stdio.eprintln("got   ${std.enc.hex_str(native[start..end])}")
+        std.sys.Stdio.eprintln("want  ${std.enc.hex_str(expected[start..end])}")
+        assert false
+        return
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 120000)
+test "native ARM64 SIMD matches the Blood interpreter and optional Rosetta audit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-simd-")?
+        defer { tmp.close_quiet() }
+        let full = (std.sys.Env.var("ARMARC_SIMD_AUDIT") ?? "") == "1"
+        let afp = simd_test_afp()
+        if full { std.sys.Stdio.write_out("Spill = true, portable live = true, FEAT_AFP = $afp, Rosetta = true\n")? }
+        for shuffles in [false, true] {
+            if shuffles && !full { break }
+            let cases = simd_cases(shuffles)
+            let rows: u64 = if shuffles { 8 } else if full { 4096 } else { 16 }
+            let inputs = simd_inputs(rows)
+            std.sys.Fs.write_atomic(tmp.join("inputs.bin")?, inputs)?
+            let expected = simd_reference(cases, inputs)
+            for name in ["spill", "live", "afp"] {
+                if name == "afp" && !afp { continue }
+                let executable = simd_build(tmp.path(), true, simd_suite(name, cases, rows), name)?
+                let native = simd_capture(executable, cases.len() * inputs.len())?
+                simd_match(cases, inputs, native, expected)
+            }
+            if full {
+                let intel = simd_build(tmp.path(), false, simd_suite("rosetta", cases, rows), "x86_64")?
+                let oracle = simd_capture(intel, cases.len() * inputs.len())?
+                simd_match(cases, inputs, expected, oracle)
+                std.sys.Stdio.write_out("${cases.len()} variants x $rows rows = ${cases.len() * rows} SIMD results matched\n")?
+            }
+        }
+    }
+}

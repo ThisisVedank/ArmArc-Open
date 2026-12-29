@@ -1,0 +1,114 @@
+namespace verify
+
+priv fn blank() -> Vec<u8> {
+    let pic: Vec<u8> = []
+    pic.push_bytes(HEADER)
+    pic.resize_u8(HEADER.len() + 800 * 800 * 3, 0x22)
+    pic
+}
+
+priv fn patch(mut pic: [u8], x: u64, y: u64) {
+    for row in 0..74 {
+        for col in 0..75 {
+            let i = HEADER.len() + ((row + y) * 800 + col + x) * 3
+            pic[i] = 0x8b
+            pic[i + 1] = 0x45
+            pic[i + 2] = 0x13
+        }
+    }
+}
+
+test "require the exact capture header and pixel count" {
+    assert !valid_image("P6\n1 1\n255\n")
+    let pic = blank()
+    assert valid_image(pic)
+    assert !initial(pic)
+    pic[0] = 0
+    assert !valid_image(pic)
+    pic[0] = 80
+    pic.push(0)
+    assert !valid_image(pic)
+}
+
+test "a cell needs a complete white border and solid interior" {
+    let pic = blank()
+    for i in HEADER.len()..pic.len() { pic[i] = 255 }
+    patch(mut pic, 15, 24)
+    assert cell(pic, 14, 23, BROWN)
+    assert !cell(pic, 14, 23, EMPTY)
+    let edge = HEADER.len() + (44 * 800 + 90) * 3
+    pic[edge] = 0
+    assert !cell(pic, 14, 23, BROWN)
+    pic[edge] = 255
+    pic[edge - 3] = 0
+    assert !cell(pic, 14, 23, BROWN)
+}
+
+test "both rectangles must change with no collateral pixels" {
+    let left = blank()
+    let right = blank()
+    patch(mut left, 20, 51)
+    assert !poured(left, left, 20, BROWN, false)
+    assert !poured(left, right, 20, BROWN, false)
+    patch(mut right, 590, 676)
+    assert poured(left, right, 20, BROWN, false)
+    assert !poured(left, right, 20, BROWN, true)
+    assert !poured(right, left, 20, BROWN, false)
+    right[HEADER.len() + 10] = 99
+    assert !poured(left, right, 20, BROWN, false)
+}
+
+test "unsolvable warning has an exact asymmetrical red border" {
+    let left = blank()
+    let right = blank()
+    patch(mut left, 20, 51)
+    patch(mut right, 590, 676)
+    let count: u64 = 0
+    for y in 0..800 {
+        for x in 0..800 {
+            if x >= 10 && x < 10 + 779 && y >= 10 && y < 10 + 779 { continue }
+            let i = HEADER.len() + (y * 800 + x) * 3
+            right[i] = 255
+            right[i + 1] = 0
+            right[i + 2] = 0
+            count += 1
+        }
+    }
+    assert count == 33159
+    assert poured(left, right, 20, BROWN, true)
+    assert !poured(left, right, 20, BROWN, false)
+    right[HEADER.len() + (100 * 800 + 789) * 3] = 0
+    assert !poured(left, right, 20, BROWN, true)
+}
+
+test "only complete warm runs enter the comparison" {
+    let base = "cache=hit stdout_bytes=0 frames=15 width=800 height=800 sleep_ns=0 instructions=33 host_events=5 asm_bytes=9"
+    let complete = "$base guest_status=0 run_ns=7700"
+    assert timing(complete, 15).is_some()
+    assert timing(complete, 350).is_none()
+    assert timing(base, 15).is_none()
+    assert timing("$complete run_ns=1", 15).is_none()
+    assert timing("$complete cache=hit", 15).is_none()
+    assert timing("$base guest_status=1 run_ns=50", 15).is_none()
+    assert timing("$base guest_status=0 run_ns=0", 15).is_none()
+    assert timing(complete.replace("frames=15","frames=350"), 350).is_some()
+    assert timing(complete.replace("cache=hit","cache=miss"), 15).is_none()
+}
+
+test "paired report rounds ratios and includes slowdowns" {
+    let values: Vec<u64> = [8, 6, 2, 4]
+    assert median(mut values) == 5
+    assert factor(10, 10) == "1.000"
+    assert factor(2, 3) == "0.667"
+    assert factor(14, 10) == "1.400"
+}
+
+test "the full puzzle replay uses 86 clicks with one move, press and release each" {
+    let events = route()
+    assert events.starts_with("1\t285\t87\t0\n3\t285\t87\t1\n4\t285\t87\t0\n")
+    assert events.ends_with("344\t399\t487\t0\n")
+    let count: u64 = 0
+    for row in events.lines() { if !row.is_empty() { count += 1 } }
+    assert count == 258
+    assert !won(blank())
+}

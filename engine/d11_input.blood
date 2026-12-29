@@ -1,0 +1,130 @@
+namespace engine
+
+priv fn d11_shader(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8], sp: u64, vertex: bool) -> Result<u64, str> {
+    let bytes = regs[8] // SIZE_T, not UINT
+    let dest = d11_u64(m, sp + 40)
+    if bytes > 1048576 || regs[9] != 0 {
+        return .Err("D3D11 needs a shader up to 1 MiB without class linkage")
+    }
+    let .Some(at) = d11_span(s, m, p, regs[2], bytes, 1) else {
+        return .Err("D3D11 cannot read the entire shader")
+    }
+    let program = match move d11_translate(m[at..at + bytes], vertex) {
+        .Ok(shader) => move shader,
+        .Err(reason) => return .Err(move reason)
+    }
+    if dest == 0 { return d11_result(mut regs, 1) } // S_FALSE, validation only
+    let first = if vertex { D11_VS } else { D11_PS }
+    let .Some(id) = d11_available(s, first, first + 8) else {
+        return .Err("D3D11 supports eight live shaders per stage")
+    }
+    if d11_span(s, m, p, dest, 8, 2).is_none() { return .Err("D3D11 needs a writable shader pointer") }
+    if s.dxmt {
+        program.dxbc.resize_u8(bytes, 0)
+        program.dxbc.copy_from_slice(0, m, at, bytes)
+    }
+    s.shaders[id - D11_VS] = .Some(move program)
+    d11_acquire(mut s, id, mut regs, mut m, p, dest)
+}
+
+priv fn d11_matches(s: D11State, m: [u8], p: [u8], ptr: u64, word: str) -> bool {
+    let .Some(at) = d11_span(s, m, p, ptr, word.len() + 1, 1) else { return false }
+    for i in 0..word.len() {
+        let c = m[at + i]
+        if c != word.byte(i) && c != word.byte(i) + 32 { return false }
+    }
+    m[at + word.len()] == 0
+}
+
+priv fn d11_layout(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8], sp: u64) -> Result<u64, str> {
+    let bytes = d11_u64(m, sp + 40)
+    let dest = d11_u64(m, sp + 48)
+    let count = regs[8] & D11_MASK
+    if (count != 2 && count != 3) || bytes > 1048576 {
+        return .Err("D3D11 expects two or three input elements and a vertex shader up to 1 MiB")
+    }
+    let .Some(elements) = d11_span(s, m, p, regs[2], 32 * count, 1) else {
+        return .Err("D3D11 cannot read all D3D11_INPUT_ELEMENT_DESC records")
+    }
+    let .Some(code) = d11_span(s, m, p, regs[9], bytes, 1) else {
+        return .Err("D3D11 cannot read the input layout's shader")
+    }
+    let program = match move d11_translate(m[code..code + bytes], true) {
+        .Ok(shader) => move shader,
+        .Err(reason) => return .Err(move reason)
+    }
+    if program.inputs.len() != count || program.inputs[0].name != "POSITION" || program.inputs[1].name != "COLOR" ||
+       program.inputs[0].mask != 15 || program.inputs[1].mask != 15 ||
+       (count == 3 && (program.inputs[2].name != "TEXCOORD" || program.inputs[2].mask != 3)) {
+        return .Err("D3D11 input signature must match POSITION0, COLOR0 and optional TEXCOORD0")
+    }
+    let layout = D11Layout {
+        pos_reg: program.inputs[0].reg.to_u8(), color_reg: program.inputs[1].reg.to_u8()
+    }
+    let position = false
+    let color = false
+    let next: u64 = 0
+    for i in 0..count {
+        let at = elements + 32 * i
+        let word = d11_u64(m, at)
+        let format = d11_uint(m, at + 12)
+        let offset = d11_uint(m, at + 20)
+        if offset == D11_MASK { offset = next } // D3D11_APPEND_ALIGNED_ELEMENT
+        if offset % 4 != 0 || d11_uint(m, at + 8) != 0 || d11_uint(m, at + 16) != 0 || d11_u64(m, at + 24) != 0 {
+            return .Err("D3D11 requires aligned per-vertex elements at slot zero and index zero")
+        }
+        if format == 2 && !position && d11_matches(s, m, p, word, "POSITION") {
+            layout.position = offset
+            position = true
+        } else if format == 2 && !color && d11_matches(s, m, p, word, "COLOR") {
+            layout.color = offset
+            color = true
+        } else if count == 3 && format == 16 && !layout.has_uv && d11_matches(s, m, p, word, "TEXCOORD") {
+            layout.uv = offset
+            layout.has_uv = true
+            layout.uv_reg = program.inputs[2].reg.to_u8()
+        } else {
+            return .Err("D3D11 requires float4 POSITION and COLOR with optional float2 TEXCOORD")
+        }
+        next = offset + if format == 16 { 8 } else { 16 }
+        if next > 2048 { return .Err("D3D11 input elements must end within 2048 bytes") }
+        layout.end = std.num.max(layout.end, next)
+    }
+    if (layout.position < layout.color + 16 && layout.color < layout.position + 16) ||
+       (layout.has_uv && layout.uv < layout.position + 16 && layout.position < layout.uv + 8) ||
+       (layout.has_uv && layout.uv < layout.color + 16 && layout.color < layout.uv + 8) {
+        return .Err("D3D11 input elements cannot overlap")
+    }
+    if dest == 0 { return d11_result(mut regs, 1) }
+    let .Some(id) = d11_available(s, D11_LAYOUT, D11_VS) else {
+        return .Err("D3D11 supports four live input layouts")
+    }
+    if d11_span(s, m, p, dest, 8, 2).is_none() { return .Err("D3D11 needs a writable input layout pointer") }
+    s.layouts[id - D11_LAYOUT] = layout
+    d11_acquire(mut s, id, mut regs, mut m, p, dest)
+}
+
+priv fn d11_vertex_bind(mut s: D11State, mut regs: [u64], m: [u8], p: [u8], sp: u64) -> Result<u64, str> {
+    if regs[2] & D11_MASK != 0 || regs[8] & D11_MASK != 1 {
+        return .Err("D3D11 IASetVertexBuffers expects one buffer at slot zero")
+    }
+    let .Some(arr) = d11_span(s, m, p, regs[9], 8, 1) else { return .Err("D3D11 cannot read the vertex-buffer array") }
+    let va = d11_u64(m, arr)
+    if va == 0 {
+        s.vb = 0
+        return d11_result(mut regs, 0)
+    }
+    let .Some(id) = d11_id(s, va) else { return .Err("Invalid or released D3D11 vertex buffer") }
+    let .Some(step) = d11_span(s, m, p, d11_u64(m, sp + 40), 4, 1) else { return .Err("D3D11 cannot read the stride") }
+    let .Some(start) = d11_span(s, m, p, d11_u64(m, sp + 48), 4, 1) else { return .Err("D3D11 cannot read the offset") }
+    let stride = d11_uint(m, step)
+    let offset = d11_uint(m, start)
+    if d11_kind(id) != D11_VB || stride < 32 || stride > 2048 || stride % 4 != 0 ||
+       offset % 4 != 0 || offset >= s.buffers[id - D11_VB].data.len() {
+        return .Err("D3D11 needs a live vertex buffer, aligned stride 32..2048 and aligned in-range offset")
+    }
+    s.vb = id
+    s.source_stride = stride
+    s.offset = offset
+    d11_result(mut regs, 0)
+}

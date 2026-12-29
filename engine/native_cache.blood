@@ -1,0 +1,189 @@
+namespace engine
+
+// Revise the ABI when the host changes how it calls arc_tick. The source,
+// module, command, host and toolchain have separate content fingerprints.
+priv const NC_ABI: str = "armarc-0.4/blood-0.0.25/arc_tick-v2/macho-v1"
+priv const NC_XCRUN: str = "/usr/bin/xcrun"
+
+pub struct NativeArtifact {
+    pub path: str
+    pub hit: bool
+    pub key: str
+}
+
+priv fn nc_digest(data: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(data))
+}
+
+priv fn nc_tools() -> Vec<str> {
+    ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"]
+}
+
+priv fn nc_link() -> Vec<str> {
+    ["clang", "--no-default-config", "-arch", "arm64", "-dynamiclib",
+        "-mmacosx-version-min=15.0", "-Wl,-exported_symbol,_arc_tick",
+        "module.s", "-o", "module.dylib"]
+}
+
+priv fn nc_tool(path: str, move args: Vec<str>, cwd: str) -> std.sys.Command {
+    let cmd = std.sys.command(path)
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    // Do not pass through user-specified library paths, compiler switches
+    // or developer tools. Use the system-selected Apple toolchain.
+    cmd.env = .Some(nc_tools())
+    cmd.timeout_ns = 10000000000
+    cmd
+}
+
+priv fn nc_probe(path: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = nc_tool(path, move args, "/")
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != .Code(0) || out.stdout.is_empty() { fail std.sys.io(.Invalid, path) }
+    std.mem.take(mut out.stdout)
+}
+
+priv struct NcTools {
+    abi: str
+    link: str
+    host: str
+    compiler: str
+    sdk: str
+}
+
+priv fn nc_identity(input: [u8], assembly: str, tools: NcTools) -> str {
+    let record = "input=${nc_digest(input)}\nassembly=${nc_digest(assembly)}\n"
+    record.push("abi=${nc_digest(tools.abi)}\ncommand=${nc_digest(tools.link)}\n")
+    record.push("host=${nc_digest(tools.host)}\ncompiler=${nc_digest(tools.compiler)}\nsdk=${nc_digest(tools.sdk)}\n")
+    nc_digest(record)
+}
+
+// Probe the selected compiler, SDK and host every time. The directory owner
+// query only reads metadata and can run alongside those three probes. Do not
+// create a directory or consult the cache until the owners have been checked.
+priv fn nc_selected(paths: [str], leaf: bool) -> Option<NcTools> needs { std.sys.Process } fails { std.sys.IoError } {
+    let commands: Vec<std.sys.Command> = [
+        nc_tool(NC_XCRUN, ["clang", "--no-default-config", "--version"], "/"),
+        nc_tool(NC_XCRUN, ["--show-sdk-build-version"], "/"),
+        nc_tool("/usr/sbin/sysctl", ["-n", "hw.machine", "hw.cpufamily", "hw.optional.arm64", "hw.optional.neon", "kern.osversion"], "/")
+    ]
+    if !paths.is_empty() { commands.push(nc_tool("/usr/bin/stat", nc_stat_args(paths), "/")) }
+    let found = std.sys.run_capture_batch(commands, commands.len())?
+    if found.len() != commands.len() { fail std.sys.io(.Invalid, NC_XCRUN.clone()) }
+    for i in 0..found.len() {
+        let result = found[i]
+        if result.status != .Code(0) || result.stdout.is_empty() || result.truncated || result.timed_out {
+            fail std.sys.io(.Invalid, commands[i].program)
+        }
+    }
+    if !paths.is_empty() && !nc_owned(std.text.from_utf8_lossy(found[3].stdout), paths.len(), leaf) {
+        return .None
+    }
+    let link = std.text.join(nc_tools(), "\n")
+    link.push("\n$NC_XCRUN\n")
+    link.push(std.text.join(nc_link(), "\n"))
+    .Some(NcTools {
+        abi: NC_ABI.clone(),
+        link: move link,
+        host: std.text.from_utf8_lossy(found[2].stdout),
+        compiler: std.text.from_utf8_lossy(found[0].stdout),
+        sdk: std.text.from_utf8_lossy(found[1].stdout)
+    })
+}
+
+// Export rechecks the current toolchain independently of the cache root.
+priv fn nc_key(input: [u8], assembly: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Some(tools) = nc_selected([], false)? else { fail std.sys.io(.Invalid, NC_XCRUN.clone()) }
+    nc_identity(input, assembly, tools)
+}
+
+priv fn nc_plain_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+    info.kind == .File && info.nlink == 1 && (info.mode & 0o022) == 0
+}
+
+// Clang respects the caller's umask, including 000 or 002. Repair only
+// a fresh, singly linked output in our new private generation directory.
+priv fn nc_seal(path: str, folder: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File || info.nlink != 1 { return false }
+    if (info.mode & 0o022) == 0 { return true }
+    let cmd = nc_tool("/bin/chmod", ["-h", "0500", "module.dylib"], folder)
+    std.sys.Process.run_status(cmd)?.status == .Code(0)
+}
+
+priv fn nc_macho(bytes: [u8]) -> bool {
+    bytes.len() >= 32 && std.bytes.load_u32_le(bytes, 0) == 0xfeedfacf &&
+        std.bytes.load_u32_le(bytes, 4) == 0x0100000c &&
+        std.bytes.load_u32_le(bytes, 12) == 6
+}
+
+priv fn nc_marker(folder: str, key: str, assembly: str) -> Option<str> needs { std.sys.Fs } {
+    let src = std.path.join(folder, "module.s")
+    let dylib = std.path.join(folder, "module.dylib")
+    if !nc_plain_file(src) || !nc_plain_file(dylib) { return .None }
+    let .Ok(text) = try std.sys.Fs.read_regular_bounded_nofollow(src, assembly.len()) else { return .None }
+    if !std.bytes.eq(text.view_of(), assembly) { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(dylib, 134217728) else { return .None }
+    if !nc_macho(bytes.view_of()) { return .None }
+    .Some("key=$key\nmodule=${nc_digest(bytes.view_of())}\n")
+}
+
+priv fn nc_valid(folder: str, key: str, assembly: str) -> bool needs { std.sys.Fs } {
+    let ready = std.path.join(folder, "ready")
+    if !nc_plain_file(ready) { return false }
+    let .Ok(record) = try std.sys.Fs.read_regular_bounded_nofollow(ready, 256) else { return false }
+    let .Some(marker) = nc_marker(folder, key, assembly) else { return false }
+    std.bytes.eq(record.view_of(), marker)
+}
+
+// Every attempt gets its own private directory. An interrupted build or a
+// damaged record leaves a gap in the generations. Never repair it in place.
+priv fn nc_locked(prefix: str, key: str, assembly: str) -> Result<NativeArtifact, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let generation: u64 = 0
+    loop {
+        let folder = "$prefix-$generation"
+        let path = std.path.join(folder, "module.dylib")
+        if std.sys.Fs.exists(folder)? {
+            let st = std.sys.Fs.lstat(folder)?
+            if st.kind == .Dir && (st.mode & 0o777) == 0o700 && nc_valid(folder, key, assembly) {
+                return .Ok(NativeArtifact { path: move path, key: key.clone(), hit: true })
+            }
+            generation += 1
+            continue
+        }
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        std.sys.Fs.write_atomic(std.path.join(folder, "module.s"), assembly)?
+        let cmd = nc_tool(NC_XCRUN, nc_link(), folder)
+        cmd.timeout_ns = 120000000000
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status != .Code(0) { return .Err("ARM64 link failed. ${out.stderr.trim()}") }
+        if !nc_seal(path, folder)? { return .Err("Could not secure the generated ARM64 library.") }
+        let .Some(marker) = nc_marker(folder, key, assembly) else {
+            return .Err("Could not verify the generated ARM64 library.")
+        }
+        std.sys.Fs.write_atomic(std.path.join(folder, "ready"), marker)?
+        return .Ok(NativeArtifact { path: move path, key: key.clone(), hit: false })
+    }
+}
+
+priv fn nc_lookup(folder: str, key: str, assembly: str) -> Result<NativeArtifact, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let prefix = std.path.join(folder, key)
+    std.sys.Fs.with_lock("$prefix.lock", .Exclusive) { nc_locked(prefix, key, assembly)? }?
+}
+
+/// Build or reuse an ARM64 library from compiler-generated assembly. The
+/// caller is responsible for loading it. Input bytes never become a command.
+pub fn native_cache(input: [u8], assembly: str, root: str) -> Result<NativeArtifact, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if assembly.is_empty() { return .Err("Empty ARM64 assembly.") }
+    let base = if root.is_empty() {
+        let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is unavailable. Supply an absolute cache path.") }
+        std.path.join(home, "Library/Caches/ArmArc/Native")
+    } else { root.clone() }
+    let prepared = match nc_prepare(base)? {
+        .Ok(dir) => move dir,
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let key = nc_identity(input, assembly, prepared.tools)
+    nc_lookup(prepared.folder, key, assembly)?
+}

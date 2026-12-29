@@ -1,0 +1,58 @@
+namespace runtime
+
+// Static imports are hints. A game can also load DLLs dynamically.
+priv fn family(dll: str) -> str {
+    match std.text.ascii_lower_str(dll) {
+        "d3d9.dll" => "Direct3D 9",
+        "d3d10.dll" | "d3d10_1.dll" => "Direct3D 10",
+        "d3d11.dll" => "Direct3D 11",
+        "d3d12.dll" | "d3d12core.dll" => "Direct3D 12",
+        "dxgi.dll" => "DXGI",
+        "vulkan-1.dll" => "Vulkan",
+        "opengl32.dll" => "OpenGL",
+        "xinput1_3.dll" | "xinput1_4.dll" | "xinput9_1_0.dll" => "XInput",
+        "dinput8.dll" => "DirectInput",
+        "xaudio2_7.dll" | "xaudio2_8.dll" | "xaudio2_9.dll" => "XAudio2",
+        "dsound.dll" => "DirectSound",
+        "user32.dll" => "Windows UI",
+        "steam_api64.dll" => "Steamworks",
+        _ => ""
+    }
+}
+
+pub fn report_for(image: PeImage, count: u64, reason: str) -> str {
+    let report = "Windows x64 / PE32+\nEntry RVA: ${image.entry}\nImage base: ${image.base}\nSections: ${image.sections}\nSubsystem: ${image.subsystem}\n"
+    if reason.is_empty() {
+        report.push("ARM64 test translation available. ${count} reachable instructions.\n")
+    } else {
+        report.push("Inspection only. $reason.\n")
+    }
+    let hints: Vec<str> = []
+    for dll in image.imports {
+        let name = family(dll)
+        if !name.is_empty() && !hints.contains(name) { hints.push(move name) }
+    }
+    if !hints.is_empty() {
+        report.push("Detected in the import table: ")
+        report.push(std.text.join(hints, ", "))
+        report.push("\n")
+    }
+    report.push("Imported DLLs: ${image.imports.len()}\n")
+    let limit = std.num.min(image.imports.len(), 32)
+    for i in 0..limit { report.push("  ${image.imports[i]}\n") }
+    if limit < image.imports.len() { report.push("  ...\n") }
+    report
+}
+
+test "reports API families even past the visible import list" {
+    let names: Vec<str> = []
+    for _ in 0..33 { names.push("other.dll") }
+    names.push("D3D12.DLL")
+    names.push("d3d12core.dll")
+    names.push("XInput1_4.DLL")
+    let image = PeImage { base: 0, entry: 4096, sections: 1, code: [195], imports: move names, subsystem: 2 }
+    let text = report_for(image, 0, "No imports supported")
+    assert text.contains("Inspection only.")
+    assert text.contains("Direct3D 12, XInput\n")
+    assert text.contains("Imported DLLs: 36")
+}

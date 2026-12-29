@@ -1,0 +1,148 @@
+namespace runtime
+
+// Sum 0..255 and add seven for odd inputs. The zero flag alternates,
+// exercising both successors of each branch without repeating code offsets.
+priv fn series_bytes() -> Vec<u8> {
+    let code = std.bytes.Bytes.new()
+    code.push_bytes([0x31, 0xc0])
+    for i in 0..256 {
+        code.push_byte(0xb9)
+        code.push_u32_le(i.to_u32())
+        code.push_bytes([0x01, 0xc8, 0xf7, 0xc1, 1, 0, 0, 0, 0x74, 3, 0x83, 0xc0, 7])
+    }
+    code.push_byte(0xc3)
+    code.into_vec()
+}
+
+priv fn series_image(code: [u8]) -> Vec<u8> {
+    let blob = std.bytes.Bytes.zeroed(512)
+    blob.put_u16_le(0, 0x5a4d)
+    blob.put_u32_le(60, 128)
+    blob.put_u32_le(128, 0x4550)
+    blob.put_u16_le(132, 0x8664)
+    blob.put_u16_le(134, 1)
+    blob.put_u16_le(148, 240)
+    blob.put_u16_le(150, 0x22)
+    blob.put_u16_le(152, 0x20b)
+    blob.put_u32_le(168, 4096)
+    blob.put_u64_le(176, 0x140000000)
+    blob.put_u32_le(184, 4096)
+    blob.put_u32_le(188, 512)
+    blob.put_u32_le(208, 12288)
+    blob.put_u32_le(212, 512)
+    blob.put_u16_le(220, 3)
+    blob.put_u32_le(260, 16)
+    blob.put_u32_le(400, code.len().to_u32())
+    blob.put_u32_le(404, 4096)
+    blob.put_u32_le(408, 5120)
+    blob.put_u32_le(412, 512)
+    blob.put_u32_le(428, 0x60000020)
+    blob.push_bytes(code)
+    while blob.len() < 5632 { blob.push_byte(0) }
+    blob.into_vec()
+}
+
+priv fn checked_series(code: [u8]) -> Graph {
+    let graph = lift(code)
+    assert code.len() == 4611 && graph.ops.len() == 1282
+    assert graph.ops[4].target == 20 && graph.ops[1281].pc == 4610
+    assert (interpret(graph.ops, 1154) ?? 0) == 33536
+    graph
+}
+
+priv fn checked_loop() -> Graph {
+    // XOR EAX,EAX; MOV ECX,1024; ADD EAX,ECX; DEC ECX; CMP ECX,0; JNE -9; RET
+    let code: Vec<u8> = [0x31, 0xc0, 0xb9, 0, 4, 0, 0, 0x01, 0xc8, 0xff, 0xc9, 0x83, 0xf9, 0, 0x75, 0xf7, 0xc3]
+    let graph = lift(code)
+    assert graph.ops.len() == 7 && graph.ops[5].target == 7
+    assert (interpret(graph.ops, 4099) ?? 0) == 524800
+    assert interpret(graph.ops, 4098).is_none()
+    graph
+}
+
+priv fn decode_count(code: [u8]) -> u64 {
+    let pc: u64 = 0
+    let count: u64 = 0
+    while pc < code.len() {
+        let .Some(op) = decode(code, pc) else { return 0 }
+        count += 1
+        pc += op.size
+    }
+    count
+}
+
+priv fn check_image(image: [u8], code: [u8]) {
+    let parsed = parse_pe(image)
+    assert parsed.is_some()
+    if parsed is .Some(pe) {
+        assert pe.entry == 4096 && pe.sections == 1 && pe.imports.is_empty()
+        assert pe.code.len() == code.len()
+        for i in 0..code.len() { assert pe.code[i] == code[i] }
+    }
+}
+
+priv fn check_emission(graph: Graph) {
+    let asm = emit_arm(graph.ops, 1154)
+    assert asm.contains("b.eq Lpc20\n") && asm.contains("Lpc4610:\n")
+    assert !asm.contains(".error") && asm.contains("    ret\n")
+}
+
+test "runtime benchmark workloads match the arithmetic sums and limits" {
+    let code = series_bytes()
+    assert decode_count(code) == 1282
+    check_image(series_image(code), code)
+    check_emission(checked_series(code))
+    assert checked_loop().ops.len() == 7
+}
+
+pub fn bench_parse_pe(mut b: std.perf.Bencher) -> u64 {
+    let code = series_bytes()
+    let image = series_image(code)
+    check_image(image, code)
+    let sum: u64 = 0
+    while b.step() {
+        if parse_pe(image) is .Some(pe) {
+            sum += pe.code.len().black_box()
+        }
+    }
+    sum
+}
+
+pub fn bench_decode_series(mut b: std.perf.Bencher) -> u64 {
+    let code = series_bytes()
+    assert decode_count(code) == 1282
+    let sum: u64 = 0
+    while b.step() {
+        sum += decode_count(code).black_box()
+    }
+    sum
+}
+
+pub fn bench_lift_series(mut b: std.perf.Bencher) -> u64 {
+    let code = series_bytes()
+    assert checked_series(code).ops.len() == 1282
+    let sum: u64 = 0
+    while b.step() {
+        sum += lift(code).ops.len().black_box()
+    }
+    sum
+}
+
+pub fn bench_emit_arm_series(mut b: std.perf.Bencher) -> u64 {
+    let graph = checked_series(series_bytes())
+    check_emission(graph)
+    let sum: u64 = 0
+    while b.step() {
+        sum += emit_arm(graph.ops, 1154).len().black_box()
+    }
+    sum
+}
+
+pub fn bench_interpret_loop(mut b: std.perf.Bencher) -> u64 {
+    let graph = checked_loop()
+    let sum: u64 = 0
+    while b.step() {
+        sum = sum.wrapping_add((interpret(graph.ops, 4099) ?? 0).black_box().to_u64())
+    }
+    sum
+}

@@ -1,0 +1,157 @@
+namespace library
+
+test "project and bundle resolve their own helpers, games and artwork" {
+    let root = "/Applications/My Games/ArmArc.app/Contents/Resources"
+    assert resource_directory("/Applications/My Games/ArmArc.app/Contents/MacOS/ArmArc") == .Some(root.clone())
+    assert resource_directory("/Users/me/ArmArc/bin/armarc-library") == .Some("/Users/me/ArmArc")
+    for invalid in ["", "bin/armarc-library", "/bin/armarc-library", "/other/ArmArc", "/a/MacOS/ArmArc"] {
+        assert resource_directory(invalid).is_none()
+    }
+    let state = catalogue(root, [])
+    let cmd = preflight(state, .Native)
+    assert cmd.program == "$root/bin/armarc-engine" && cmd.cwd == root
+    assert cmd.args[1] == "$root/games/skyline/prism.exe"
+    assert state.games[1].image == "$root/library/art/aster.png"
+}
+
+test "only an explicit launch command has any play or run argument" {
+    let path = "/Users/Alice/My Game's $$HOME ; (test) \"A\".EXE"
+    assert executable_path(path)
+    let state = catalogue("/app", [path.clone()])
+    select_game(mut state, 2)
+    for route in [Route.Native, Route.Wine] {
+        let inspect = preflight(state, route)
+        assert inspect.args.len() == 2 && inspect.args[1] == path
+        assert inspect.args[0] == (if route == .Native { "inspect" } else { "status" })
+        assert inspect.timeout_ns > 0
+    }
+    assert launch_command(state).is_none()
+    checked(mut state, Check { ok: true }, Check { ok: true })
+    assert state.route == .Native
+    for route in [Route.Native, Route.Wine] {
+        state.route = route
+        let .Some(cmd) = launch_command(state) else {
+            assert false
+            return
+        }
+        assert cmd.program == (if route == .Native { "/app/bin/armarc-engine" } else { "/app/bin/armarc-compat" })
+        assert cmd.args.len() == 2 && cmd.args[1] == path
+        assert cmd.args[0] == (if route == .Native { "play" } else { "run" })
+    }
+    state.phase = .Playing
+    assert launch_command(state).is_none()
+}
+
+test "route checks are independent and fail closed between selections" {
+    let state = catalogue("/app", [])
+    assert state.games[0].path == "/app/games/skyline/prism.exe"
+    assert state.games[1].path == "/app/games/aster/aster.exe"
+    checked(mut state, Check {}, Check {})
+    assert !ready(state)
+    assert engine_status(state) == "Native translation unavailable"
+    checked(mut state, Check {}, Check { ok: true })
+    assert ready(state) && state.route == .Wine
+    state.route = .Native
+    assert !ready(state)
+    state.last = "Old diagnostics"
+    select_game(mut state, 1)
+    assert state.phase == .Checking && !state.wine.ok && state.last.is_empty()
+    checked(mut state, Check { ok: true }, Check { detail: "engine_state=missing" })
+    assert ready(state) && state.route == .Native
+    state.route = .Wine
+    assert !ready(state)
+    assert engine_status(state).contains("installed")
+}
+
+test "long libraries page to selection and remove only a user entry" {
+    let paths: Vec<str> = []
+    for i in 0..MAX_GAMES { paths.push("/example/game_$i.exe") }
+    let state = catalogue("/app", paths)
+    assert next_selection(state, .Previous) == .None
+    assert next_selection(state, .Next) == .Some(1)
+    select_game(mut state, MAX_GAMES + 1)
+    assert state.first + ROWS == state.games.len()
+    assert next_selection(state, .Next) == .None
+    assert next_selection(state, .Pick(MAX_GAMES + 2)) == .None
+    select_game(mut state, 1)
+    assert state.first == 1
+    select_game(mut state, 0)
+    assert state.first == 0
+    assert user_paths(state, .Some(0)).len() == MAX_GAMES
+    let removed = user_paths(state, .Some(3))
+    assert removed.len() == MAX_GAMES - 1
+    assert removed[0] == paths[0] && removed[1] == paths[2]
+    assert find_game(state, paths[2]) == .Some(4)
+}
+
+test "keyboard repeat cannot play twice or perform a file action" {
+    let command = 0x100000u64
+    assert keyboard(36, 0, false) == .Play
+    assert keyboard(36, 0, true) == .None
+    assert keyboard(36, command, false) == .None
+    assert keyboard(31, command, false) == .Add
+    assert keyboard(31, command, true) == .None
+    assert keyboard(11, command, false) == .Benchmark
+    assert keyboard(11, command, true) == .None && keyboard(11, 0, false) == .None
+    assert keyboard(53, 0, false) == .Back && keyboard(47, command, false) == .Back
+    assert keyboard(53, 0, true) == .None && keyboard(47, command, true) == .None
+    assert keyboard(12, command, false) == .Quit
+    assert keyboard(13, command, false) == .Quit
+    assert keyboard(125, 0, true) == .Next
+    assert keyboard(126, 0, true) == .Previous
+}
+
+test "diagnostics stay bounded and remove terminal formatting controls" {
+    assert display_text("  Hi\tAlice\r\n\n\u{1b}\0World  ") == "Hi Alice\n\nWorld"
+    assert short("Hi 🎮", 5) == "Hi …"
+    let buffer = std.bytes.Bytes.with_capacity(MAX_OUTPUT)
+    let payload: Vec<u8> = Vec.filled(MAX_OUTPUT + 256, 65)
+    remember(mut buffer, payload)
+    assert buffer.len() == MAX_OUTPUT
+    remember(mut buffer, "tail")
+    assert buffer.len() == MAX_OUTPUT
+    let output = outcome(.Code(4), buffer.view_of())
+    assert !output.check.ok
+    assert output.check.detail.ends_with("tail") && output.check.detail.contains("status 4")
+    assert !outcome(.Signal(9), "").check.ok
+    assert outcome(.Code(0), "").check.ok
+}
+
+priv fn has_env(env: [str], variable: str) -> bool {
+    for item in env { if item == variable { return true } }
+    false
+}
+
+test "MetalFX is opt-in per native title and cannot leak to Wine or inspection" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ARMARC_SPATIAL", "1")
+        std.sys.Env.Test.set("ARMARC_WINE", "/path with spaces/wine")
+        std.sys.Env.Test.set("ARMARC_STATS", "1")
+        std.sys.Env.Test.set("SECRET", "inherited")
+        let inspection = child_env(.Native, false, true)
+        let off = child_env(.Native, true, false)
+        let on = child_env(.Native, true, true)
+        let wine = child_env(.Wine, true, true)
+        assert !has_env(inspection, "ARMARC_SPATIAL=1") && !has_env(off, "ARMARC_SPATIAL=1")
+        assert has_env(on, "ARMARC_SPATIAL=1") && has_env(on, "ARMARC_STATS=1")
+        assert !has_env(on, "ARMARC_WINE=/path with spaces/wine")
+        assert !has_env(wine, "ARMARC_SPATIAL=1") && !has_env(wine, "ARMARC_STATS=1")
+        assert has_env(wine, "ARMARC_WINE=/path with spaces/wine")
+        assert !has_env(wine, "SECRET=inherited") && !has_env(on, "SECRET=inherited")
+    }
+}
+
+test "launch notes explain both routes and reset per-file check time" {
+    let model = catalogue("/app", ["/Games/test.exe"])
+    select_game(mut model, 2)
+    assert launch_note(model, .Wine).contains("Inspecting")
+    checked(mut model, Check { detail: "TLS initialization and callbacks are unsupported" }, Check { ok: true })
+    model.check_ms = 17
+    assert model.route == .Wine && launch_note(model, .Native).contains("Thread initialization")
+    assert launch_note(model, .Wine).contains("private Wine prefix")
+    checked(mut model, Check { ok: true }, Check { detail: "engine_state=missing" })
+    assert launch_note(model, .Native).contains("Compiles on launch")
+    assert launch_note(model, .Wine).contains("Install Wine")
+    select_game(mut model, 0)
+    assert model.check_ms == 0
+}

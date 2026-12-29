@@ -1,0 +1,54 @@
+namespace engine
+
+priv const XCALL_RETURN: u64 = XGATE + 16
+priv const HOST_CALLBACK: u64 = 8
+priv const HOST_MESSAGE: u64 = 9
+
+priv struct CallbackFrame {
+    saved: Vec<u64>
+    expected_sp: u64
+}
+
+// A window procedure is an ordinary guest function. Its code address must
+// already be a lifted block. A private host-side stack remembers which guest
+// service to resume after the procedure returns to the synthetic gate.
+priv fn guest_callback(mut p: Guest) -> Result<u64,str> {
+    let call = p.win.callback
+    if !p.graph.blocks.contains(call.pc) || p.graph.pcmap.lookup(call.pc).is_none() {
+        return .Err("Untranslated window procedure at ${guest_hex(call.pc)}")
+    }
+    if p.callbacks.len() >= 32 { return .Err("Window callback nesting exceeds 32") }
+    let post = p.regs[4]
+    if post < p.stack_bottom + 192 || post > p.stack_top {
+        return .Err("Invalid window callback stack")
+    }
+    // Leave the API's return slot and 128 bytes of CREATESTRUCT scratch
+    // intact. Reserve 32 bytes of home space above an aligned return slot.
+    let sp = ((post - 168) & 0xfffffffffffffff0) - 8
+    let .Some(off) = win_span(p.image.base, p.image.bytes.len(), p.image.permissions, sp, 40, 3)
+        else { return .Err("Window procedure requires a writable stack") }
+    p.callbacks.push(CallbackFrame { saved: p.regs.clone(), expected_sp: sp + 8 })
+    p.image.bytes.put_u64_le(off, XCALL_RETURN)
+    for i in 8..40 { p.image.bytes[off + i] = 0 }
+    p.regs[4] = sp
+    p.regs[1] = call.hwnd
+    p.regs[2] = call.msg
+    p.regs[8] = call.wparam
+    p.regs[9] = call.lparam
+    p.regs[XRIP] = call.pc
+    .Ok(HOST_RESUME)
+}
+
+priv fn guest_callback_end(mut p: Guest) -> Result<u64,str> {
+    let .Ok(frame) = try p.callbacks.pop() else { return .Err("Unexpected return from window procedure") }
+    if frame.expected_sp != p.regs[4] { return .Err("Window procedure did not restore its stack") }
+    let remaining = p.regs[XLEFT]
+    let result = p.regs[0]
+    let CallbackFrame { saved, .. } = move frame
+    p.regs = move saved
+    p.regs[0] = result
+    p.regs[XLEFT] = remaining
+    let next = win_callback_resume(mut p.win, mut p.regs, mut p.image.bytes, p.image.permissions)
+    if next is .Ok(HOST_CALLBACK) { return guest_callback(mut p) }
+    next
+}

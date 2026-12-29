@@ -1,0 +1,183 @@
+namespace runtime
+
+// W0..W7 hold the guest's 32-bit registers in encoding order. W8 is
+// immediate scratch, X9 counts instructions, and W10 holds TEST results.
+// X11 is guest stack depth and X12 is the temporary tagged slot.
+// All are caller-saved on Darwin. A single leaf frame holds 128 slots.
+priv fn emit_budget(mut out: str, budget: u64) {
+    out.push("    movz x9, #${budget % 65536}\n")
+    let rest = budget / 65536
+    for shift in [16u64, 32, 48] {
+        if rest % 65536 != 0 {
+            out.push("    movk x9, #${rest % 65536}, lsl #$shift\n")
+        }
+        rest /= 65536
+    }
+}
+
+priv fn emit_constant(mut out: str, dst: u64, value: u32) {
+    out.push("    movz w$dst, #${value % 65536}\n")
+    if value >= 65536 {
+        out.push("    movk w$dst, #${value / 65536}, lsl #16\n")
+    }
+}
+
+// Low bit 0 denotes a register value. Only CALL can set bit 0, and only
+// on the address of its own aligned continuation. Guest code has no
+// memory access to these slots. No guest register is ever a BR operand.
+priv fn emit_stack(mut out: str, op: Op, target: u64) {
+    let d = op.dst
+    if op.kind == "push" || op.kind == "call" {
+        // Depth is always 0..=128. TBZ has a short range, so use a local skip.
+        out.push("    tbz x11, #7, 1f\n    b Llimit\n1:\n")
+        if op.kind == "call" {
+            out.push("    adr x12, 2f\n    orr x12, x12, #1\n")
+        } else {
+            out.push("    mov w12, w$d\n    lsl x12, x12, #1\n")
+        }
+        out.push("    str x12, [sp, x11, lsl #3]\n    add x11, x11, #1\n")
+        if op.kind == "call" {
+            out.push("    b Lpc$target\n2:\n")
+        }
+        return
+    }
+    if op.kind == "ret" {
+        out.push("    cbz x11, Ldone\n")
+    } else {
+        out.push("    cbz x11, Llimit\n")
+    }
+    out.push("    sub x11, x11, #1\n    ldr x12, [sp, x11, lsl #3]\n")
+    if op.kind == "ret" {
+        out.push("    tbnz x12, #0, 1f\n    b Llimit\n1:\n    sub x12, x12, #1\n    br x12\n")
+    } else {
+        out.push("    tbz x12, #0, 1f\n    b Llimit\n1:\n    lsr x$d, x12, #1\n")
+    }
+}
+
+priv fn emit_op(mut out: str, op: Op, target: u64) {
+    if op.kind == "call" || op.kind == "push" || op.kind == "pop" || op.kind == "ret" {
+        emit_stack(mut out, op, target)
+        return
+    }
+    let d = op.dst
+    let s = op.src
+    // The graph validator permits conditional branches only on CMP or TEST.
+    // ARM subtraction sets C on no borrow, so x86 JB maps to LO and JAE to HS.
+    let jump = match op.kind {
+        "jmp" => "b",
+        "je" => "b.eq",
+        "jne" => "b.ne",
+        "jl" => "b.lt",
+        "jge" => "b.ge",
+        "jle" => "b.le",
+        "jg" => "b.gt",
+        "jb" => "b.lo",
+        "jae" => "b.hs",
+        "jbe" => "b.ls",
+        "ja" => "b.hi",
+        _ => ""
+    }
+    if !jump.is_empty() {
+        out.push("    $jump Lpc$target\n")
+        return
+    }
+    if s == 8 {
+        // Avoid a scratch register for common small immediates.
+        match op.kind {
+            "mov" => {
+                emit_constant(mut out, d, op.imm)
+                return
+            },
+            "add" if op.imm < 4096 => {
+                out.push("    add w$d, w$d, #${op.imm}\n")
+                return
+            },
+            "sub" if op.imm < 4096 => {
+                out.push("    sub w$d, w$d, #${op.imm}\n")
+                return
+            },
+            "cmp" if op.imm < 4096 => {
+                out.push("    cmp w$d, #${op.imm}\n")
+                return
+            },
+            "inc" | "dec" | "nop" => (),
+            _ => emit_constant(mut out, s, op.imm)
+        }
+    }
+    match op.kind {
+        "mov" => out.push("    mov w$d, w$s\n"),
+        "add" => out.push("    add w$d, w$d, w$s\n"),
+        "sub" => out.push("    sub w$d, w$d, w$s\n"),
+        "xor" => out.push("    eor w$d, w$d, w$s\n"),
+        "and" => out.push("    and w$d, w$d, w$s\n"),
+        "or" => out.push("    orr w$d, w$d, w$s\n"),
+        "imul" => out.push("    mul w$d, w$d, w$s\n"),
+        "cmp" => out.push("    cmp w$d, w$s\n"),
+        // CMP with zero sets C, matching x86 TEST's cleared borrow flag.
+        "test" => out.push("    and w10, w$d, w$s\n    cmp w10, #0\n"),
+        "inc" => out.push("    add w$d, w$d, #1\n"),
+        "dec" => out.push("    sub w$d, w$d, #1\n"),
+        "nop" => out.push("    nop\n"),
+        _ => out.push("    .error \"unsupported operation\"\n")
+    }
+}
+
+/// Emit a macOS main function from a validated, PC-ordered instruction graph.
+/// Return EAX on a top-level RET, or 124 on a budget or stack fault.
+priv fn render(ops: [BlockOp], budget: u64, grouped: bool) -> str {
+    let out = ".text\n.p2align 2\n.globl _main\n_main:\n"
+    out.push("    sub sp, sp, #1024\n    mov x11, xzr\n")
+    for reg in 0..8 {
+        out.push("    mov w$reg, wzr\n")
+    }
+    emit_budget(mut out, budget)
+    let entries: Set<u64> = Set.new()
+    if grouped {
+        for item in ops {
+            if ends_block(item.op.kind) && item.op.kind != "ret" {
+                let _ = entries.insert(item.target)
+            }
+        }
+    }
+    let next: u64 = 0
+    for i in 0..ops.len() {
+        let item = ops[i]
+        out.push("Lpc${item.pc}:\n")
+        if !grouped {
+            out.push("    cbz x9, Llimit\n    sub x9, x9, #1\n")
+        } else if i == next {
+            // No supported instruction has an observable external side effect.
+            // An incomplete block can fail immediately with the same status.
+            next = i + 1
+            while next < ops.len() && next - i < 4095 {
+                if ends_block(ops[next - 1].op.kind) || entries.contains(ops[next].pc) { break }
+                next += 1
+            }
+            // A size split must leave a condition code producer with its user.
+            // No branch target can land on a conditional jump after validation.
+            if next - i == 4095 && next < ops.len() && conditional(ops[next].op.kind) {
+                next -= 1
+            }
+            out.push("    subs x9, x9, #${next - i}\n    b.lo Llimit\n")
+        }
+        emit_op(mut out, item.op, item.target)
+    }
+    out.push("Llimit:\n    mov w0, #124\nLdone:\n    add sp, sp, #1024\n    ret\n")
+    out
+}
+
+priv fn conditional(kind: str) -> bool {
+    kind.starts_with("j") && kind != "jmp"
+}
+
+priv fn ends_block(kind: str) -> bool {
+    kind.starts_with("j") || kind == "call" || kind == "ret"
+}
+
+pub fn emit_reference(ops: [BlockOp], budget: u64) -> str {
+    render(ops, budget, false)
+}
+
+pub fn emit_arm(ops: [BlockOp], budget: u64) -> str {
+    render(ops, budget, true)
+}

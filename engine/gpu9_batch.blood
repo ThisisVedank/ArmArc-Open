@@ -1,0 +1,222 @@
+namespace engine
+
+// First uses of immutable texture snapshots arrive in byte order. The map
+// resolves later uses back to the validated dimensions of the first batch.
+priv fn gpu9_batch_indices(vertices: [u8], batches: [D9Batch], textures: [u8]) -> Vec<u64> fails { Gpu9Error } {
+    if batches.is_empty() {
+        if !textures.is_empty() || !gpu9_validate_vertices(vertices) {
+            fail Gpu9Error { step: "invalid XYZRHW triangle stream" }
+        }
+        return []
+    }
+    if batches.len() > D9_MAX_BATCHES || textures.len() > D9_TEXTURE_BYTES ||
+       vertices.len() > D9_TRIANGLES * 3 * D9_UV_BYTES {
+        fail Gpu9Error { step: "D3D9 frame exceeds the batch, texture or triangle budget" }
+    }
+    let offset: u64 = 0
+    let texture_end: u64 = 0
+    let count: u64 = 0
+    let previous: Map<u64, u64> = Map.new()
+    let slots: Vec<u64> = Vec.with_capacity(batches.len())
+    for i in 0..batches.len() {
+        let b = batches[i]
+        if b.first != offset || b.count == 0 || b.count % 3 != 0 || b.count > D9_TRIANGLES * 3 - count {
+            fail Gpu9Error { step: "invalid vertices in D3D9 batch $i" }
+        }
+        if b.blend > 4 || b.color_op < 2 || b.color_op > 4 || b.alpha_op < 2 || b.alpha_op > 4 ||
+           b.min_filter < 1 || b.min_filter > 2 || b.mag_filter < 1 || b.mag_filter > 2 ||
+           (b.address_u != 1 && b.address_u != 3) || (b.address_v != 1 && b.address_v != 3) {
+            fail Gpu9Error { step: "unsupported D3D9 state in batch $i" }
+        }
+        let stride = if b.textured { D9_UV_BYTES } else { D9_VERTEX_BYTES }
+        let end = offset + stride * b.count
+        if end > vertices.len() { fail Gpu9Error { step: "truncated vertices in D3D9 batch $i" } }
+        while offset < end {
+            if !d9_vertex_ok(vertices, offset) || (b.textured && !d9_uv_ok(vertices, offset)) {
+                fail Gpu9Error { step: "invalid vertex in D3D9 batch $i" }
+            }
+            offset += stride
+        }
+        count += b.count
+        if !b.textured {
+            if b.texture != 0 || b.width != 0 || b.height != 0 {
+                fail Gpu9Error { step: "unexpected texture in D3D9 batch $i" }
+            }
+            slots.push(0)
+            continue
+        }
+        if b.width == 0 || b.height == 0 || b.width > D9_TEXTURE_SIDE || b.height > D9_TEXTURE_SIDE ||
+           b.width * b.height > D9_TEXTURE_PIXELS {
+            fail Gpu9Error { step: "invalid D3D9 texture dimensions in batch $i" }
+        }
+        if b.texture == texture_end {
+            texture_end += 4 * b.width * b.height
+            if texture_end > textures.len() { fail Gpu9Error { step: "truncated D3D9 texture in batch $i" } }
+            slots.push(previous.len())
+            previous.insert(b.texture, i)
+        } else {
+            let .Some(first) = previous.lookup(b.texture) else {
+                fail Gpu9Error { step: "unknown D3D9 texture in batch $i" }
+            }
+            if batches[first].width != b.width || batches[first].height != b.height {
+                fail Gpu9Error { step: "inconsistent D3D9 texture size in batch $i" }
+            }
+            slots.push(slots[first])
+        }
+    }
+    if offset != vertices.len() || texture_end != textures.len() {
+        fail Gpu9Error { step: "unreferenced D3D9 vertex or texture bytes" }
+    }
+    slots
+}
+
+priv struct Gpu9Image {
+    width: u64
+    height: u64
+    pixels: Vec<u8>
+    texture: Gpu9Handle
+}
+
+priv struct Gpu9Cache {
+    library: Option<Gpu9Handle> = .None
+    pipelines: Vec<Option<Gpu9Handle>> = []
+    samplers: Vec<Option<Gpu9Handle>> = []
+    images: Vec<Gpu9Image> = []
+}
+
+@derive(Copy)
+priv struct Gpu9Source {
+    texture: Gpu9Handle
+    sampler: Gpu9Handle
+}
+
+@derive(Copy)
+priv struct Gpu9Binding {
+    pipeline: Gpu9Handle
+    source: Option<Gpu9Source> = .None
+}
+
+priv fn gpu9_trim_images(mut cache: Gpu9Cache, keep: u64) needs { GpuKit } {
+    while cache.images.len() > keep {
+        let .Ok(image) = try cache.images.pop() else { return }
+        GpuKit.release(image.texture)
+    }
+}
+
+priv fn gpu9_free_cache(mut cache: Gpu9Cache) needs { GpuKit } {
+    gpu9_trim_images(mut cache, 0)
+    for item in cache.pipelines {
+        if item is .Some(pipeline) { GpuKit.release(pipeline) }
+    }
+    for item in cache.samplers {
+        if item is .Some(sampler) { GpuKit.release(sampler) }
+    }
+    if cache.library is .Some(lib) { GpuKit.release(lib) }
+}
+
+// Never replace pixels inside a texture a queued draw could still sample.
+// Unchanged snapshots may share an immutable texture across frames. A
+// command buffer retains its own reference when we replace a cache entry.
+priv fn gpu9_upload(mut cache: Gpu9Cache, device: Gpu9Handle, b: D9Batch, index: u64, bytes: [u8]) needs { GpuKit } fails { Gpu9Error } {
+    let data = bytes[b.texture..b.texture + 4 * b.width * b.height]
+    if index < cache.images.len() {
+        let old = cache.images[index]
+        if old.width == b.width && old.height == b.height && old.pixels[..] == data { return }
+    }
+    let desc = gpu9_new(c"MTLTextureDescriptor")?
+    defer GpuKit.release(desc)
+    GpuKit.width(desc, b.width)
+    GpuKit.height(desc, b.height)
+    GpuKit.storage(desc, GPU9_SHARED)
+    GpuKit.usage(desc, GPU9_SHADER_READ)
+    GpuKit.format(desc, GPU9_BGRA8_UNORM)
+    let texture = gpu9_require(GpuKit.texture(device, desc), "D3D9 texture allocation")?
+    let area = Gpu9Area { x: 0, y: 0, z: 0, width: b.width, height: b.height, depth: 1 }
+    GpuKit.upload(texture, move area, 0, data, b.width * 4)
+    let pixels: Vec<u8> = Vec.filled(data.len(), 0)
+    pixels.copy_from_slice(0, data, 0, data.len())
+    let image = Gpu9Image { width: b.width, height: b.height, pixels: move pixels, texture }
+    if index < cache.images.len() {
+        GpuKit.release(cache.images[index].texture)
+        cache.images[index] = move image
+    } else {
+        cache.images.push(move image)
+    }
+}
+
+priv fn gpu9_bindings(mut cache: Gpu9Cache, queue: Gpu9Handle, batches: [D9Batch], textures: [u8], indices: [u64]) -> Vec<Gpu9Binding> needs { GpuKit } fails { Gpu9Error } {
+    if batches.is_empty() { return [] }
+    let device = gpu9_require(GpuKit.device(queue), "Metal queue device")?
+    if cache.library is .None {
+        let lib = gpu9_library(device, gpu9_batch_shader()?)?
+        cache.library = .Some(lib)
+        cache.pipelines = Vec.filled(10, .None)
+        cache.samplers = Vec.filled(16, .None)
+    }
+    let library = gpu9_require(cache.library, "D3D9 texture shader library")?
+    let bindings: Vec<Gpu9Binding> = Vec.with_capacity(batches.len())
+    let images: u64 = 0
+    errdefer gpu9_trim_images(mut cache, 0)
+    for i in 0..batches.len() {
+        let b = batches[i]
+        let pipeline = gpu9_batch_pipeline(mut cache, device, library, b)?
+        let binding = Gpu9Binding { pipeline }
+        if b.textured {
+            let index = indices[i]
+            if index == images {
+                gpu9_upload(mut cache, device, b, index, textures)?
+                images += 1
+            }
+            let sampler = gpu9_batch_sampler(mut cache, device, b)?
+            binding.source = .Some(Gpu9Source { texture: cache.images[index].texture, sampler })
+        }
+        bindings.push(binding)
+    }
+    gpu9_trim_images(mut cache, images)
+    bindings
+}
+
+// State stays bound for the life of this encoder. Within one vertex
+// format, advance vertexStart instead of copying a new uniform per draw.
+priv fn gpu9_render_batches(encoder: Gpu9Handle, width: u64, height: u64, batches: [D9Batch], bindings: [Gpu9Binding]) needs { GpuKit } {
+    let pipeline: u64 = 0
+    let texture: u64 = 0
+    let sampler: u64 = 0
+    let color: u64 = 0
+    let alpha: u64 = 0
+    let stride: u64 = 0
+    let start: u64 = 0
+    for i in 0..batches.len() {
+        let batch = batches[i]
+        let binding = bindings[i]
+        if pipeline != binding.pipeline.raw {
+            pipeline = binding.pipeline.raw
+            GpuKit.set_pipeline(encoder, binding.pipeline)
+        }
+        let step = if batch.textured { D9_UV_BYTES } else { D9_VERTEX_BYTES }
+        if stride != step {
+            start = 0
+            stride = step
+            let info = [width.to_u32(), height.to_u32(), (batch.first / 4).to_u32(), (stride / 4).to_u32()]
+            GpuKit.set_vs_bytes(encoder, info, 16, 1)
+        }
+        if binding.source is .Some(source) {
+            if color != batch.color_op || alpha != batch.alpha_op {
+                color = batch.color_op
+                alpha = batch.alpha_op
+                let ops = [color.to_u32(), alpha.to_u32()]
+                GpuKit.set_ps_bytes(encoder, ops, 8, 0)
+            }
+            if texture != source.texture.raw {
+                texture = source.texture.raw
+                GpuKit.bind_texture(encoder, source.texture, 0)
+            }
+            if sampler != source.sampler.raw {
+                sampler = source.sampler.raw
+                GpuKit.bind_sampler(encoder, source.sampler, 0)
+            }
+        }
+        GpuKit.draw(encoder, GPU9_TRIANGLES, start, batch.count)
+        start += batch.count
+    }
+}

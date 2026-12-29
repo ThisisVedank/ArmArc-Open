@@ -1,0 +1,22 @@
+namespace optimizer
+
+priv fn verify_workload(name: str, ops: [Instr], budget: u64) -> str {
+    let m_prog = prepare_map(ops)
+    let i_prog = prepare_indexed(ops)
+    let l_prog = prepare_blocks(ops)
+
+    let r_map = run_map(m_prog, budget)
+    let r_idx = run_indexed(i_prog, budget)
+    let r_lnk = run_linked(l_prog, budget)
+
+    assert r_map == r_idx && r_idx == r_lnk
+    let st = block_stats(ops, l_prog)
+    "$name: ${st.instr_count} static ops -> ${st.block_count} blocks, ${r_lnk.steps} executed steps, eax=${r_lnk.eax}, checksum=${r_lnk.checksum}\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = verify_workload("medium_block(400)", medium_block_program(400), 100000)
+    out.push(verify_workload("branchy(600)", branchy_program(600), 100000))
+    out.push(verify_workload("cold_oneshot(20)", medium_block_program(20), 1000))
+    std.sys.Stdio.write_out(out)?
+}

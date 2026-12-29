@@ -1,0 +1,84 @@
+namespace library
+
+// MacNative's Codable keys. Leave paths, launch options and config behind.
+@derive(std.Json)
+priv struct MacNativeEntry {
+    id: str = ""
+    source: str = ""
+    externalID: str = ""
+    title: str = ""
+    installState: str = ""
+}
+
+priv struct MacNativeLibrary {
+    installed: Vec<SteamGame> = []
+    available: Vec<SteamGame> = []
+}
+
+priv fn macnative_directory(path: str) -> bool needs { std.sys.Fs } {
+    if !safe_path(path) { return false }
+    let current = ""
+    let tail = path[1..path.len()].clone()
+    for part in tail.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        current.push("/$part")
+        let .Ok(meta) = try std.sys.Fs.lstat(current) else { return false }
+        if meta.kind != .Dir { return false }
+    }
+    true
+}
+
+priv fn macnative_app() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    for app in ["/Applications/MacNative.app", "$home/Applications/MacNative.app"] {
+        if !macnative_directory("$app/Contents/MacOS") || !app_bundle(app) { continue }
+        let .Ok(meta) = try std.sys.Fs.lstat("$app/Contents/MacOS/MacNative") else { continue }
+        if meta.kind == .File && meta.len > 0 { return app.clone() }
+    }
+    ""
+}
+
+priv fn macnative_parse(text: str) -> MacNativeLibrary {
+    let library = MacNativeLibrary {}
+    let .Ok(entries) = try std.json.decode<Vec<MacNativeEntry>>(text) else { return move library }
+    let seen: Set<str> = Set.new()
+    // Prefer the installed record when a sync leaves duplicate entries.
+    for state in ["installed", "notInstalled"] {
+        for entry in entries {
+            if seen.len() >= STEAM_ROWS { break }
+            if entry.source != "steam" || entry.installState != state { continue }
+            let id = entry.externalID.clone()
+            if !steam_id(id) || entry.id != "steam:$id" || !steam_title(entry.title) { continue }
+            if !seen.insert(id.clone()) { continue }
+            let game = SteamGame { id: move id, build: "0", title: entry.title.clone() }
+            if state == "installed" { library.installed.push(move game) }
+            else { library.available.push(move game) }
+        }
+    }
+    steam_sort(mut library.installed)
+    steam_sort(mut library.available)
+    move library
+}
+
+priv fn macnative_library() -> MacNativeLibrary needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return MacNativeLibrary {} }
+    let app = macnative_app()
+    if !safe_path(home) || app.is_empty() { return MacNativeLibrary {} }
+    // A portable app uses a different library. Never follow a path supplied by the bundle.
+    if (try std.sys.Fs.lstat("$app/Contents/Resources/portable-data-path")).is_ok() {
+        return MacNativeLibrary {}
+    }
+    let dir = "$home/Library/Application Support/MacNative"
+    if !macnative_directory(dir) { return MacNativeLibrary {} }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$dir/library.json", 8388608) else { return MacNativeLibrary {} }
+    let .Ok(text) = try bytes.to_str() else { return MacNativeLibrary {} }
+    macnative_parse(text)
+}
+
+priv fn macnative_games() -> Vec<SteamGame> needs { std.sys.Fs, std.sys.Env } {
+    macnative_library().installed
+}
+
+priv fn macnative_catalog() -> Vec<SteamGame> needs { std.sys.Fs, std.sys.Env } {
+    macnative_library().available
+}

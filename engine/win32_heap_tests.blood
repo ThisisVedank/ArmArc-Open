@@ -1,0 +1,111 @@
+namespace engine
+
+priv fn wt_alloc(mut f: WinFixture, size: u64, flags: u64) -> u64 {
+    f.regs[1] = WIN_PROCESS_HEAP
+    f.regs[2] = flags
+    f.regs[8] = size
+    if win_invoke(mut f, "kernel32.dll", "HeapAlloc") != .Ok(0) { return std.u64.MAX }
+    f.regs[0]
+}
+
+priv fn wt_free(mut f: WinFixture, ptr: u64) -> bool {
+    f.regs[1] = WIN_PROCESS_HEAP
+    f.regs[2] = 0
+    f.regs[8] = ptr
+    win_invoke(mut f, "kernel32.dll", "HeapFree") == .Ok(0) && f.regs[0] == 1
+}
+
+priv fn wt_resize(mut f: WinFixture, ptr: u64, size: u64, flags: u64) -> u64 {
+    f.regs[1] = WIN_PROCESS_HEAP
+    f.regs[2] = flags
+    f.regs[8] = ptr
+    f.regs[9] = size
+    if win_invoke(mut f, "kernel32.dll", "HeapReAlloc") != .Ok(0) { return std.u64.MAX }
+    f.regs[0]
+}
+
+test "win32 process heap preserves argv and validates free and size exactly" {
+    let f = win_fixture()?
+    assert win_invoke(mut f, "kernel32.dll", "GetProcessHeap") == .Ok(0)
+    assert f.regs[0] == WIN_PROCESS_HEAP
+    let a = wt_alloc(mut f, 0, 0)
+    let b = wt_alloc(mut f, 25, 8)
+    assert a == f.state.heap_start && a % 16 == 0
+    assert b == a + 16
+    f.regs[2] = 0
+    f.regs[8] = b
+    assert win_invoke(mut f, "kernel32.dll", "HeapSize") == .Ok(0)
+    assert f.regs[0] == 25
+    assert !wt_free(mut f, b + 1)
+    assert !wt_free(mut f, WT_BASE + 0x5000)
+    assert wt_free(mut f, b)
+    assert !wt_free(mut f, b)
+    assert win_invoke(mut f, "kernel32.dll", "HeapSize") == .Ok(0)
+    assert f.regs[0] == std.u64.MAX
+    assert wt_free(mut f, a)
+    assert f.state.allocations.is_empty()
+    assert win_text(WT_BASE, f.bytes, f.perms, WT_BASE + 0x5000) == .Some("demo.exe --verify")
+}
+
+test "win32 heap joins holes and zeros data on reuse when requested" {
+    let f = win_fixture()?
+    let a = wt_alloc(mut f, 16, 0)
+    let b = wt_alloc(mut f, 16, 0)
+    let c = wt_alloc(mut f, 16, 0)
+    assert b == a + 16 && c == b + 16
+    for at in a - WT_BASE..c - WT_BASE + 1 { f.bytes[at] = 0xa5 }
+    assert wt_free(mut f, a) && wt_free(mut f, b)
+    assert wt_alloc(mut f, 30, 8) == a
+    for i in 0..30 { assert f.bytes[a - WT_BASE + i] == 0 }
+    assert f.bytes[c - WT_BASE] == 0xa5
+    assert f.state.allocations.len() == 2
+    assert f.state.allocations[1].start == c
+    assert wt_free(mut f, a)
+    let request = f.state.heap_end - f.state.heap_start
+    assert wt_alloc(mut f, request, 0) == 0
+    assert wt_free(mut f, c)
+    assert wt_alloc(mut f, request, 0) == a
+    assert wt_alloc(mut f, 1, 0) == 0
+    assert wt_alloc(mut f, std.u64.MAX, 0) == 0
+}
+
+test "win32 heap in-place and moving realloc preserve original data on failure" {
+    let f = win_fixture()?
+    let a = wt_alloc(mut f, 4, 0)
+    let b = wt_alloc(mut f, 16, 0)
+    let off = a - WT_BASE
+    f.bytes.put_u32_le(off, 0x11223344)
+    f.bytes.put_u64_le(off + 4, std.u64.MAX)
+    assert wt_resize(mut f, a, 12, 24) == a
+    assert std.bytes.load_u32_le(f.bytes, off) == 0x11223344
+    assert std.bytes.load_u64_le(f.bytes, off + 4) == 0
+    assert wt_resize(mut f, a, 33, 16) == 0
+    assert wt_resize(mut f, a, std.u64.MAX, 8) == 0
+    assert f.state.allocations[0].size == 12
+    assert std.bytes.load_u32_le(f.bytes, off) == 0x11223344
+    let c = wt_resize(mut f, a, 33, 8)
+    assert c == b + 16 && f.state.allocations.len() == 2
+    assert std.bytes.load_u32_le(f.bytes, c - WT_BASE) == 0x11223344
+    assert !wt_free(mut f, a)
+    for i in 4..33 { assert f.bytes[c - WT_BASE + i] == 0 }
+    assert wt_resize(mut f, c, 2, 16) == c
+    assert f.state.allocations[1].span == 16
+    assert wt_free(mut f, c) && wt_free(mut f, b)
+    assert wt_alloc(mut f, 50, 8) == a
+}
+
+test "win32 heap rejects invalid flags, heap handles and inaccessible destinations" {
+    let f = win_fixture()?
+    f.regs[1] = 0
+    f.regs[8] = 64
+    assert win_invoke(mut f, "kernel32.dll", "HeapAlloc").is_err()
+    f.regs[1] = WIN_PROCESS_HEAP
+    f.regs[2] = 4
+    assert win_invoke(mut f, "kernel32.dll", "HeapAlloc").is_err()
+    f.perms[5] = 1
+    assert wt_alloc(mut f, 52, 8) == 0
+    assert f.state.allocations.is_empty()
+    f.perms[5] = 3
+    assert wt_resize(mut f, 0, 16, 0) == 0
+    assert f.state.allocations.is_empty()
+}

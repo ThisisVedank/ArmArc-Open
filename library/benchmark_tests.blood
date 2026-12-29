@@ -1,0 +1,175 @@
+namespace library
+
+test "benchmark commands use only bundled snapshots and isolated caches" {
+    let root = "/Test (Library) ; $$.app/Contents/Resources"
+    let stage = "/private/tmp/ArmArc-Benchmark-Alice's $$_#"
+    for i in 0..BENCH_TOTAL {
+        let step = bench_step(i)
+        let cmd = bench_command(root, stage, step)
+        let game = if step.aster { "aster.exe" } else { "prism.exe" }
+        let opt = if step.optimized { "1" } else { "0" }
+        assert cmd.program == "$root/bin/armarc-engine" && cmd.cwd == stage
+        assert cmd.args.len() == 3 && cmd.args[0] == "run" && cmd.args[1] == "$stage/$game"
+        assert cmd.args[2] == (if step.aster { "--logic" } else { "--verify" })
+        assert cmd.timeout_ns > 0 && cmd.timeout_ns <= 60000000000
+        let .Some(env) = cmd.env else {
+            assert false
+            return
+        }
+        assert has_env(env, "ARMARC_NATIVE_CACHE=$stage/cache-$game-$opt")
+        assert has_env(env, "ARMARC_OPT=$opt") && has_env(env, "ARMARC_STATS=1")
+        assert has_env(env, "ARMARC_MUTE=1") && has_env(env, "ARMARC_CONTROLLER=0")
+        assert has_env(env, "HOME=$stage") && has_env(env, "TMPDIR=$stage")
+        for item in env {
+            assert !item.starts_with("ARMARC_ASSETS=") && !item.starts_with("ARMARC_WINE=")
+            assert !item.starts_with("ARMARC_INPUT=") && !item.starts_with("ARMARC_SPATIAL=")
+        }
+    }
+}
+
+test "built-in names and symlinks cannot stand in for verified game bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Game/games/skyline")?
+        std.sys.Fs.make_dir_all("/Staged")?
+        std.sys.Fs.write_atomic("/Game/games/skyline/prism.exe", "MZ imported game")?
+        let failure = ""
+        stage_games("/Game", "/Staged") catch {
+            BenchIssue.Failed(reason) => failure = reason.clone()
+            BenchIssue.Cancel | BenchIssue.Quit => assert false
+            _ => ?
+        }
+        assert failure.contains("changed") && !std.sys.Fs.exists("/Staged/prism.exe")?
+        std.sys.Fs.remove("/Game/games/skyline/prism.exe")?
+        std.sys.Fs.symlink("/Users/Alice/mygame.exe", "/Game/games/skyline/prism.exe")?
+        stage_games("/Game", "/Staged") catch {
+            BenchIssue.Failed(reason) => failure = reason.clone()
+            BenchIssue.Cancel | BenchIssue.Quit => assert false
+            _ => ?
+        }
+        assert failure.contains("Could not read") && !std.sys.Fs.exists("/Staged/prism.exe")?
+    }
+}
+
+test "six timed pairs alternate order independently for each game after build and warmup" {
+    assert BENCH_PAIRS >= 6 && BENCH_PAIRS % 2 == 0 && BENCH_TOTAL == 32
+    for aster in [false, true] {
+        let first_opt: u64 = 0
+        let count: u64 = 0
+        let previous = false
+        for i in 0..BENCH_TOTAL {
+            let step = bench_step(i)
+            if step.aster != aster || i % 2 != 0 { continue }
+            let next = bench_step(i + 1)
+            assert next.aster == aster && next.pass == step.pass && next.pair == step.pair
+            assert step.optimized != next.optimized
+            if count > 0 { assert previous != step.optimized }
+            previous = step.optimized
+            if count == 0 { assert step.pass == .Build }
+            else if count == 1 { assert step.pass == .Warmup }
+            else {
+                assert step.pass == .Timed && step.pair == count - 1
+                if step.optimized { first_opt += 1 }
+            }
+            count += 1
+        }
+        assert first_opt * 2 == BENCH_PAIRS && count == BENCH_PAIRS + 2
+    }
+}
+
+priv fn fixture_stats(step: BenchStep) -> str {
+    let work = bench_work(step.aster)
+    let cache = if step.pass == .Build { "miss" } else { "hit" }
+    let text = "cache=$cache load_ns=40 emit_ns=3 cache_ns=4 asm_bytes=100 instructions_static=55\nsetup_ns=75\n"
+    text.push("instructions=${work.instructions} host_events=${work.events} stdout_bytes=${work.expected.len()} frames=0 width=0 height=0\n")
+    text.push("run_ns=200 first_frame_ns=0 dispatch_ns=130 sleep_ns=0 draw_ns=0 present_ns=0\nguest_status=0\n")
+    text
+}
+
+test "every launch verifies stdout byte for byte and checks guest and operating system results" {
+    for i in 0..BENCH_TOTAL {
+        let step = bench_step(i)
+        let data = fixture_stats(step)
+        let stdout = if step.aster { "ASTER a8c51f2f\n" } else { "9c3442bc\n78fca687\nf7cbb476\n06df4996\n" }
+        let good = bench_read(step, .Code(0), stdout, data)
+        let .Ok(value) = good else {
+            assert false
+            return
+        }
+        assert value.run_ns == 200 && value.asm_bytes == 100 && value.static_count == 55
+        assert bench_read(step, .Code(2), stdout, data).is_err()
+        assert bench_read(step, .Signal(9), stdout, data).is_err()
+        assert bench_read(step, .Code(0), stdout.trim(), data).is_err()
+        assert bench_read(step, .Code(0), "$stdout\n", data).is_err()
+        assert bench_read(step, .Code(0), stdout.replace("a", "A"), data).is_err()
+        assert bench_read(step, .Code(0), stdout, data.replace("guest_status=0", "guest_status=256")).is_err()
+        let expected = if step.pass == .Build { "miss" } else { "hit" }
+        let wrong = if step.pass == .Build { "hit" } else { "miss" }
+        assert bench_read(step, .Code(0), stdout, data.replace("cache=$expected", "cache=$wrong")).is_err()
+    }
+}
+
+test "benchmark rejects missing, ambiguous or impossible counters" {
+    let step = bench_step(8)
+    let data = fixture_stats(step)
+    let work = bench_work(step.aster)
+    for field in std.text.split_whitespace(data) {
+        assert bench_read(step, .Code(0), work.expected, data.replace(field, "")).is_err()
+        assert bench_read(step, .Code(0), work.expected, "$data $field").is_err()
+    }
+    for extra in ["cpu=fast", "bad", "gpu_samples=2", "key=", "=1", "asm_bytes=1"] {
+        assert bench_read(step, .Code(0), work.expected, "$data $extra").is_err()
+    }
+    for name in ["instructions", "host_events", "stdout_bytes", "frames", "sleep_ns"] {
+        let wrong = data.replace("$name=", "$name=8")
+        assert bench_read(step, .Code(0), work.expected, wrong).is_err()
+    }
+    for duration in ["0", "-1", "18446744073709551616", "60000000001", "129", "bad"] {
+        assert bench_read(step, .Code(0), work.expected, data.replace("run_ns=200", "run_ns=$duration")).is_err()
+    }
+    assert bench_read(step, .Code(0), work.expected, data.replace("asm_bytes=100", "asm_bytes=0")).is_err()
+    assert bench_read(step, .Code(0), work.expected, data.replace("setup_ns=75", "setup_ns=0")).is_err()
+}
+
+test "timed values exclude builds, warmup and startup for each optimizer setting" {
+    let series = BenchSeries {}
+    for i in 0..BENCH_TOTAL {
+        let step = bench_step(i)
+        if step.aster { continue }
+        let value = BenchTiming {
+            run_ns: if step.pass != .Timed { 90000000 } else if step.optimized { 11 } else { 100 },
+            asm_bytes: if step.optimized { 300 } else { 500 }, static_count: 321
+        }
+        assert bench_accept(mut series, step, value)
+    }
+    let .Some(result) = bench_summary(series) else {
+        assert false
+        return
+    }
+    assert result.optimized.high == 11 && result.eager.high == 100 && result.wins == BENCH_PAIRS
+    assert !bench_accept(mut series, bench_step(0), BenchTiming { asm_bytes: 300, run_ns: 2, static_count: 321 })
+    assert !bench_accept(mut series, bench_step(1), BenchTiming { asm_bytes: 200, run_ns: 2, static_count: 300 })
+    assert !bench_accept(mut series, bench_step(8), BenchTiming { asm_bytes: 77, run_ns: 2, static_count: 321 })
+}
+
+test "benchmark compares paired samples before sorting and reports slower or equal translations" {
+    let times = BenchSeries { eager: [10, 50, 80, 20, 90, 30], optimized: [12, 50, 120, 200, 30, 29] }
+    let .Some(data) = bench_summary(times) else {
+        assert false
+        return
+    }
+    assert data.wins == 2 && data.losses == 3 && data.ties == 1
+    assert data.eager.low == 10 && data.eager.median == 40 && data.eager.high == 90
+    assert data.optimized.low == 12 && data.optimized.median == 40 && data.optimized.high == 200
+    assert bench_comparison(data) == "Equal median times"
+    assert bench_pairs(data) == "2 wins   ·   3 losses   ·   1 tie"
+    data.optimized.median = 50
+    assert bench_comparison(data) == "Optimized took 25% longer"
+    data.optimized.median = 10
+    assert bench_comparison(data) == "Optimized is 4.00× as fast"
+    assert bench_ms(2755000) == "2.76" && bench_ms(1) == "<0.01"
+    assert bench_ms(3004999) == "3.00" && bench_ms(3010100) == "3.01"
+    times.optimized[0] = 0
+    assert bench_summary(times).is_none()
+    times.optimized.clear()
+    assert bench_summary(times).is_none()
+}

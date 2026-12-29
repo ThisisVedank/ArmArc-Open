@@ -1,0 +1,83 @@
+namespace graphics
+
+// Each key identifies the full immutable pipeline state for one draw.
+// The same trace is replayed against a stable, prepopulated table.
+priv fn trace(run_length: u64) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for i in 0..4096 {
+        keys.push(((i / run_length) * 73 + 17) % 256)
+    }
+    keys
+}
+
+priv fn pipelines() -> Map<u64, u64> {
+    let table: Map<u64, u64> = Map.new()
+    for key in 0..256 {
+        table.insert(key, key * 11 + 1)
+    }
+    table
+}
+
+priv fn replay(keys: [u64], table: Map<u64, u64>, reuse: bool) -> u64 {
+    let last = std.u64.MAX
+    let handle: u64 = 0
+    let sum: u64 = 0
+    for key in keys {
+        if !reuse || last != key {
+            handle = table.get(key) ?? 0
+            last = key
+        }
+        sum = sum.wrapping_mul(31).wrapping_add(handle)
+    }
+    sum
+}
+
+priv fn measure(mut b: std.perf.Bencher, run_length: u64, reuse: bool) -> u64 {
+    let table = pipelines()
+    let keys = trace(run_length)
+    let sum: u64 = 0
+    while b.step() {
+        sum = sum.wrapping_add(replay(keys, table, reuse).black_box())
+    }
+    sum
+}
+
+pub fn bench_grouped_lookup(mut b: std.perf.Bencher) -> u64 {
+    measure(mut b, 8, false)
+}
+
+pub fn bench_grouped_reuse(mut b: std.perf.Bencher) -> u64 {
+    measure(mut b, 8, true)
+}
+
+pub fn bench_churn_lookup(mut b: std.perf.Bencher) -> u64 {
+    measure(mut b, 1, false)
+}
+
+pub fn bench_churn_reuse(mut b: std.perf.Bencher) -> u64 {
+    measure(mut b, 1, true)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let table = pipelines()
+    for run_length in [1u64, 8] {
+        let keys = trace(run_length)
+        let sum = replay(keys, table, false)
+        assert sum == replay(keys, table, true)
+        std.sys.Stdio.write_out("4096 draws, $run_length draws per state, checksum $sum\n")?
+    }
+}
+
+test "repeated and changing states produce identical handle streams" {
+    let table = pipelines()
+    for run_length in [1u64, 2, 7, 8, 4096] {
+        let keys = trace(run_length)
+        assert replay(keys, table, false) == replay(keys, table, true)
+    }
+}
+
+test "first pipeline, repeat, switch and restore" {
+    let table = pipelines()
+    let keys: Vec<u64> = [0, 0, 1, 0]
+    assert replay(keys, table, true) == ((1 * 31 + 1) * 31 + 12) * 31 + 1
+}

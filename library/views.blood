@@ -1,0 +1,150 @@
+namespace library
+
+// The coordinate helpers accept top-left positions in macOS logical points.
+priv const WINDOW_W: f64 = 1040.0
+priv const WINDOW_H: f64 = 690.0
+priv const BG: u64 = 0x12151a
+priv const SIDEBAR: u64 = 0x181c22
+priv const FILL: u64 = 0x252b33
+priv const LINE: u64 = 0x303742
+priv const TEXT: u64 = 0xf6f7fa
+priv const MUTED: u64 = 0xa1abb8
+priv const ACCENT: u64 = 0x6af7ca
+priv const DARK: u64 = 0x0d2b23
+
+priv fn ns(value: str) -> Obj needs { Kit } {
+    provide { std.mem.Arena } {
+        let ctext = std.ffi.CStr.from_str(value) ?? c""
+        Kit.string(Kit.named(c"NSString"), ctext)
+    }
+}
+
+priv fn native_text(obj: Obj) -> str needs { Kit } {
+    let .Some(chars) = Kit.utf8(obj) else { return "" }
+    chars.to_str() ?? ""
+}
+
+priv fn rgba(rgb: u64, alpha: f64) -> Obj needs { Kit } {
+    Kit.make_color(Kit.named(c"NSColor"), ((rgb >> 16) & 255).to_f64() / 255.0,
+        ((rgb >> 8) & 255).to_f64() / 255.0, (rgb & 255).to_f64() / 255.0, alpha)
+}
+
+priv fn color(rgb: u64) -> Obj needs { Kit } { rgba(rgb, 1.0) }
+
+priv fn rect(parent: Obj, x: f64, top: f64, w: f64, h: f64) -> Rect needs { Kit } {
+    Rect { x, y: Kit.bounds(parent).height - top - h, width: w, height: h }
+}
+
+priv fn view(parent: Obj, cls: std.ffi.CStr, frame: Rect) -> Obj needs { Kit } {
+    let child = Kit.init_view(Kit.alloc(Kit.named(cls)), frame)
+    Kit.add(parent, child)
+    Kit.release(child)
+    child
+}
+
+priv fn surface(obj: Obj, fill: u64, radius: f64) needs { Kit } {
+    Kit.wants_layer(obj, true)
+    let layer = Kit.layer(obj)
+    Kit.background(layer, Kit.cg_color(color(fill)))
+    if radius > 0.0 {
+        Kit.radius(layer, radius)
+        Kit.clip(layer, true)
+    }
+}
+
+priv fn edge(obj: Obj, rgb: u64, width: f64) needs { Kit } {
+    let layer = Kit.layer(obj)
+    Kit.border_color(layer, Kit.cg_color(color(rgb)))
+    Kit.border_width(layer, width)
+}
+
+priv fn panel(parent: Obj, x: f64, y: f64, w: f64, h: f64, fill: u64, radius: f64) -> Obj needs { Kit } {
+    let result = view(parent, c"NSView", rect(parent, x, y, w, h))
+    surface(result, fill, radius)
+    result
+}
+
+priv fn text_at(parent: Obj, s: str, x: f64, y: f64, w: f64, size: f64,
+                weight: f64, rgb: u64, centered: bool, mono: bool) -> Obj needs { Kit } {
+    let field = Kit.label(Kit.named(c"NSTextField"), ns(s))
+    let cls = Kit.named(c"NSFont")
+    let font = if mono { Kit.mono_font(cls, size, weight) } else { Kit.system_font(cls, size, weight) }
+    Kit.font(field, font)
+    Kit.text_color(field, color(rgb))
+    Kit.single_line(field, true)
+    Kit.line_break(field, 4)
+    if centered { Kit.alignment(field, 1) }
+    Kit.frame(field, rect(parent, x - 2.0, y, w + 4.0, size * 1.55 + 3.0))
+    Kit.add(parent, field)
+    field
+}
+
+priv fn label(parent: Obj, s: str, x: f64, y: f64, w: f64, size: f64, weight: f64, rgb: u64) needs { Kit } {
+    let _ = text_at(parent, s, x, y, w, size, weight, rgb, false, false)
+}
+
+priv fn center_label(parent: Obj, s: str, x: f64, y: f64, w: f64, size: f64, weight: f64, rgb: u64) needs { Kit } {
+    let _ = text_at(parent, s, x, y, w, size, weight, rgb, true, false)
+}
+
+priv fn symbol(parent: Obj, name: str, x: f64, y: f64, size: f64, rgb: u64) needs { Kit } {
+    let .Some(base) = Kit.symbol(Kit.named(c"NSImage"), ns(name), .None) else { return }
+    let config = Kit.symbol_config(Kit.named(c"NSImageSymbolConfiguration"), size * 0.76, 0.25)
+    let icon = Kit.icon_config(base, config) ?? base
+    let image = Kit.image_view(Kit.named(c"NSImageView"), icon)
+    Kit.tint(image, color(rgb))
+    Kit.image_scaling(image, 3)
+    Kit.frame(image, rect(parent, x, y, size, size))
+    Kit.add(parent, image)
+}
+
+priv fn artwork(parent: Obj, path: str, x: f64, y: f64, w: f64, h: f64) -> bool needs { Kit } {
+    if path.is_empty() { return false }
+    let .Some(pic) = Kit.load_image(Kit.alloc(Kit.named(c"NSImage")), ns(path)) else { return false }
+    defer Kit.release(pic)
+    let image = Kit.image_view(Kit.named(c"NSImageView"), pic)
+    Kit.image_scaling(image, 1)
+    Kit.frame(image, rect(parent, x, y, w, h))
+    Kit.add(parent, image)
+    true
+}
+
+priv fn button(parent: Obj, rect: Rect, title: str, description: str, active: bool) -> Obj needs { Kit } {
+    let obj = view(parent, c"NSButton", rect)
+    Kit.button_type(obj, 6)
+    Kit.title(obj, ns(title))
+    Kit.accessibility_label(obj, ns(title))
+    Kit.tip(obj, ns(description))
+    Kit.bordered(obj, false)
+    Kit.transparent(obj, true)
+    Kit.enabled(obj, active)
+    obj
+}
+
+priv fn create_window() -> Obj needs { Kit } {
+    let frame = Rect { x: 0.0, y: 0.0, width: WINDOW_W, height: WINDOW_H }
+    let window = Kit.init_window(Kit.alloc(Kit.named(c"NSWindow")), frame, 32775, 2, false)
+    Kit.close_release(window, false)
+    Kit.title(window, ns("ArmArc"))
+    Kit.title_mode(window, 1)
+    Kit.titlebar(window, true)
+    Kit.movable(window, true)
+    Kit.background(window, color(BG))
+    if Kit.appearance_named(Kit.named(c"NSAppearance"), ns("NSAppearanceNameDarkAqua")) is .Some(dark) {
+        Kit.appearance(window, dark)
+    }
+    Kit.center(window)
+    window
+}
+
+// Render only ArmArc's own root view. No desktop or screen APIs are used.
+priv fn snapshot(root: Obj, path: str) -> bool needs { Kit } {
+    Kit.layout(root)
+    Kit.display(root)
+    Kit.flush(Kit.named(c"CATransaction"))
+    let bounds = Kit.bounds(root)
+    let .Some(bitmap) = Kit.bitmap(root, bounds) else { return false }
+    Kit.cache(root, bounds, bitmap)
+    let .Some(data) = Kit.encode(bitmap, 4, Kit.dictionary(Kit.named(c"NSDictionary"))) else { return false }
+    Kit.write(data, ns(path), true)
+}

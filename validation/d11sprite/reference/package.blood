@@ -1,0 +1,6 @@
+Package {
+    name: "moonmoth"
+    version: "0.1.0"
+    entry: "moonmoth.main"
+    caps: [.Fs, .Env, .Stdio]
+}

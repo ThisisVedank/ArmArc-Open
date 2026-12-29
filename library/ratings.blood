@@ -1,0 +1,95 @@
+namespace library
+
+// A personal report applies to one imported file and engine build. It is
+// deliberately independent of static preflight and process exit status.
+@derive(std.Json)
+priv struct Rating {
+    key: str
+    game: str
+    engine: str
+    wine: bool
+    verdict: str
+}
+
+priv fn valid_ratings(items: [Rating], games: Vec<str>) -> bool {
+    if items.len() > games.len() * 2 { return false }
+    let seen: Set<str> = Set.new()
+    for item in items {
+        if !games.contains(item.key) || !valid_digest(item.game) || !valid_digest(item.engine)
+            || !seen.insert("${item.wine}:${item.key}") { return false }
+        if item.verdict != "Playable" && item.verdict != "Limited" && item.verdict != "Broken" { return false }
+    }
+    true
+}
+
+priv fn rating_engine(state: Library, route: Route) -> str {
+    if route == .Native { return state.engine.clone() }
+    if !valid_digest(state.helper) { return "" }
+    // An external loader can be updated independently of the signed helper.
+    if !valid_digest(state.loader) { return "" }
+    std.enc.hex_32(std.crypto.sha256("${state.helper}${state.loader}"))
+}
+
+priv fn verdict(state: Library, route: Route) -> str {
+    if state.index < 2 || state.ratings.is_empty() { return "" }
+    let engine = rating_engine(state, route)
+    for item in state.ratings {
+        if item.key == state.games[state.index].path && item.wine == (route == .Wine)
+            && item.game == state.inspected && item.engine == engine { return item.verdict.clone() }
+    }
+    ""
+}
+
+priv fn score(state: Library, route: Route) -> u64 {
+    match verdict(state, route) {
+        "Playable" => 3
+        "Limited" => 2
+        "Broken" => 0
+        _ => 1
+    }
+}
+
+priv fn save_verdict(mut store: Store, mut state: Library, value: str) -> Option<str> needs { std.sys.Fs } {
+    if state.index < 2 || !ready(state) { return .Some("Select an available engine for an imported game.") }
+    let key = game_key(state, state.index)
+    let wine = state.route == .Wine
+    let next = preferences(state, .None)
+    let ratings: Vec<Rating> = []
+    for item in next.ratings {
+        if item.key != key || item.wine != wine { ratings.push(item.clone()) }
+    }
+    if !value.is_empty() {
+        ratings.push(Rating { key, game: state.inspected.clone(), engine: rating_engine(state, state.route), wine, verdict: value.clone() })
+    }
+    next.ratings = move ratings
+    if persist(mut store, next) is .Err(error) { return .Some(error.clone()) }
+    state.ratings = move next.ratings
+    .None
+}
+
+priv fn rate_game(mut store: Store, mut state: Library) needs { Kit, std.sys.Fs } {
+    if state.index < 2 || !ready(state) { return }
+    let backend = if state.route == .Wine { "Wine" } else { "Native ARM64" }
+    let box = Kit.new_obj(Kit.named(c"NSAlert"))
+    defer Kit.release(box)
+    Kit.header(box, ns("How did ${state.games[state.index].title} run on $backend?"))
+    Kit.body(box, ns("Your rating stays on this Mac. ArmArc prefers the better rated engine when both are available. Use Limited for glitches or manual fixes."))
+    for label in ["Cancel", "Playable", "Limited", "Broken", "Clear"] {
+        let _ = Kit.alert_button(box, ns(label))
+    }
+    let selected = match Kit.modal(box) {
+        1001 => "Playable"
+        1002 => "Limited"
+        1003 => "Broken"
+        1004 => ""
+        _ => return
+    }
+    if save_verdict(mut store, mut state, selected) is .Some(reason) { blocked(reason) }
+}
+
+priv fn loader_fingerprint(detail: str) -> str needs { std.sys.Fs } {
+    for line in detail.split("\n") {
+        if line.starts_with("engine=/") { return current_digest(line[7..line.len()]) }
+    }
+    ""
+}

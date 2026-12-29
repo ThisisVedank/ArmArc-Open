@@ -1,0 +1,153 @@
+namespace engine
+
+priv fn wfx_supported(win: ArcWindow) -> bool needs { WindowKit } {
+    let .Some(cls) = WindowKit.class_named(c"MTLFXSpatialScalerDescriptor") else { return false }
+    WindowKit.spatial_supported(cls, win.device)
+}
+
+priv fn wfx_capture(win: ArcWindow, mut output: [u8]) needs { WindowKit } fails { WFailure } {
+    if win.fx.is_none() || output.len() != win.width * win.height * 16 || !window_drain(win) {
+        fail WFailure { step: "MetalFX test capture size or queue" }
+    }
+    let target = wneed(win.offscreen, "MetalFX test capture target")?
+    let area = WRegion { x: 0, y: 0, z: 0, w: win.width * 2, h: win.height * 2, depth: 1 }
+    WindowKit.read(target, mut output, win.width * 8, area, 0)
+}
+
+priv fn wfx_close_color(a: u8, b: u8) -> bool {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    x <= y + 2 && y <= x + 2
+}
+
+test "window scale commands stay out of the guest digit keys" {
+    let state = false
+    let keys: Vec<u8> = Vec.filled(256, 0)
+    assert !wscale_key(mut state, 10, 0x13, 0)
+    assert !wscale_key(mut state, 10, 0x13, 0x120000)
+    assert !wscale_key(mut state, 10, 0x14, 0x100000)
+    assert !wscale_key(mut state, 12, 0x13, 0x100000)
+    assert !state
+    for _ in 0..3 {
+        assert !wkey(mut keys, 10, 0x13, 0x100000)
+        assert wscale_key(mut state, 10, 0x13, 0x100000)
+        assert state && keys[0x32] == 0
+    }
+    assert wscale_key(mut state, 11, 0x13, 0x100000)
+    assert state
+    assert wscale_key(mut state, 10, 0x12, 0x100000)
+    assert !state
+    assert !wkey(mut keys, 10, 0x13, 0)
+    assert keys[0x32] == 1
+}
+
+test "window missing MetalFX class leaves nearest presentation usable" {
+    provide { WindowKit } {
+        let win = wopen("hidden", 64, 47, false, false, false)?
+        defer window_close(move win)
+        assert !win.spatial && win.fx.is_none()
+        assert (try wfx_prepare(mut win, .None)).is_err()
+        assert !win.spatial && win.fx.is_none()
+        let pixels: Vec<u8> = Vec.filled(64 * 47 * 4, 51)
+        assert window_present(win, pixels)
+        let target = wneed(win.offscreen, "fallback texture")?
+        WindowKit.read(target, mut pixels, 64 * 4, warea(win), 0)
+        assert std.bytes.load_u32_le(pixels, 0) == 0xff333333
+        if !wfx_supported(win) {
+            assert window_set_spatial(mut win, true).is_err()
+            assert !win.spatial && win.fx.is_none()
+            assert window_present(win, pixels)
+        }
+    }
+}
+
+test "window MetalFX scales an opaque diagonal and restores exact nearest output" {
+    provide { WindowKit } {
+        let width: u64 = 64
+        let height: u64 = 47
+        let win = wopen("hidden", width, height, false, false, false)?
+        defer window_close(move win)
+        if !wfx_supported(win) {
+            assert window_set_spatial(mut win, true).is_err()
+            return
+        }
+        let pixels: Vec<u8> = Vec.filled(width * height * 4, 0)
+        for y in 0..height {
+            for x in 0..width {
+                let color: u32 = if x < y + 8 { 0x00cc5533 } else { 0x002652d0 }
+                pixels.put_u32_le(4 * (y * width + x), color)
+            }
+        }
+        let filtered: Vec<u8> = Vec.filled(pixels.len() * 4, 0)
+        let nearest: Vec<u8> = Vec.filled(filtered.len(), 0)
+        assert window_set_spatial(mut win, true).is_ok()
+        assert win.spatial
+        assert window_present(win, pixels)
+        wfx_capture(win, mut filtered)?
+        assert window_set_spatial(mut win, false).is_ok()
+        assert !win.spatial
+        assert window_present(win, pixels)
+        wfx_capture(win, mut nearest)?
+        let changed: u64 = 0
+        for y in 0..height * 2 {
+            for x in 0..width * 2 {
+                let dst = 4 * (y * width * 2 + x)
+                let src = 4 * (y / 2 * width + x / 2)
+                assert nearest[dst + 3] == 255 && filtered[dst + 3] == 255
+                for c in 0..3 {
+                    assert nearest[dst + c] == pixels[src + c]
+                    if x + 4 < y || x > y + 36 {
+                        assert wfx_close_color(filtered[dst + c], pixels[src + c])
+                    }
+                    if !wfx_close_color(filtered[dst + c], nearest[dst + c]) { changed += 1 }
+                }
+            }
+        }
+        assert changed > 0
+        assert window_set_spatial(mut win, true).is_ok()
+        for n in 0..width * height { pixels[n * 4 + 3] = (n % 256).to_u8() }
+        assert window_present(win, pixels)
+        wfx_capture(win, mut nearest)?
+        assert nearest == filtered
+    }
+}
+
+test "window MetalFX orders alternating D3D9 and GDI producers" {
+    provide { WindowKit, GpuKit } {
+        let win = wopen("hidden", 64, 47, false, false, false)?
+        defer window_close(move win)
+        if !wfx_supported(win) {
+            assert window_set_spatial(mut win, true).is_err()
+            return
+        }
+        let .Ok(gpu) = gpu9_create(64, 47) else {
+            assert false
+            return
+        }
+        defer gpu9_close(move gpu)
+        assert window_set_spatial(mut win, true).is_ok()
+        let pixels: Vec<u8> = Vec.filled(64 * 47 * 4, 0)
+        let output: Vec<u8> = Vec.filled(pixels.len() * 4, 0)
+        for i in 0..64 * 47 { pixels.put_u32_le(i * 4, 0x00dd3311) }
+        for n in 0..10 {
+            let gpu_last = n % 2 == 0
+            if gpu_last { wupload(win, pixels, true)? }
+            assert gpu9_submit(mut gpu, 0xff2244ee, [])
+            assert wsend_gpu(win, gpu, true)
+            if !gpu_last { wupload(win, pixels, true)? }
+            assert WindowKit.count(win.pending) == 1
+            wfx_capture(win, mut output)?
+            let expected: [u8; 3] = if gpu_last { [0xee, 0x44, 0x22] } else { [0x11, 0x33, 0xdd] }
+            for i in 0..64 * 47 * 4 {
+                for c in 0..3 { assert wfx_close_color(output[4 * i + c], expected[c]) }
+                assert output[4 * i + 3] == 255
+            }
+        }
+        assert gpu9_drain(mut gpu)
+        assert gpu.readback_ns == 0
+        wupload(win, pixels, true)?
+        assert WindowKit.count(win.pending) == 1
+        assert window_set_spatial(mut win, false).is_ok()
+        assert WindowKit.count(win.pending) == 0
+    }
+}

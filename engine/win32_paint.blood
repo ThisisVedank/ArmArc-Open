@@ -1,0 +1,103 @@
+namespace engine
+
+@derive(Copy)
+priv struct WinRect {
+    left: i64 = 0
+    top: i64 = 0
+    right: i64 = 0
+    bottom: i64 = 0
+}
+
+@derive(Copy)
+priv struct WinPaint {
+    dirty: WinRect = WinRect {}
+    erase: bool = false
+    active: bool = false
+    drawn: bool = false
+}
+
+priv fn win_client_rect(win: WinState) -> WinRect {
+    WinRect { right: win.client_width.to_i64(), bottom: win.client_height.to_i64() }
+}
+
+priv fn win_rect_valid(r: WinRect) -> bool {
+    r.left < r.right && r.top < r.bottom
+}
+
+priv fn win_read_rect(memory: [u8], at: u64) -> WinRect {
+    WinRect {
+        left: win_signed(std.bytes.load_u32_le(memory, at).to_u64()),
+        top: win_signed(std.bytes.load_u32_le(memory, at + 4).to_u64()),
+        right: win_signed(std.bytes.load_u32_le(memory, at + 8).to_u64()),
+        bottom: win_signed(std.bytes.load_u32_le(memory, at + 12).to_u64())
+    }
+}
+
+priv fn win_clip(r: WinRect, w: u64, h: u64) -> WinRect {
+    WinRect {
+        left: std.num.max(0, r.left),
+        top: std.num.max(0, r.top),
+        right: std.num.min(w.to_i64(), r.right),
+        bottom: std.num.min(h.to_i64(), r.bottom)
+    }
+}
+
+priv fn win_union(a: WinRect, b: WinRect) -> WinRect {
+    if !win_rect_valid(a) { return b }
+    if !win_rect_valid(b) { return a }
+    WinRect {
+        left: std.num.min(a.left, b.left), top: std.num.min(a.top, b.top),
+        right: std.num.max(a.right, b.right), bottom: std.num.max(a.bottom, b.bottom)
+    }
+}
+
+priv fn win_paint(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    if !win.open || regs[1] != WIN_HWND { return win_user_fail(mut win, mut regs, 1400) }
+    let base = regs[XBASE]
+    match name {
+        "InvalidateRect" => {
+            let area = if regs[2] == 0 { win_client_rect(win) } else {
+                let .Some(at) = win_span(base, memory.len(), perms, regs[2], 16, 1) else { return .Err("Invalid InvalidateRect RECT") }
+                win_clip(win_read_rect(memory, at), win.client_width, win.client_height)
+            }
+            if win_rect_valid(area) {
+                win.paint.dirty = win_union(win.paint.dirty, area)
+                if (regs[8] & WIN_MASK) != 0 { win.paint.erase = true }
+            }
+            regs[0] = 1
+        },
+        "UpdateWindow" => {
+            if win_rect_valid(win.paint.dirty) && win.user.pc != 0 { return win_callback(mut win, .Update, 15, 0, 0, 0) }
+            win.paint.dirty = WinRect {}
+            win.paint.erase = false
+            regs[0] = 1
+        },
+        "BeginPaint" => {
+            if win.paint.active { return win_user_fail(mut win, mut regs, 87) }
+            let .Some(at) = win_span(base, memory.len(), perms, regs[2], 72, 2) else { return .Err("Invalid writable PAINTSTRUCT") }
+            let area = win.paint.dirty
+            for i in 0..72 { memory[at + i] = 0 }
+            win_put64(mut memory, at, WIN_DC)
+            if win.paint.erase { win_put32(mut memory, at + 8, 1) }
+            win_point(mut memory, at + 12, area.left, area.top)
+            win_point(mut memory, at + 20, area.right, area.bottom)
+            win.paint.active = true
+            win.paint.dirty = WinRect {}
+            win.paint.erase = false
+            regs[0] = WIN_DC
+        },
+        "EndPaint" => {
+            let .Some(at) = win_span(base, memory.len(), perms, regs[2], 72, 1) else { return .Err("Invalid readable PAINTSTRUCT") }
+            if !win.paint.active || std.bytes.load_u64_le(memory, at) != WIN_DC { return win_user_fail(mut win, mut regs, 87) }
+            win.paint.active = false
+            regs[0] = 1
+            if win.paint.drawn {
+                win.paint.drawn = false
+                win.frames = win.frames.wrapping_add(1)
+                return .Ok(1)
+            }
+        },
+        _ => return .Err("Unsupported GDI painting operation $name")
+    }
+    .Ok(0)
+}

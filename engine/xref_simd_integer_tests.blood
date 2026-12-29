@@ -1,0 +1,69 @@
+namespace engine
+
+test "SIMD reference signed packing saturates both halves of an aliased source" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 2)
+    regs[24] = 0xffff800000008000
+    regs[25] = 0x00007fffffff7fff
+    regs[XFLAGS] = 0xcc5
+    let words: Vec<u8> = [0x66,0x0f,0x6b,0xc0] // packssdw xmm0,xmm0
+    assert xr_run(words, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0x7fff800080007fff && regs[25] == regs[24]
+    regs[XRIP] = XR_TEST_BASE
+    let bytes: Vec<u8> = [0x66,0x0f,0x63,0xc0] // packsswb xmm0,xmm0
+    assert xr_run(bytes, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0x7f80807f7f80807f && regs[25] == regs[24]
+    assert regs[XFLAGS] == 0xcc5
+}
+
+test "SIMD reference half shuffles preserve the other source half and extract unsigned words" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 3)
+    regs[0] = std.u64.MAX
+    regs[26] = 0x0004000300020001
+    regs[27] = 0x0008000700068055
+    let code: Vec<u8> = [
+        0xf2,0x0f,0x70,0xc1,0x1b, // pshuflw xmm0,xmm1,0x1b
+        0xf3,0x0f,0x70,0xc0,0x00, // pshufhw xmm0,xmm0,0
+        0x66,0x0f,0xc5,0xc0,0xff  // pextrw eax,xmm0,0xff
+    ]
+    assert xr_run(code, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0x0001000200030004 && regs[25] == 0x8055805580558055
+    assert regs[26] == 0x0004000300020001 && regs[27] == 0x0008000700068055
+    assert regs[0] == 0x8055
+}
+
+test "SIMD reference PSRAD uses the full low qword and sign fills oversized shifts" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 2)
+    regs[24] = 0x800000007fffffff
+    regs[25] = 0xffffffff00000001
+    regs[26] = 256
+    regs[27] = 1
+    let immediate: Vec<u8> = [0x66,0x0f,0x72,0xe0,0x01]
+    assert xr_run(immediate, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0xc00000003fffffff && regs[25] == 0xffffffff00000000
+    regs[XRIP] = XR_TEST_BASE
+    let variable: Vec<u8> = [0x66,0x0f,0xe2,0xc1]
+    assert xr_run(variable, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0xffffffff00000000 && regs[25] == regs[24]
+}
+
+test "SIMD reference byte interleaving, signed comparisons and wrapping qwords" {
+    let memory: Vec<u8> = []
+    let regs = xr_state(0, 3)
+    regs[24] = 0x0706050403020100
+    regs[26] = 0x1716151413121110
+    let unpack: Vec<u8> = [0x66,0x0f,0x60,0xc1] // punpcklbw xmm0,xmm1
+    assert xr_run(unpack, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0x1303120211011000 && regs[25] == 0x1707160615051404
+    regs[XRIP] = XR_TEST_BASE
+    regs[24] = 0x00000001ffffffff
+    regs[25] = 0x7fffffff80000000
+    regs[26] = 0
+    regs[28] = 0x100000000
+    regs[29] = 1
+    let mix: Vec<u8> = [0x66,0x0f,0x66,0xc1, 0x66,0x0f,0xd4,0xc2]
+    assert xr_run(mix, mut regs, mut memory, []) == XUNMAPPED
+    assert regs[24] == 0 && regs[25] == 0xffffffff00000001
+}

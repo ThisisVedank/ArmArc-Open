@@ -1,0 +1,70 @@
+namespace runtime
+
+priv fn arm_item(pc: u64, kind: str, src: u64, imm: u32) -> BlockOp {
+    BlockOp { pc, target: 0, op: Op { kind: kind.clone(), dst: 0, src, imm, size: 1 } }
+}
+
+test "ARM64 reconstructs full width immediates and a 64-bit budget" {
+    let ops = [
+        arm_item(0, "mov", 8, 0x8000ffff),
+        arm_item(1, "sub", 8, 4095),
+        arm_item(2, "cmp", 8, 4096),
+        arm_item(3, "ret", 8, 0)
+    ]
+    let text = emit_arm(ops, 0x0004000300020001)
+    assert text.contains("movz w0, #65535\n    movk w0, #32768, lsl #16")
+    assert text.contains("sub w0, w0, #4095")
+    assert text.contains("movz w8, #4096\n    cmp w0, w8")
+    assert text.contains("movz x9, #1\n    movk x9, #2, lsl #16\n    movk x9, #3, lsl #32\n    movk x9, #4, lsl #48")
+}
+
+test "ARM64 unsigned TEST preserves registers and clears borrow across a budget check" {
+    let ops = [arm_item(0, "test", 3, 0), arm_item(1, "ja", 8, 0), arm_item(2, "ret", 8, 0)]
+    let text = emit_reference(ops, 0)
+    assert text.contains("movz x9, #0")
+    assert text.contains("and w10, w0, w3\n    cmp w10, #0\nLpc1:\n    cbz x9, Llimit\n    sub x9, x9, #1\n    b.hi Lpc0")
+    assert text.contains("Llimit:\n    mov w0, #124\nLdone:\n    add sp, sp, #1024\n    ret")
+}
+
+test "ARM64 emits only trusted operation templates" {
+    let text = emit_arm([arm_item(0, "invalid\\n.data", 2, 0)], 1)
+    assert !text.contains(".data")
+    assert text.contains(".error")
+}
+
+test "ARM64 call and register slots use disjoint tags and a bounded guest frame" {
+    let ops = [
+        arm_item(0, "push", 8, 0),
+        arm_item(1, "call", 8, 0),
+        arm_item(2, "pop", 8, 0),
+        arm_item(3, "ret", 8, 0)
+    ]
+    let text = emit_arm(ops, 128)
+    assert text.contains("sub sp, sp, #1024\n    mov x11, xzr")
+    assert text.contains("tbz x11, #7, 1f\n    b Llimit")
+    assert text.contains("mov w12, w0\n    lsl x12, x12, #1")
+    assert text.contains("adr x12, 2f\n    orr x12, x12, #1")
+    assert text.contains("b Lpc0\n2:\nLpc2:")
+    assert text.contains("tbz x12, #0, 1f\n    b Llimit\n1:\n    lsr x0, x12, #1")
+    assert text.contains("tbnz x12, #0, 1f\n    b Llimit\n1:\n    sub x12, x12, #1\n    br x12")
+    assert text.contains("cbz x11, Ldone")
+}
+
+test "grouped budget starts at the top and exit of a loop" {
+    let code: Vec<u8> = [0x31,0xc0,0xb9,10,0,0,0,0x01,0xc8,0xff,0xc9,0x83,0xf9,0,0x75,0xf7,0xc3]
+    let graph = lift(code)
+    let asm = emit_arm(graph.ops, 43)
+    assert asm.contains("Lpc0:\n    subs x9, x9, #2\n")
+    assert asm.contains("Lpc7:\n    subs x9, x9, #4\n")
+    assert asm.contains("Lpc14:\n    b.ne Lpc7\n")
+    assert asm.contains("Lpc16:\n    subs x9, x9, #1\n")
+}
+
+test "block split at the ARM immediate limit keeps flags live" {
+    let code: Vec<u8> = Vec.filled(4094, 0x90)
+    for byte in [0x39u8,0xc0,0x74,0,0xc3] { code.push(byte) }
+    let graph = lift(code)
+    let asm = emit_arm(graph.ops, 4097)
+    assert asm.contains("Lpc4094:\n    subs x9, x9, #2\n")
+    assert asm.contains("Lpc4096:\n    b.eq Lpc4098\n")
+}

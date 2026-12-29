@@ -1,0 +1,162 @@
+namespace engine
+
+// XMMn occupies two adjacent little-endian u64 slots in the host register
+// array. No floating-point value crosses the ABI in native host FP form.
+priv fn xr_xmm(arg: XArg, regs: [u64]) -> XrPair fails { XrTrap } {
+    if arg.tag != 5 || arg.reg >= 16 || regs.len() < 56 { fail XrTrap { code: XUNSUPPORTED } }
+    let index = 24 + 2 * arg.reg
+    XrPair { low: regs[index], high: regs[index + 1] }
+}
+
+priv fn xr_vector_address(arg: XArg, kind: str, next: u64, regs: [u64], length: u64, perms: [u8], access: u8) -> u64 fails { XrTrap } {
+    let va = xr_address(arg, regs, next)?
+    if va % 16 != 0 && kind != "movups" && kind != "movupd" && kind != "movdqu" {
+        fail XrTrap { code: XFAULT, address: va }
+    }
+    xr_offset(va, 16, regs, length, perms, access)?
+}
+
+priv fn xr_vector_read(op: XIns, next: u64, regs: [u64], memory: [u8], perms: [u8]) -> XrPair fails { XrTrap } {
+    if op.src.tag == 5 { return xr_xmm(op.src, regs)? }
+    if op.src.width == 16 {
+        let at = xr_vector_address(op.src, op.kind, next, regs, memory.len(), perms, 1)?
+        return XrPair { low: std.bytes.load_u64_le(memory, at), high: std.bytes.load_u64_le(memory, at + 8) }
+    }
+    XrPair { low: xr_read(op.src, regs, next, memory, perms)?, high: 0 }
+}
+
+priv fn xr_vector_store(op: XIns, next: u64, data: XrPair, mut regs: [u64], mut memory: [u8], perms: [u8]) fails { XrTrap } {
+    if op.dst.tag == 5 {
+        if op.dst.reg >= 16 || regs.len() < 56 { fail XrTrap { code: XUNSUPPORTED } }
+        let index = 24 + 2 * op.dst.reg
+        regs[index] = data.low
+        regs[index + 1] = data.high
+    } else if op.dst.width == 16 {
+        let at = xr_vector_address(op.dst, op.kind, next, regs, memory.len(), perms, 2)?
+        for i in 0..8 {
+            memory[at + i] = (data.low >> (8 * i)).to_u8()
+            memory[at + 8 + i] = (data.high >> (8 * i)).to_u8()
+        }
+    } else {
+        let slot = xr_slot(op.dst, regs, next, memory.len(), perms, 2)?
+        xr_store(slot, mut regs, mut memory, data.low)
+    }
+}
+
+priv fn xr_lane(x: XrPair, index: u64) -> u64 {
+    let value = if index < 2 { x.low } else { x.high }
+    (value >> (32 * (index & 1))) & 0xffffffff
+}
+
+priv fn xr_set_lane(mut x: XrPair, index: u64, value: u64) {
+    let shift = 32 * (index & 1)
+    let mask = 0xffffffffu64 << shift
+    if index < 2 { x.low = (x.low & (std.u64.MAX ^ mask)) | ((value << shift) & mask) }
+    else { x.high = (x.high & (std.u64.MAX ^ mask)) | ((value << shift) & mask) }
+}
+
+priv fn xr_packed32(op: XIns, a: XrPair, b: XrPair) -> XrPair fails { XrTrap } {
+    let result = XrPair { low: 0, high: 0 }
+    for i in 0..4 {
+        let x = xr_lane(a, i)
+        let y = xr_lane(b, i)
+        let selected = (op.aux.value >> (2 * i)) & 3
+        let value = match op.kind {
+            "shufps" => if i < 2 { xr_lane(a, selected) } else { xr_lane(b, selected) },
+            "pshufd" => xr_lane(b, selected),
+            "punpckldq" => if i % 2 == 0 { xr_lane(a, i / 2) } else { xr_lane(b, i / 2) },
+            "pcmpgtd" => if x.to_i32() > y.to_i32() { 0xffffffff } else { 0 },
+            "psrad" => (xr_extend(x, 4).to_i64() >> std.num.min(b.low, 31).to_i64()).to_u64(),
+            "pcmpeqd" => if x == y { 0xffffffff } else { 0 },
+            "paddd" => x + y,
+            "psubd" => x.wrapping_sub(y),
+            "cvtdq2ps" => y.to_i32().to_f32().to_bits().to_u64(),
+            "cvttps2dq" => xr_truncate(xr_floating(y, 4), 4),
+            _ => xr_float32(op.kind, x, y)?
+        }
+        xr_set_lane(mut result, i, value)
+    }
+    result
+}
+
+priv fn xr_vector_math(op: XIns, a: XrPair, b: XrPair) -> XrPair fails { XrTrap } {
+    let result = a
+    match op.kind {
+        "movaps" | "movapd" | "movups" | "movupd" | "movdqa" | "movdqu" => return b,
+        "movd" | "movq" => return XrPair { low: b.low & xr_mask(op.src.width), high: 0 },
+        "movss" | "movsd" => {
+            // Legacy scalar memory loads zero the rest of the register.
+            // Register-to-register forms preserve its untouched lanes.
+            if op.src.tag == 3 { return b }
+            if op.src.width == 4 { xr_set_lane(mut result, 0, b.low) }
+            else { result.low = b.low }
+        },
+        "xorps" | "xorpd" | "pxor" => {
+            result.low ^= b.low
+            result.high ^= b.high
+        },
+        "andps" | "andpd" | "pand" => {
+            result.low &= b.low
+            result.high &= b.high
+        },
+        "andnps" | "andnpd" | "pandn" => {
+            result.low = (std.u64.MAX ^ a.low) & b.low
+            result.high = (std.u64.MAX ^ a.high) & b.high
+        },
+        "orps" | "orpd" | "por" => {
+            result.low |= b.low
+            result.high |= b.high
+        },
+        "punpcklqdq" => { result.high = b.low },
+        "punpcklbw" => return xr_interleave_bytes(a.low, b.low),
+        "paddq" => {
+            result.low = a.low.wrapping_add(b.low)
+            result.high = a.high.wrapping_add(b.high)
+        },
+        "pshuflw" => return XrPair { low: xr_shuffle_words(b.low, op.aux.value), high: b.high },
+        "pshufhw" => return XrPair { low: b.low, high: xr_shuffle_words(b.high, op.aux.value) },
+        "pextrw" => {
+            let half = if (op.aux.value & 4) == 0 { b.low } else { b.high }
+            result.low = (half >> ((op.aux.value & 3) * 16)) & 0xffff
+        },
+        "packssdw" | "packsswb" => {
+            let bytes: u64 = if op.kind == "packssdw" { 2 } else { 1 }
+            result.low = xr_pack_signed(a, bytes)
+            result.high = xr_pack_signed(b, bytes)
+        },
+        "cvtsi2ss" | "cvtsi2sd" => {
+            let value = xr_extend(b.low, op.src.width).to_i64()
+            if op.dst.width == 4 { xr_set_lane(mut result, 0, value.to_f32().to_bits().to_u64()) }
+            else { result.low = value.to_f64().to_bits() }
+        },
+        "cvttss2si" | "cvttsd2si" => {
+            result.low = xr_truncate(xr_floating(b.low, op.src.width), op.dst.width)
+        },
+        "cvtss2sd" => { result.low = xr_floating(b.low, 4).to_bits() },
+        "cvtsd2ss" => { xr_set_lane(mut result, 0, std.f64.from_bits(b.low).to_f32().to_bits().to_u64()) },
+        "addsd" | "subsd" | "mulsd" | "divsd" | "sqrtsd" | "minsd" | "maxsd" => {
+            result.low = xr_float64(op.kind, a.low, b.low)?
+        },
+        "addss" | "subss" | "mulss" | "divss" | "sqrtss" | "minss" | "maxss" => {
+            let value = xr_float32(op.kind, xr_lane(a, 0), xr_lane(b, 0))?
+            xr_set_lane(mut result, 0, value)
+        },
+        "addpd" | "subpd" | "mulpd" | "divpd" | "sqrtpd" | "minpd" | "maxpd" => {
+            result.low = xr_float64(op.kind, a.low, b.low)?
+            result.high = xr_float64(op.kind, a.high, b.high)?
+        },
+        _ => return xr_packed32(op, a, b)?
+    }
+    result
+}
+
+priv fn xr_simd(op: XIns, next: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) fails { XrTrap } {
+    let a = if op.dst.tag == 5 { xr_xmm(op.dst, regs)? } else { XrPair { low: 0, high: 0 } }
+    let b = xr_vector_read(op, next, regs, memory, perms)?
+    if op.kind == "comiss" || op.kind == "comisd" || op.kind == "ucomiss" || op.kind == "ucomisd" {
+        regs[XFLAGS] = xr_compare_fp(a.low, b.low, op.src.width, regs[XFLAGS])
+        return
+    }
+    let result = xr_vector_math(op, a, b)?
+    xr_vector_store(op, next, result, mut regs, mut memory, perms)?
+}

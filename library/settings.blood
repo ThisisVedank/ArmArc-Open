@@ -1,0 +1,161 @@
+namespace library
+
+// The alert retains its accessory. Keep the native popup and checkbox alive
+// until the current draft is read, then release the whole dialog.
+@derive(Copy)
+priv struct SettingsPanel {
+    box: Obj
+    root: Obj
+    controller: Obj
+    mute: Obj
+}
+
+priv fn source_index(value: str) -> i64 {
+    if value == "1" { return 1 }
+    if value == "keyboard" { return 2 }
+    0
+}
+
+priv fn source_value(index: i64) -> str {
+    if index == 1 { return "1" }
+    if index == 2 { return "keyboard" }
+    "0"
+}
+
+priv fn input_controls(root: Obj, options: GameOptions) -> Obj needs { Kit } {
+    label(root, "Controller source", 18.0, 14.0, 210.0, 14.0, 0.25, TEXT)
+    let popup = Kit.new_choices(Kit.alloc(Kit.named(c"NSPopUpButton")),
+        rect(root, 272.0, 7.0, 275.0, 32.0), false)
+    for title in ["Off", "Apple game controller", "Keyboard as gamepad"] {
+        Kit.add_choice(popup, ns(title))
+    }
+    Kit.select_choice(popup, source_index(options.controller))
+    Kit.accessibility_label(popup, ns("Controller source"))
+    Kit.tip(popup, ns("Use a connected controller or map the keyboard to XInput slot 0."))
+    Kit.add(root, popup)
+    Kit.release(popup)
+    label(root, "Keyboard mapping", 18.0, 46.0, 220.0, 12.0, 0.32, ACCENT)
+    label(root, "WASD moves the left stick. IJKL moves the right. Arrows control the D-pad.", 18.0, 65.0, 522.0, 12.5, 0.0, MUTED)
+    label(root, "Space, B, X, Y send A, B, X, Y. Q and E are the shoulders. Shift and Ctrl are triggers.",
+        18.0, 83.0, 522.0, 12.5, 0.0, MUTED)
+    label(root, "Z and V click the sticks. Return starts. Backspace sends Back.", 18.0, 101.0, 522.0, 12.5, 0.0, MUTED)
+    popup
+}
+
+priv fn audio_control(root: Obj, muted: bool) -> Obj needs { Kit } {
+    let _ = panel(root, 18.0, 130.0, 524.0, 1.0, LINE, 0.0)
+    let checkbox = view(root, c"NSButton", rect(root, 16.0, 138.0, 242.0, 24.0))
+    Kit.button_type(checkbox, 3)
+    Kit.title(checkbox, ns("Mute guest audio"))
+    Kit.set_state(checkbox, if muted { 1 } else { 0 })
+    Kit.tip(checkbox, ns("Silence this game without changing the Mac's output volume."))
+    let _ = panel(root, 18.0, 171.0, 524.0, 1.0, LINE, 0.0)
+    checkbox
+}
+
+priv fn folder_info(root: Obj, path: str) needs { Kit } {
+    label(root, "Read-only asset folder", 18.0, 182.0, 525.0, 14.0, 0.25, TEXT)
+    let path_bg = panel(root, 18.0, 206.0, 524.0, 35.0, BG, 6.0)
+    symbol(path_bg, "folder", 10.0, 8.0, 19.0, if path.is_empty() { MUTED } else { ACCENT })
+    let caption = if path.is_empty() { "No folder selected" } else { path.clone() }
+    let field = text_at(path_bg, caption, 38.0, 9.0, 475.0, 12.0, 0.0,
+        if path.is_empty() { MUTED } else { TEXT }, false, !path.is_empty())
+    Kit.line_break(field, 5)
+    Kit.tip(field, ns(caption))
+    Kit.selectable(field, true)
+    label(root, "Share only game data. The game can read hidden files and subfolders.",
+        18.0, 250.0, 526.0, 12.5, 0.0, TEXT)
+    label(root, "4,096 entries  ·  32 MiB per file  ·  128 MiB total  ·  16 levels  ·  No links",
+        18.0, 269.0, 526.0, 12.5, 0.0, MUTED)
+}
+
+priv fn settings_dialog(title: str, options: GameOptions) -> SettingsPanel needs { Kit } {
+    let box = Kit.new_obj(Kit.named(c"NSAlert"))
+    Kit.header(box, ns("${short(title, 100)} settings"))
+    Kit.body(box, ns("These settings apply to Native ARM64 play. Wine and exported apps ignore them."))
+    let _ = Kit.alert_button(box, ns("Save"))
+    let _ = Kit.alert_button(box, ns("Cancel"))
+    let _ = Kit.alert_button(box, ns("Choose folder…"))
+    if !options.assets.is_empty() { let _ = Kit.alert_button(box, ns("Remove folder")) }
+
+    let frame = Rect { x: 0.0, y: 0.0, width: 560.0, height: 298.0 }
+    let root = Kit.init_view(Kit.alloc(Kit.named(c"NSView")), frame)
+    defer Kit.release(root)
+    if Kit.appearance_named(Kit.named(c"NSAppearance"), ns("NSAppearanceNameDarkAqua")) is .Some(dark) {
+        Kit.appearance(root, dark)
+        if Kit.event_window(box) is .Some(window) { Kit.appearance(window, dark) }
+    }
+    surface(root, SIDEBAR, 10.0)
+    edge(root, LINE, 1.0)
+    let controller = input_controls(root, options)
+    let mute = audio_control(root, options.muted)
+    folder_info(root, options.assets)
+    Kit.accessory(box, root)
+    SettingsPanel { box, root, controller, mute }
+}
+
+priv fn read_draft(panel: SettingsPanel, folder: str) -> GameOptions needs { Kit } {
+    GameOptions {
+        controller: source_value(Kit.selected_choice(panel.controller)),
+        muted: Kit.state(panel.mute) != 0,
+        assets: folder.clone()
+    }
+}
+
+priv fn physical_folder(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !valid_options(GameOptions { assets: path.clone() }) || path.is_empty() { return .None }
+    let .Ok(found) = try std.path.resolve(path) else { return .None }
+    if !valid_options(GameOptions { assets: found.clone() }) { return .None }
+    let .Ok(info) = try std.sys.Fs.lstat(found) else { return .None }
+    if info.kind != .Dir { return .None }
+    .Some(move found)
+}
+
+priv fn asset_panel() -> Obj needs { Kit } {
+    let panel = Kit.panel(Kit.named(c"NSOpenPanel"))
+    Kit.title(panel, ns("Choose read-only game assets"))
+    Kit.prompt(panel, ns("Choose folder"))
+    Kit.message(panel, ns("Choose a dedicated game-data folder. Native play reads all files in it, including hidden files and subfolders."))
+    Kit.choose_files(panel, false)
+    Kit.choose_dirs(panel, true)
+    Kit.new_dirs(panel, false)
+    Kit.multiple(panel, false)
+    Kit.resolve_aliases(panel, true)
+    panel
+}
+
+priv fn choose_assets() -> Option<str> needs { Kit, std.sys.Fs } {
+    let panel = asset_panel()
+    if Kit.modal(panel) != 1 { return .None }
+    let .Some(url) = Kit.file_url(panel) else { return .None }
+    let .Some(path) = Kit.file_path(url) else { return .None }
+    let resolved = physical_folder(native_text(path))
+    if resolved.is_none() {
+        notice("Choose a dedicated folder", "ArmArc needs an accessible folder with an absolute path. Choose only files you want this game to read.")
+    }
+    move resolved
+}
+
+priv fn edit_settings(mut store: Store, mut state: Library) needs { Kit, std.sys.Fs } {
+    let title = state.games[state.index].title.clone()
+    let draft = state.games[state.index].options.clone()
+    loop {
+        let pool = Kit.push()
+        defer Kit.pop(pool)
+        let panel = settings_dialog(title, draft)
+        let result = Kit.modal(panel.box)
+        draft = read_draft(panel, draft.assets)
+        Kit.release(panel.box)
+        match result {
+            1000 => {
+                if save_options(mut store, mut state, draft) is .Some(reason) { blocked(reason) }
+                return
+            }
+            1002 => {
+                if choose_assets() is .Some(folder) { draft.assets = folder.clone() }
+            }
+            1003 => draft.assets = ""
+            _ => return
+        }
+    }
+}

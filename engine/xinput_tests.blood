@@ -1,0 +1,152 @@
+namespace engine
+
+priv const XI_TEST_BASE: u64 = 0x140000000
+
+priv struct XiFixture {
+    pad: XInput = XInput {}
+    regs: Vec<u64>
+    memory: Vec<u8>
+    perms: Vec<u8> = [3, 3]
+}
+
+priv fn xi_fixture() -> XiFixture {
+    let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+    regs[XBASE] = XI_TEST_BASE
+    regs[2] = XI_TEST_BASE + 4095
+    XiFixture { regs: move regs, memory: Vec.filled(8192, 0xa5) }
+}
+
+priv fn xi_test_call(mut f: XiFixture, name: str) -> Result<u64, str> {
+    xinput_call(mut f.pad, name, mut f.regs, mut f.memory, f.perms)
+}
+
+test "XInput admits only named gamepad imports on supported DLLs" {
+    for dll in ["xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"] {
+        assert xinput_arity(dll, "XInputGetState") == .Some(2)
+        assert xinput_arity(dll, "XInputSetState") == .Some(2)
+        assert xinput_arity(dll, "XInputGetCapabilities") == .Some(3)
+        assert xinput_arity(dll, "XInputGetStateEx").is_none()
+        assert xinput_arity(dll, "XInputEnable").is_some() == (dll != "xinput9_1_0.dll")
+    }
+    assert xinput_arity("xinput1_2.dll", "XInputGetState").is_none()
+    assert xinput_arity("user32.dll", "XInputGetState").is_none()
+    assert xinput_arity("xinput1_4.dll", "xinputgetstate").is_none()
+}
+
+test "XInput disconnected gamepads and bad arguments do not touch guest output" {
+    let f = xi_fixture()
+    for i in 0..4 {
+        f.regs[1] = i
+        for name in ["XInputGetState", "XInputSetState"] {
+            assert xi_test_call(mut f, name) == .Ok(0)
+            assert f.regs[0] == 1167
+        }
+    }
+    f.regs[1] = 4
+    assert xi_test_call(mut f, "XInputGetState") == .Ok(0)
+    assert f.regs[0] == 160
+    f.regs[1] = 0
+    f.regs[2] = 0
+    assert xi_test_call(mut f, "XInputGetState") == .Ok(0)
+    assert f.regs[0] == 160
+    f.regs[8] = XI_TEST_BASE + 4095
+    assert xi_test_call(mut f, "XInputGetCapabilities") == .Ok(0)
+    assert f.regs[0] == 1167
+    f.regs[2] = 2
+    assert xi_test_call(mut f, "XInputGetCapabilities") == .Ok(0)
+    assert f.regs[0] == 160
+    assert xi_test_call(mut f, "XInputGetKeystroke").is_err()
+    f.regs = []
+    assert xi_test_call(mut f, "XInputGetState").is_err()
+    for b in f.memory { assert b == 0xa5 }
+}
+
+test "XInput writes exact little-endian state and capability layouts through Win64 registers" {
+    let f = xi_fixture()
+    let frame = XiFrame { buttons: 0x12ff5211, left: 0x7fff8000, right: 0xfffe0001 }
+    xi_update(mut f.pad, 3, 91, frame, 0xf31f)
+    f.regs[1] = 0x123400000003
+    assert xi_test_call(mut f, "XInputGetState") == .Ok(0)
+    assert f.regs[0] == 0
+    let state: Vec<u8> = [1,0,0,0, 0x11,0x52,255,0x12, 0,128,255,127, 1,0,254,255]
+    for i in 0..16 { assert f.memory[4095 + i] == state[i] }
+    assert f.memory[4094] == 0xa5 && f.memory[4111] == 0xa5
+    f.regs[2] = 0x111100000001
+    f.regs[8] = XI_TEST_BASE + 27
+    assert xi_test_call(mut f, "XInputGetCapabilities") == .Ok(0)
+    assert f.regs[0] == 0
+    let caps: Vec<u8> = [1,1,0,0, 0x1f,0xf3,255,255, 255,255,255,255, 255,255,255,255, 0,0,0,0]
+    for i in 0..20 { assert f.memory[27 + i] == caps[i] }
+    assert f.memory[26] == 0xa5 && f.memory[47] == 0xa5
+    assert f.regs[1] == 0x123400000003 && f.regs[2] == 0x111100000001 && f.regs[8] == XI_TEST_BASE + 27
+}
+
+test "XInput checks complete multi-page spans before reading or writing" {
+    let f = xi_fixture()
+    xi_update(mut f.pad, 0, 1, XiFrame {}, XI_BUTTONS)
+    f.perms[1] = 1
+    assert xi_test_call(mut f, "XInputGetState").is_err()
+    f.perms[1] = 2
+    assert xi_test_call(mut f, "XInputSetState").is_err()
+    f.perms[1] = 1
+    f.regs[2] = 0
+    f.regs[8] = XI_TEST_BASE + 4077
+    assert xi_test_call(mut f, "XInputGetCapabilities").is_err()
+    f.perms[1] = 3
+    for ptr in [XI_TEST_BASE - 1, XI_TEST_BASE + 8192 - 15, std.u64.MAX] {
+        f.regs[2] = ptr
+        assert xi_test_call(mut f, "XInputGetState").is_err()
+    }
+    f.regs[8] = XI_TEST_BASE + 8192 - 19
+    f.regs[2] = 1
+    assert xi_test_call(mut f, "XInputGetCapabilities").is_err()
+    for b in f.memory { assert b == 0xa5 }
+    f.regs[8] -= 1
+    assert xi_test_call(mut f, "XInputGetCapabilities") == .Ok(0)
+    assert f.memory[8191] == 0
+}
+
+test "XInput enable holds a neutral snapshot and tracks only visible changes" {
+    let f = xi_fixture()
+    let first = XiFrame { buttons: 0x1000 }
+    let next = XiFrame { buttons: 0x8000, right: 0x7fff8000 }
+    xi_update(mut f.pad, 0, 4, first, XI_BUTTONS)
+    xi_update(mut f.pad, 0, 4, first, XI_BUTTONS)
+    assert xi_test_call(mut f, "XInputGetState") == .Ok(0)
+    assert std.bytes.load_u32_le(f.memory, 4095) == 1
+    f.regs[1] = 0x0000000100000000
+    assert xi_test_call(mut f, "XInputEnable") == .Ok(0)
+    assert xi_test_call(mut f, "XInputEnable") == .Ok(0)
+    xi_update(mut f.pad, 0, 4, next, XI_BUTTONS)
+    assert xi_test_call(mut f, "XInputGetState") == .Ok(0)
+    assert f.regs[0] == 0 && std.bytes.load_u32_le(f.memory, 4095) == 2
+    for i in 4099..4111 { assert f.memory[i] == 0 }
+    f.regs[1] = 9
+    assert xi_test_call(mut f, "XInputEnable") == .Ok(0)
+    f.regs[1] = 0
+    assert xi_test_call(mut f, "XInputGetState") == .Ok(0)
+    assert std.bytes.load_u32_le(f.memory, 4095) == 3
+    assert std.bytes.load_u32_le(f.memory, 4099) == 0x8000
+    assert std.bytes.load_u32_le(f.memory, 4107) == 0x7fff8000
+    xi_disconnect(mut f.pad)
+    assert xi_test_call(mut f, "XInputGetState") == .Ok(0)
+    assert f.regs[0] == 1167
+    xi_update(mut f.pad, 0, 4, first, XI_BUTTONS)
+    assert f.pad.slots[0].packet == 5
+    assert xi_next(0xffffffff) == 0
+}
+
+test "XInput never reports an active motor as supported" {
+    let f = xi_fixture()
+    xi_update(mut f.pad, 0, 8, XiFrame {}, XI_BUTTONS)
+    f.perms = [1, 1]
+    assert xi_test_call(mut f, "XInputSetState") == .Ok(0)
+    assert f.regs[0] == 50
+    for i in 4095..4099 { f.memory[i] = 0 }
+    assert xi_test_call(mut f, "XInputSetState") == .Ok(0)
+    assert f.regs[0] == 0
+    f.memory[4098] = 1
+    assert xi_test_call(mut f, "XInputSetState") == .Ok(0)
+    assert f.regs[0] == 50
+    assert f.memory[4098] == 1 && f.memory[4099] == 0xa5
+}

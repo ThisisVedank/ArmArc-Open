@@ -1,0 +1,225 @@
+namespace engine
+
+// The COM bridge packs POSITION0 and COLOR0 as two float4s. A vertex
+// shader with TEXCOORD0 consumes another two floats from the same stream.
+priv const D11GPU_STRIDE: u64 = 32
+priv const D11GPU_UV_STRIDE: u64 = 40
+priv const D11GPU_VERTICES: u64 = 65535
+priv const D11GPU_BATCHES: u64 = 64
+priv const D11GPU_SOURCE: u64 = 262144
+priv const D11GPU_PROGRAMS: u64 = 64
+priv const D11GPU_CLOCKWISE: u64 = 0
+priv const D11GPU_CULL_BACK: u64 = 2
+
+priv struct D11Program {
+    source: str
+    stride: u64
+    sampled: bool
+    pipeline: Gpu9Handle
+}
+
+/// The shared surface owns the render target, queue, staging buffer and
+/// three fenced upload buffers. Pass surface directly to window_present_gpu.
+pub struct D11Gpu {
+    pub surface: Gpu9
+    priv programs: Vec<D11Program>
+    priv sampling: D11Sampling = D11Sampling {}
+}
+
+pub fn d11gpu_create(width: u64, height: u64) -> Result<D11Gpu, str> needs { GpuKit } {
+    let surface = gpu9_surface(width, height) catch {
+        Gpu9Error { step } => return .Err(step.clone())
+    }
+    .Ok(D11Gpu { surface: move surface, programs: [] })
+}
+
+pub fn d11gpu_close(move gpu: D11Gpu) needs { GpuKit } {
+    let D11Gpu { surface, programs, sampling } = move gpu
+    gpu9_close(move surface)
+    for program in programs { GpuKit.release(program.pipeline) }
+    d11gpu_free_sampling(move sampling)
+}
+
+priv fn d11gpu_clear(rgba: [f32]) -> Gpu9Clear fails { Gpu9Error } {
+    if rgba.len() != 4 { fail Gpu9Error { step: "D3D11 needs four clear channels" } }
+    for channel in rgba {
+        if (std.f32.to_bits(channel) & 0x7fffffff) > 0x3f800000 || channel < 0.0 {
+            fail Gpu9Error { step: "D3D11 clear channels must be finite and normalized" }
+        }
+    }
+    Gpu9Clear { r: rgba[0].to_f64(), g: rgba[1].to_f64(), b: rgba[2].to_f64(), a: rgba[3].to_f64() }
+}
+
+// Check all bounds before compiling a shader or touching the upload ring.
+// Compare absolute float32 bit patterns so NaNs cannot evade the range check.
+priv fn d11gpu_validate(surface: Gpu9, frame: D11State) -> Gpu9Clear fails { Gpu9Error } {
+    if !gpu9_valid_size(surface) || surface.width != frame.width || surface.height != frame.height {
+        fail Gpu9Error { step: "D3D11 render target dimensions changed" }
+    }
+    d11_validate_frame(frame)?
+}
+
+// Both host backends consume the same checked, packed stream.
+priv fn d11_validate_frame(frame: D11State) -> Gpu9Clear fails { Gpu9Error } {
+    let clear = d11gpu_clear(frame.clear)?
+    let bytes = frame.vertices.len()
+    if frame.stride != D11GPU_STRIDE && frame.stride != D11GPU_UV_STRIDE {
+        fail Gpu9Error { step: "Invalid D3D11 vertex stride" }
+    }
+    if bytes > D11GPU_VERTICES * frame.stride || bytes > GPU9_LIMIT_BYTES || bytes % (3 * frame.stride) != 0 {
+        fail Gpu9Error { step: "Invalid D3D11 vertex buffer length" }
+    }
+    if frame.batches.len() > D11GPU_BATCHES { fail Gpu9Error { step: "Too many D3D11 batches" } }
+    let count = bytes / frame.stride
+    let next: u64 = 0
+    let sampled = false
+    for batch in frame.batches {
+        if batch.first != next || batch.count == 0 || batch.count % 3 != 0 || batch.count > count - next {
+            fail Gpu9Error { step: "Invalid D3D11 triangle batch" }
+        }
+        if batch.msl.is_empty() || batch.msl.len() > D11GPU_SOURCE || batch.msl.contains("\0") {
+            fail Gpu9Error { step: "Invalid D3D11 shader source" }
+        }
+        if batch.sample > 2 { fail Gpu9Error { step: "Unsupported D3D11 sampler state" } }
+        if batch.sample != 0 { sampled = true }
+        next += batch.count
+    }
+    if next != count { fail Gpu9Error { step: "Incomplete D3D11 vertex coverage" } }
+    d11gpu_validate_texture(frame, sampled)?
+    let offset: u64 = 0
+    while offset < bytes {
+        let pair = std.bytes.load_u64_le(frame.vertices, offset)
+        if (pair & 0x7fffffff) > 0x47800000 || ((pair >> 32) & 0x7fffffff) > 0x47800000 {
+            fail Gpu9Error { step: "Invalid D3D11 vertex data" }
+        }
+        offset += 8
+    }
+    clear
+}
+
+priv fn d11gpu_compile(device: Gpu9Handle, msl: str) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let source = provide { std.mem.Arena } {
+        let chars = std.ffi.CStr.from_str(msl) catch {
+            std.Malformed { .. } => fail Gpu9Error { step: "Invalid translated Metal text" }
+        }
+        gpu9_string(chars)?
+    }
+    let error = [0u64]
+    let result = GpuKit.library(device, source, .None, mut error)
+    let library = gpu9_checked(result, error[0], "D3D11 Metal shader compilation")?
+    defer GpuKit.release(library)
+    let vs = gpu9_require(GpuKit.function(library, gpu9_string(c"d11_vertex")?), "Missing d11_vertex")?
+    defer GpuKit.release(vs)
+    let ps = gpu9_require(GpuKit.function(library, gpu9_string(c"d11_fragment")?), "Missing d11_fragment")?
+    defer GpuKit.release(ps)
+    let desc = gpu9_new(c"MTLRenderPipelineDescriptor")?
+    defer GpuKit.release(desc)
+    GpuKit.set_vs(desc, vs)
+    GpuKit.set_ps(desc, ps)
+    GpuKit.format(gpu9_color0(desc)?, GPU9_BGRA8_UNORM)
+    error[0] = 0
+    let pipeline = GpuKit.pipeline(device, desc, mut error)
+    gpu9_checked(pipeline, error[0], "D3D11 Metal pipeline")?
+}
+
+// A pipeline belongs to one MTLDevice. Compare the actual linked source
+// so both stages and their inter-stage contract participate in cache hits.
+priv fn d11gpu_program(mut gpu: D11Gpu, batch: D11Batch, stride: u64) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let sampled = batch.sample != 0
+    for program in gpu.programs {
+        if program.source != batch.msl { continue }
+        if program.stride != stride || program.sampled != sampled {
+            fail Gpu9Error { step: "D3D11 bindings disagree with cached shader layout" }
+        }
+        return program.pipeline
+    }
+    // Never let a mismatched frame reuse a previous draw's texture binding
+    // or index 40-byte vertices in a stream of packed 32-byte records.
+    if !d11_layout_matches(batch.msl, stride, sampled) {
+        fail Gpu9Error { step: "D3D11 bindings disagree with linked shader layout" }
+    }
+    if gpu.programs.len() >= D11GPU_PROGRAMS {
+        fail Gpu9Error { step: "D3D11 pipeline limit reached" }
+    }
+    let device = gpu9_require(GpuKit.device(gpu.surface.queue), "D3D11 Metal device")?
+    let pipeline = d11gpu_compile(device, batch.msl)?
+    gpu.programs.push(D11Program { source: batch.msl.clone(), stride, sampled, pipeline })
+    pipeline
+}
+
+priv fn d11gpu_render(mut gpu: D11Gpu, frame: D11State, readback: bool) needs { GpuKit } fails { Gpu9Error } {
+    let start = std.perf.now_ns()
+    let clear = d11gpu_validate(gpu.surface, frame)?
+    let pool = GpuKit.push_pool()
+    defer GpuKit.pop_pool(pool)
+    let bindings = d11gpu_bindings(mut gpu, frame)?
+
+    let slot = gpu.surface.frames % 3
+    let before_fence = std.perf.now_ns()
+    gpu9_retire(mut gpu.surface, slot)?
+    let after_fence = std.perf.now_ns()
+    let stream = gpu.surface.streams[slot]
+    if !bindings.is_empty() {
+        let .Some(dest) = GpuKit.contents(stream) else { fail Gpu9Error { step: "D3D11 upload mapping" } }
+        let _ = GpuKit.copy(dest, frame.vertices, frame.vertices.len())
+    }
+    GpuKit.clear(gpu.surface.color, clear)
+    let cmd = gpu9_require(GpuKit.command_buffer(gpu.surface.queue), "D3D11 command buffer")?
+    let encoder = gpu9_require(GpuKit.render(cmd, gpu.surface.pass), "D3D11 render encoder")?
+    if !bindings.is_empty() {
+        GpuKit.winding(encoder, D11GPU_CLOCKWISE)
+        GpuKit.cull(encoder, D11GPU_CULL_BACK)
+        GpuKit.set_vertices(encoder, stream, 0, 0)
+        for i in 0..bindings.len() {
+            let batch = frame.batches[i]
+            GpuKit.set_pipeline(encoder, bindings[i].pipeline)
+            if bindings[i].source is .Some(source) {
+                GpuKit.bind_texture(encoder, source.texture, 0)
+                GpuKit.bind_sampler(encoder, source.sampler, 0)
+            }
+            GpuKit.draw(encoder, GPU9_TRIANGLES, batch.first, batch.count)
+        }
+    }
+    GpuKit.end_encoding(encoder)
+    let staged = readback && gpu9_stage(mut gpu.surface, cmd)
+    gpu.surface.staged = staged
+    gpu.surface.pending[slot] = .Some(GpuKit.retain(cmd))
+    let encoded = std.perf.now_ns()
+    GpuKit.commit(cmd)
+    gpu.surface.encode_ns += before_fence - start + (encoded - after_fence)
+    gpu.surface.submit_ns += std.perf.now_ns() - encoded
+    gpu.surface.frames += 1
+}
+
+priv fn d11gpu_commit(mut gpu: D11Gpu, frame: D11State, readback: bool) -> bool needs { GpuKit } {
+    let initial = gpu.programs.len()
+    d11gpu_render(mut gpu, frame, readback) catch {
+        Gpu9Error { step } => {
+            // A bad second shader must not fill the cache or submit half a frame.
+            while gpu.programs.len() > initial {
+                let program = gpu.programs.pop() catch { std.NotFound { .. } => break }
+                GpuKit.release(program.pipeline)
+            }
+            gpu.surface.last_error = step.clone()
+            return false
+        }
+    }
+    gpu.surface.last_error = ""
+    true
+}
+
+/// Queue one frame for direct display on the same Metal queue.
+pub fn d11gpu_submit(mut gpu: D11Gpu, frame: D11State) -> bool needs { GpuKit } {
+    d11gpu_commit(mut gpu, frame, false)
+}
+
+/// Render and wait for one top-down BGRA8 image, preserving guest alpha.
+/// No destination bytes change on a rejected submission or failed command.
+pub fn d11gpu_draw(mut gpu: D11Gpu, frame: D11State, mut bgra: [u8]) -> bool needs { GpuKit } {
+    if !gpu9_valid_size(gpu.surface) || bgra.len() != gpu.surface.width * gpu.surface.height * 4 {
+        gpu.surface.last_error = "D3D11 readback size mismatch"
+        return false
+    }
+    if !d11gpu_commit(mut gpu, frame, true) { return false }
+    gpu9_readback(mut gpu.surface, mut bgra)
+}

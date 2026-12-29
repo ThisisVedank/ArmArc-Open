@@ -1,0 +1,60 @@
+namespace library
+
+// SPDX-License-Identifier: GPL-3.0-only
+// Display data adapted on 2026-12-29 from MacNative contributors' compat/games.json
+// at b99df0d4e8c255215c0d6ed71db9e539a653aca9. See docs/community.md.
+// Keep the small reviewed projection in the executable. No network, executable
+// options or per-game runtime behavior derive from these community reports.
+priv struct CommunityRow {
+    store: str
+    id: str
+    status: str
+    graphics: str
+    engine: str = ""
+    indirect: bool = false
+}
+
+priv fn community_rows() -> Vec<CommunityRow> {
+    [
+        CommunityRow { store: "steam", id: "550", status: "works", graphics: "wined3d" },
+        CommunityRow { store: "steam", id: "288470", status: "works", graphics: "dxvk", engine: "ws-winecx24.0.7" },
+        CommunityRow { store: "gog", id: "1207658924", status: "unknown", graphics: "wined3d" },
+        CommunityRow { store: "gog", id: "1458058109", status: "works", graphics: "dxvk" },
+        CommunityRow { store: "gog", id: "2038522517", status: "works", graphics: "dxvk", indirect: true }
+    ]
+}
+
+priv fn community_label(row: CommunityRow) -> str {
+    if row.indirect { return "MacNative · Related edition only" }
+    if row.status == "unknown" { return "MacNative · Gameplay unverified" }
+    if row.status == "broken" { return "MacNative · Reported broken" }
+    let status = match row.status {
+        "works" => "Works"
+        "playable" => "Playable"
+        _ => return ""
+    }
+    let graphics = match row.graphics {
+        "wined3d" => "WineD3D"
+        "dxvk" => "DXVK"
+        "dxmt" => "DXMT"
+        "d3dmetal" => "D3DMetal"
+        _ => return "MacNative · $status"
+    }
+    let engine = match row.engine {
+        "" => ""
+        "ws-winecx24.0.7" => " + WineCX 24.0.7"
+        _ => return "MacNative · $status"
+    }
+    "MacNative · $status · $graphics$engine"
+}
+
+priv fn community_store_hint(store: str, id: str) -> str {
+    for row in community_rows() {
+        if row.store == store && row.id == id { return community_label(row) }
+    }
+    ""
+}
+
+priv fn community_hint(id: str) -> str {
+    community_store_hint("steam", id)
+}

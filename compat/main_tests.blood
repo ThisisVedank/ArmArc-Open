@@ -1,0 +1,237 @@
+namespace compat
+
+test "Wine checks the entire executable including bytes beyond the header" {
+    provide { std.sys.Host } {
+        let file = "../winfixtures/hello.exe"
+        let bytes = std.sys.Fs.read_regular_bounded(file, 1048576)?
+        let expected = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        assert game_matches(file, expected)?
+        let last = bytes.len() - 1
+        bytes.set(last, bytes.byte(last) ^ 1)
+        assert !game_matches(file, std.enc.hex_32(std.crypto.sha256(bytes.view_of())))?
+        assert !game_matches(file, "")?
+    }
+}
+
+test "real console fixture passes PE header inspection" {
+    provide { std.sys.Host } {
+        assert inspect_game("../winfixtures/hello.exe")? == .Some("x64")
+        assert inspect_game("../winfixtures/hello.s")? == .None
+    }
+}
+
+test "header preflight rejects malformed images, DLLs and unsupported machines" {
+    let data: Vec<u8> = Vec.filled(94, 0)
+    data.put_u32_le(0, 0x4550)
+    data.put_u16_le(4, 0x14c)
+    data.put_u16_le(6, 3)
+    data.put_u16_le(20, 224)
+    data.put_u16_le(22, 2)
+    data.put_u16_le(24, 0x10b)
+    data.put_u16_le(92, 2)
+    assert executable_kind(data, 1024, 128) == .Some("x86")
+    assert executable_kind(data[0..93], 1024, 128).is_none()
+    assert executable_kind(data, 256, 128).is_none()
+    data.put_u16_le(22, 0x2002)
+    assert executable_kind(data, 1024, 128).is_none()
+    data.put_u16_le(22, 2)
+    data.put_u16_le(24, 0x20b)
+    assert executable_kind(data, 1024, 128).is_none()
+    data.put_u16_le(4, 0xaa64)
+    assert executable_kind(data, 1024, 128).is_none()
+    data.put_u16_le(4, 0x8664)
+    assert executable_kind(data, 1024, 128) == .Some("x64")
+    data.put_u16_le(92, 1)
+    assert executable_kind(data, 1024, 128).is_none()
+}
+
+test "paths and arguments remain literal and external Wine settings are isolated" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WINEPREFIX", "/user/default")
+        std.sys.Env.Test.set("SECRET", "unset")
+        std.sys.Env.Test.set("LANG", "en_US.UTF-8")
+        let file = r#"/Games/A & B/$(echo "test") Ω.exe"#
+        let p = prefix_for("/Private Root", file)
+        let cmd = invocation("/Wine Directory/wine", file, ["a b", "--", "", "x;y"], p)
+        assert cmd.program == "/Wine Directory/wine"
+        assert cmd.cwd == "/Games/A & B"
+        assert cmd.args == [file, "a b", "--", "", "x;y"]
+        assert cmd.stdout == .Inherit && cmd.stderr == .Inherit
+        let vars: Vec<str> = cmd.env ?? []
+        assert vars.contains("HOME=${p.home}")
+        assert vars.contains("WINEPREFIX=${p.wine}")
+        assert vars.contains("LANG=en_US.UTF-8")
+        assert !vars.contains("WINEPREFIX=/user/default")
+        assert !vars.contains("SECRET=unset")
+    }
+}
+
+test "a prefix belongs to one canonical installation path" {
+    let first = prefix_for("/games", "/One/Game.exe")
+    let same = prefix_for("/games", "/One/Game.exe")
+    let other = prefix_for("/games", "/Two/Game.exe")
+    assert same.slot == first.slot && same.marker == first.marker
+    assert first.slot != other.slot && first.wine != other.wine
+    assert first.lock != other.lock && first.home != other.home
+    assert first.slot.starts_with("/games/") && !first.slot.contains("One")
+}
+
+test "roots must be absolute and cannot be filesystem root or contain newlines" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/test")
+        assert prefix_root() == .Some("/Users/test/Library/Application Support/ArmArc/Prefixes")
+        for bad in ["", "relative", "/", "/dir/..", "/a\nnew"] {
+            std.sys.Env.Test.set("ARMARC_PREFIX_ROOT", bad)
+            assert prefix_root().is_none()
+        }
+        std.sys.Env.Test.set("ARMARC_PREFIX_ROOT", "/test/root/")
+        assert prefix_root() == .Some("/test/root")
+        std.sys.Env.Test.set("ARMARC_PREFIX_ROOT", "/tmp/isolated/")
+        assert prefix_root() == .Some("/private/tmp/isolated")
+        std.sys.Env.Test.set("ARMARC_PREFIX_ROOT", "/var/tmp/isolated")
+        assert prefix_root() == .Some("/private/var/tmp/isolated")
+    }
+}
+
+test "preflight does not create or adopt unrelated prefixes" {
+    provide { std.sys.MemFs } {
+        let p = prefix_for("/games", "/One/Game.exe")
+        assert prefix_status(p)? == "new"
+        assert !std.sys.Fs.exists(p.root)?
+        std.sys.Fs.create_dir_mode(p.root, 0o700)?
+        std.sys.Fs.create_dir_mode(p.slot, 0o700)?
+        assert prefix_status(p)? == "unsafe"
+        assert !initialize_slot(p)?
+        assert !std.sys.Fs.exists(p.marker)?
+    }
+}
+
+test "fresh prefixes reopen only while their marker and directories are intact" {
+    provide { std.sys.MemFs } {
+        let p = prefix_for("/games", "/One/Game.exe")
+        std.sys.Fs.create_dir_mode(p.root, 0o700)?
+        assert initialize_slot(p)?
+        assert prefix_status(p)? == "ready"
+        std.sys.Fs.write_atomic(std.path.join(p.wine, "save"), "keep")?
+        assert initialize_slot(p)?
+        assert std.sys.Fs.read_text(std.path.join(p.wine, "save"))? == "keep"
+        std.sys.Fs.write_atomic(p.marker, "another application")?
+        assert !initialize_slot(p)?
+        assert prefix_status(p)? == "unsafe"
+    }
+}
+
+test "the prefix refuses linked roots, linked wine directories and linked markers" {
+    provide { std.sys.MemFs } {
+        let p = prefix_for("/profiles", "/Game.exe")
+        std.sys.Fs.create_dir_mode("/managed", 0o700)?
+        std.sys.Fs.symlink("/managed", p.root)?
+        assert prefix_status(p)? == "unsafe"
+        let nested = prefix_for("/profiles/nested/wine", "/Game.exe")
+        assert prefix_status(nested)? == "unsafe"
+        assert !prepare_prefix(nested)?
+        assert !std.sys.Fs.exists("/managed/nested")?
+        std.sys.Fs.remove(p.root)?
+        std.sys.Fs.create_dir_mode(p.root, 0o700)?
+        assert initialize_slot(p)?
+        std.sys.Fs.remove(p.wine)?
+        std.sys.Fs.symlink("/managed", p.wine)?
+        assert prefix_status(p)? == "unsafe"
+        std.sys.Fs.remove(p.wine)?
+        std.sys.Fs.create_dir_mode(p.wine, 0o700)?
+        std.sys.Fs.write_atomic("/managed/marker", p.identity)?
+        std.sys.Fs.remove(p.marker)?
+        std.sys.Fs.symlink("/managed/marker", p.marker)?
+        assert prefix_status(p)? == "unsafe"
+    }
+}
+
+priv layer NoLaunch: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        assert false
+        std.sys.Output { status: .Code(1), stdout: "", stderr: cmd.program.clone() }
+    }
+    ..
+}
+
+test "missing engine and bad input never run a process or create a prefix" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("../winfixtures/hello.exe")?
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test, NoLaunch } {
+            std.sys.Env.Test.set("ARMARC_WINE", "/missing/wine")
+            std.sys.Env.Test.set("ARMARC_PREFIX_ROOT", "/profiles")
+            std.sys.Fs.write_atomic("/Game.exe", file)?
+            std.sys.Fs.write_atomic("/Broken.exe", "MZ")?
+            assert cli(["status", "/Game.exe"])? == 4
+            let report = std.sys.Stdio.Capture.stdout_text()?
+            assert report.contains("engine_state=missing\n")
+            assert report.contains("prefix_state=new\n")
+            assert cli(["run", "/Game.exe"])? == 4
+            assert cli(["run", "/Broken.exe"])? == 3
+            assert cli(["status", "/Game.exe", "-arg"])? == 2
+            assert cli(["run"])? == 2
+            assert !std.sys.Fs.exists("/profiles")?
+        }
+    }
+}
+
+// Exercise a complete launch without starting wine or writing a real profile.
+priv layer FixtureMode: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let info = std.sys.Fs.lstat(path)?
+        if path == "/Wine Devel/wine" { info.mode = 0o700 }
+        if path == "/Shared/Profiles" { info.mode = 0o777 }
+        info
+    }
+    ..
+}
+
+priv layer FixtureWine: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        let file = "/Library/Space & Unicode Ω.exe"
+        let expected = prefix_for("/Private", file)
+        assert cmd.program == "/Wine Devel/wine"
+        assert cmd.cwd == "/Library"
+        assert cmd.args == [file, "--fixture", "literal;value", ""]
+        let env: Vec<str> = cmd.env ?? []
+        assert env.contains("WINEPREFIX=${expected.wine}")
+        assert env.contains("HOME=${expected.home}")
+        assert env.contains("WINEDLLOVERRIDES=winemenubuilder.exe=d")
+        std.sys.Output { status: .Code(47), stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "successful preflight stays read-only and run returns the actual guest code" {
+    provide { std.sys.Host } {
+        let original = std.sys.Fs.read("../winfixtures/hello.exe")?
+        provide { std.sys.MemFs, FixtureMode, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+            let file = "/Library/Space & Unicode Ω.exe"
+            std.sys.Env.Test.set("ARMARC_WINE", "/Wine Devel/wine")
+            std.sys.Env.Test.set("ARMARC_PREFIX_ROOT", "/Private")
+            std.sys.Fs.make_dir_all("/Wine Devel")?
+            std.sys.Fs.write_atomic("/Wine Devel/wine", "fixture")?
+            std.sys.Fs.make_dir_all("/Library")?
+            std.sys.Fs.write_atomic(file, original)?
+            provide { NoLaunch } {
+                assert cli(["status"])? == 0
+                assert cli(["status", file.clone()])? == 0
+                assert !std.sys.Fs.exists("/Private")?
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("prefix_state=new\n")
+            }
+            provide { FixtureWine } {
+                assert cli(["run", file.clone(), "--fixture", "literal;value", ""])? == 47
+            }
+            assert prefix_status(prefix_for("/Private", file))? == "ready"
+            provide { NoLaunch } {
+                std.sys.Env.Test.set("ARMARC_PREFIX_ROOT", "/Shared/Profiles")
+                std.sys.Fs.make_dir_all("/Shared/Profiles")?
+                assert cli(["status", file.clone()])? == 5
+                assert cli(["run", file.clone()])? == 5
+                assert !std.sys.Fs.exists(prefix_for("/Shared/Profiles", file).slot)?
+                std.sys.Env.Test.set("ARMARC_WINE", "Wine Devel/wine")
+                assert cli(["status"])? == 4
+            }
+        }
+    }
+}

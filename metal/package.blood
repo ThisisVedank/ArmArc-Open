@@ -1,0 +1,31 @@
+Package {
+    name: "metal"
+    version: "0.1.0"
+    entry: "metal.main"
+    caps: [.Stdio]
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice"
+            "objc_autoreleasePoolPush"
+            "objc_autoreleasePoolPop"
+            "objc_release"
+            "name"
+            "UTF8String"
+            "newCommandQueue"
+            "newBufferWithBytes:length:options:"
+            "newBufferWithLength:options:"
+            "contents"
+            "commandBuffer"
+            "blitCommandEncoder"
+            "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"
+            "endEncoding"
+            "commit"
+            "waitUntilCompleted"
+            "status"
+            "GPUStartTime"
+            "GPUEndTime"
+            "memcmp"
+        ]
+        macos: Link { frameworks: ["Metal", "Foundation"], libs: ["objc"] }
+    }
+}

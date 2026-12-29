@@ -1,0 +1,69 @@
+namespace engine
+
+// PACKSSDW and PACKSSWB narrow each operand with signed saturation.
+// When both sources are the same register, duplicate the narrowed half
+// before SQXTN2 could read a register already changed by SQXTN.
+priv fn simd_pack_signed(mut s: str, dwords: bool, a: u64, b: u64) {
+    let wide = if dwords { "4s" } else { "8h" }
+    let half = if dwords { "4h" } else { "8b" }
+    let full = if dwords { "8h" } else { "16b" }
+    s.push("    sqxtn v$a.$half, v$a.$wide\n")
+    if a == b { s.push("    dup v$a.2d, v$a.d[0]\n") }
+    else { s.push("    sqxtn2 v$a.$full, v$b.$wide\n") }
+}
+
+priv fn simd_shift_signed(mut s: str, op: XIns, a: u64, b: u64) {
+    if op.src.tag == 2 {
+        let amount = std.num.min(op.src.value, 31)
+        if amount != 0 { s.push("    sshr v$a.4s, v$a.4s, #$amount\n") }
+        return
+    }
+    // SSE2 takes one unsigned count from the entire low 64 bits. SSHL
+    // reads a signed byte per lane. Clamp before narrowing or negating,
+    // so even a count of 256 shifts every dword to its sign bit.
+    s.push("    umov x0, v$b.d[0]\n    mov x1, #31\n    cmp x0, x1\n")
+    s.push("    csel x0, x0, x1, lo\n    neg w0, w0\n    dup v2.4s, w0\n")
+    s.push("    sshl v$a.4s, v$a.4s, v2.4s\n")
+}
+
+priv fn simd_shuffle_words(mut s: str, op: XIns, a: u64, b: u64) {
+    let ctrl = op.aux.value
+    let base: u64 = if op.kind == "pshufhw" { 4 } else { 0 }
+    // Both halves come from the source, including the untouched half.
+    if a != b { s.push("    mov v$a.16b, v$b.16b\n") }
+    if ctrl == 0xe4 { return }
+    if (ctrl & 3) * 0x55 == ctrl {
+        s.push("    dup v2.4h, v$b.h[${base + (ctrl & 3)}]\n    mov v$a.d[${base / 4}], v2.d[0]\n")
+        return
+    }
+    // Reverse 4 words, swap 2 dwords, or swap the words in each dword.
+    if ctrl == 0x1b || ctrl == 0x4e || ctrl == 0xb1 {
+        let inst = if ctrl == 0xb1 { "rev32" } else { "rev64" }
+        let r = if ctrl == 0x4e { "4s" } else { "8h" }
+        s.push("    $inst v2.$r, v$b.$r\n    mov v$a.d[${base / 4}], v2.d[${base / 4}]\n")
+        return
+    }
+    // In-place copies can run in one direction when every moved word
+    // shifts the same way. A mixed permutation needs the old source.
+    let input = b
+    let reverse = false
+    if a == b {
+        let forward = false
+        for i in 0..4 {
+            let index = (ctrl >> (i * 2)) & 3
+            if index < i { reverse = true }
+            if index > i { forward = true }
+        }
+        if forward && reverse {
+            input = 2
+            s.push("    mov v2.16b, v$b.16b\n")
+        }
+    }
+    for i in 0..4 {
+        let lane = if reverse { 3 - i } else { i }
+        let select = (ctrl >> (lane * 2)) & 3
+        if select != lane {
+            s.push("    mov v$a.h[${base + lane}], v$input.h[${base + select}]\n")
+        }
+    }
+}

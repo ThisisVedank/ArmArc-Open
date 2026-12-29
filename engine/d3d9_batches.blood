@@ -1,0 +1,94 @@
+namespace engine
+
+priv fn d9_clear_batches(mut s: D3DState) {
+    s.vertices.clear()
+    if !s.batches.is_empty() { s.batches.clear() }
+    if !s.textures.is_empty() {
+        s.textures.clear()
+        for i in 0..s.texture.slots.len() { s.texture.slots[i].saved = false }
+    }
+}
+
+priv fn d9_blend(stage: D9Stage) -> Option<u64> {
+    if stage.blending == 0 || (stage.src == 2 && stage.dest == 1) { return .Some(0) }
+    if stage.src == 5 && stage.dest == 6 { return .Some(1) }
+    if stage.src == 2 && stage.dest == 6 { return .Some(2) }
+    if stage.src == 5 && stage.dest == 2 { return .Some(3) }
+    if stage.src == 2 && stage.dest == 2 { return .Some(4) }
+    .None
+}
+
+// Canonical shader operations are 2 texture, 3 diffuse and 4 their product.
+// SELECTARG1 and SELECTARG2 must honor the guest-selected operand order.
+priv fn d9_operation(op: u64, first: u64, second: u64) -> Option<u64> {
+    if op == 2 || op == 3 {
+        let arg = if op == 2 { first } else { second }
+        if arg == 2 { return .Some(2) }
+        return .Some(3)
+    }
+    if op == 4 && ((first == 2) != (second == 2)) { return .Some(4) }
+    .None
+}
+
+priv fn d9_plan_batch(s: D3DState) -> Result<D9Batch, str> {
+    let stage = s.texture.stage
+    let .Some(blend) = d9_blend(stage) else { return .Err("Unsupported D3D9 blend factor pair") }
+    let first = s.vertices.len()
+    if s.texture.bound == 0 || stage.color_op == 1 { return .Ok(D9Batch { first, blend }) }
+    let .Some(color_op) = d9_operation(stage.color_op, stage.color_arg1, stage.color_arg2) else {
+        return .Err("Unsupported D3D9 texture color operation")
+    }
+    let .Some(alpha_op) = d9_operation(stage.alpha_op, stage.alpha_arg1, stage.alpha_arg2) else {
+        return .Err("Unsupported D3D9 texture alpha operation")
+    }
+    if color_op == 3 && alpha_op == 3 { return .Ok(D9Batch { first, blend }) }
+    if s.fvf != 0x144 { return .Err("D3D9 texture sampling requires a TEX1 coordinate pair") }
+    let t = s.texture.slots[s.texture.bound - D9_TEXTURE_ID]
+    if !t.populated || s.texture.locked == s.texture.bound {
+        return .Err("D3D9 cannot sample an uninitialized or locked texture")
+    }
+    .Ok(D9Batch {
+        first, blend, textured: true, texture: if t.saved { t.offset } else { s.textures.len() },
+        width: t.width, height: t.height, color_op, alpha_op,
+        address_u: stage.address_u, address_v: stage.address_v,
+        min_filter: stage.min_filter, mag_filter: stage.mag_filter
+    })
+}
+
+priv fn d9_matching_batch(a: D9Batch, b: D9Batch) -> bool {
+    a.textured == b.textured && a.blend == b.blend && a.texture == b.texture &&
+    a.width == b.width && a.height == b.height && a.address_u == b.address_u &&
+    a.address_v == b.address_v && a.min_filter == b.min_filter && a.mag_filter == b.mag_filter &&
+    a.color_op == b.color_op && a.alpha_op == b.alpha_op
+}
+
+// The first textured or blended draw converts preceding opaque geometry
+// into one batch. Vertex bytes stay in place. Capture a texture on first
+// use after each UnlockRect and reuse the exact snapshot until the next edit.
+priv fn d9_record_batch(mut s: D3DState, move batch: D9Batch) -> bool {
+    let n = s.batches.len()
+    if n == 0 && !batch.textured && batch.blend == 0 { return true }
+    if n != 0 && d9_matching_batch(s.batches[n - 1], batch) {
+        s.batches[n - 1].count += batch.count
+        return true
+    }
+    if n >= D9_MAX_BATCHES { return false }
+    if batch.textured && batch.texture == s.textures.len() {
+        let size = batch.width * batch.height * 4
+        if size > D9_TEXTURE_BYTES - batch.texture { return false }
+        let index = s.texture.bound - D9_TEXTURE_ID
+        s.textures.resize_u8(batch.texture + size, 0)
+        s.textures.copy_from_slice(batch.texture, s.texture.slots[index].pixels, 0, size)
+        if s.texture.slots[index].format == 22 {
+            // The unused high byte of X8R8G8B8 samples as full opacity.
+            for i in 0..size / 4 { s.textures[batch.texture + 4 * i + 3] = 255 }
+        }
+        s.texture.slots[index].saved = true
+        s.texture.slots[index].offset = batch.texture
+    }
+    if n == 0 && batch.first != 0 {
+        s.batches.push(D9Batch { count: batch.first / D9_VERTEX_BYTES })
+    }
+    s.batches.push(move batch)
+    true
+}

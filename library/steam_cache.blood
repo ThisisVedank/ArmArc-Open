@@ -1,0 +1,136 @@
+namespace library
+
+// Steam's binary appinfo format 0x29 uses a shared table of key names.
+// Read just the top-level common object of a matching library entry.
+priv fn cache_number(b: [u8], offset: u64) -> u64 {
+    std.bytes.load_u32_le(b, offset).to_u64()
+}
+
+priv fn cache_string(b: [u8], mut cursor: u64, limit: u64) -> Option<str> {
+    let start = cursor
+    while cursor < b.len() && cursor - start <= limit {
+        if b[cursor] == 0 {
+            let value = std.text.from_utf8_lossy(b[start..cursor])
+            cursor += 1
+            return .Some(move value)
+        }
+        cursor += 1
+    }
+    .None
+}
+
+priv fn cache_game(data: [u8], keys: [str], id: str) -> Option<SteamGame> {
+    let pos: u64 = 0
+    let depth: u64 = 0
+    let common = false
+    let name = ""
+    let kind = ""
+    let platforms = ""
+    while pos < data.len() {
+        let tag = data[pos]
+        pos += 1
+        if tag == 8 {
+            if depth < 2 || (depth == 2 && common) { break }
+            depth -= 1
+            continue
+        }
+        if pos + 4 > data.len() { return .None }
+        let key = cache_number(data, pos)
+        pos += 4
+        if key >= keys.len() { return .None }
+        if tag == 0 {
+            if depth == 0 && keys[key] != "appinfo" { return .None }
+            if depth == 1 { common = keys[key] == "common" }
+            depth += 1
+        } else if tag == 1 {
+            let .Some(s) = cache_string(data, mut pos, 8192) else { return .None }
+            if common && depth == 2 {
+                if keys[key] == "name" { name = move s }
+                else if keys[key] == "type" { kind = std.text.ascii_lower_str(s) }
+                else if keys[key] == "oslist" { platforms = move s }
+                if !name.is_empty() && !kind.is_empty() && !platforms.is_empty() { break }
+            }
+        } else if tag == 2 || tag == 3 || tag == 6 { pos += 4 }
+        else if tag == 7 || tag == 10 { pos += 8 }
+        else { return .None }
+    }
+    if (kind != "game" && kind != "demo") || !steam_title(name) { return .None }
+    .Some(SteamGame { id: id.clone(), build: "0", title: move name, platforms: move platforms })
+}
+
+priv fn cached_titles(data: [u8], wanted: Set<str>) -> Vec<SteamGame> {
+    if data.len() < 24 || cache_number(data, 0) != 0x07564429 || cache_number(data, 12) != 0 { return [] }
+    let table = cache_number(data, 8)
+    if table < 20 || table + 4 > data.len() { return [] }
+    let n = cache_number(data, table)
+    if n > 200000 { return [] }
+    let cursor = table + 4
+    let keys: Vec<str> = []
+    for _ in 0..n {
+        let .Some(key) = cache_string(data, mut cursor, 1024) else { return [] }
+        keys.push(move key)
+    }
+    let games: Vec<SteamGame> = []
+    let pos: u64 = 16
+    while pos + 8 <= table && games.len() < STEAM_ROWS {
+        let app = cache_number(data, pos)
+        let next = pos + 8 + cache_number(data, pos + 4)
+        if app == 0 { break }
+        if next < pos + 68 || next > table { return [] }
+        let id = "$app"
+        if wanted.contains(id) {
+            if cache_game(data[pos+68..next], keys, id) is .Some(game) { games.push(move game) }
+        }
+        pos = next
+    }
+    move games
+}
+
+// Only filenames from the local library index are needed. Do not merge
+// multiple people's histories, read their account settings or use login data.
+priv fn steam_cached(root: str) -> Vec<SteamGame> needs { std.sys.Fs } {
+    let .Ok(accounts) = try std.sys.Fs.list("$root/userdata") else { return [] }
+    let path = ""
+    for user in accounts {
+        if user.kind != .Dir || !steam_id(user.name) { continue }
+        let folder = "$root/userdata/${user.name}/config/librarycache"
+        if (try std.sys.Fs.lstat(folder)) is .Ok(dir) && dir.kind == .Dir {
+            if !path.is_empty() { return [] }
+            path = move folder
+        }
+    }
+    if path.is_empty() { return [] }
+    let .Ok(files) = try std.sys.Fs.list(path) else { return [] }
+    let ids: Set<str> = Set.new()
+    for file in files {
+        if file.kind != .File || !file.name.ends_with(".json") { continue }
+        let id = file.name[0..file.name.len()-5].clone()
+        if steam_id(id) { let _ = ids.insert(id.clone()) }
+    }
+    if ids.is_empty() { return [] }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$root/appcache/appinfo.vdf", 134217728) else { return [] }
+    cached_titles(bytes.view_of(), ids)
+}
+
+@derive(std.Json)
+priv struct SteamExportGame { appid: u64, name: str }
+@derive(std.Json)
+priv struct SteamExportData { games: Vec<SteamExportGame>, game_count: u64 }
+@derive(std.Json)
+priv struct SteamExport { response: SteamExportData }
+
+priv fn owned_catalog(text: str) -> Result<str, str> {
+    let .Ok(data) = try std.json.decode<SteamExport>(text) else {
+        return .Err("Choose a Steam GetOwnedGames JSON export with game names.")
+    }
+    if data.response.games.len() != data.response.game_count || data.response.game_count > STEAM_ROWS {
+        return .Err("The game count differs from the list or exceeds 3,000.")
+    }
+    let catalog = "ARMARC-STEAM-1\n"
+    for row in data.response.games {
+        if !steam_title(row.name) { return .Err("Invalid game name in Steam export.") }
+        catalog.push("${row.appid}\t0\t${row.name}\n")
+    }
+    if steam_catalog(catalog) is .Err(reason) { return .Err(reason.clone()) }
+    .Ok(move catalog)
+}

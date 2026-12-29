@@ -1,0 +1,431 @@
+namespace engine
+
+priv const D9_LOCK_HEAP: u64 = D9_B + 0x21000
+priv const D9_TEX_PTR: u64 = 0x1400
+priv const D9_TEX_LOCK: u64 = 0x1420
+priv const D9_TEX_RECT: u64 = 0x1440
+priv const D9_TEX_VALUE: u64 = 0x1460
+
+priv fn d9_tex_heap(mut t: D9Rig) -> bool {
+    t.bytes.resize_u8(0x24000, 0)
+    t.perms.push(0)
+    t.perms.push(3)
+    t.perms.push(3)
+    t.perms.push(0)
+    d3d_texture_heap(mut t.state, t.bytes, t.perms, D9_LOCK_HEAP, 8192).is_ok()
+}
+
+priv fn d9_tex_args(mut t: D9Rig, width: u64, height: u64, format: u64, dynamic: bool) {
+    t.regs[2] = width
+    t.regs[8] = height
+    t.regs[9] = 1
+    t.bytes.put_u64_le(D9_SP + 40, if dynamic { 0x200 } else { 0 })
+    t.bytes.put_u64_le(D9_SP + 48, format)
+    t.bytes.put_u64_le(D9_SP + 56, if dynamic { 0 } else { 1 })
+    t.bytes.put_u64_le(D9_SP + 64, D9_B + D9_TEX_PTR)
+    t.bytes.put_u64_le(D9_SP + 72, 0)
+}
+
+priv fn d9_create_tex(mut t: D9Rig, width: u64, height: u64, format: u64, dynamic: bool) -> u64 {
+    d9_tex_args(mut t, width, height, format, dynamic)
+    if d9_method(mut t, true, 23).is_err() { return 0 }
+    std.bytes.load_u64_le(t.bytes, D9_TEX_PTR)
+}
+
+priv fn d9_tex_call(mut t: D9Rig, obj: u64, slot: u64) -> Result<u64, str> {
+    let table = std.bytes.load_u64_le(t.bytes, obj - D9_B)
+    let token = std.bytes.load_u64_le(t.bytes, table - D9_B + slot * 8)
+    t.regs[1] = obj
+    d9_send(mut t, token)
+}
+
+priv fn d9_tex_lock(mut t: D9Rig, obj: u64, rect: u64, flags: u64) -> Result<u64, str> {
+    t.regs[2] = 0
+    t.regs[8] = D9_B + D9_TEX_LOCK
+    t.regs[9] = rect
+    t.bytes.put_u64_le(D9_SP + 40, flags)
+    d9_tex_call(mut t, obj, 19)
+}
+
+priv fn d9_tex_unlock(mut t: D9Rig, obj: u64) -> Result<u64, str> {
+    t.regs[2] = 0
+    d9_tex_call(mut t, obj, 20)
+}
+
+priv fn d9_tex_upload(mut t: D9Rig, obj: u64, color: u32) -> bool {
+    if d9_tex_lock(mut t, obj, 0, 0).is_err() { return false }
+    let dst = std.bytes.load_u64_le(t.bytes, D9_TEX_LOCK + 8) - D9_B
+    for i in 0..4 { t.bytes.put_u32_le(dst + 4 * i, color) }
+    d9_tex_unlock(mut t, obj).is_ok()
+}
+
+priv fn d9_bind(mut t: D9Rig, obj: u64) -> Result<u64, str> {
+    t.regs[2] = 0
+    t.regs[8] = obj
+    d9_method(mut t, true, 65)
+}
+
+priv fn d9_set_state(mut t: D9Rig, slot: u64, kind: u64, value: u64) -> bool {
+    t.regs[2] = if slot == 57 { kind } else { 0 }
+    t.regs[8] = if slot == 57 { value } else { kind }
+    t.regs[9] = value
+    d9_method(mut t, true, slot).is_ok()
+}
+
+priv fn d9_get_state(mut t: D9Rig, slot: u64, kind: u64) -> u32 {
+    t.regs[2] = if slot == 58 { kind } else { 0 }
+    t.regs[8] = if slot == 58 { D9_B + D9_TEX_VALUE } else { kind }
+    t.regs[9] = D9_B + D9_TEX_VALUE
+    if d9_method(mut t, true, slot).is_err() { return 0xffffffff }
+    std.bytes.load_u32_le(t.bytes, D9_TEX_VALUE)
+}
+
+priv fn d9_tex_quad(mut t: D9Rig, stride: u64) {
+    d9_quad(mut t, stride)
+    for i in 0..4 {
+        let at = D9_INPUT + i * stride
+        t.bytes.put_u32_le(at + 16, 0xffffffff)
+        t.bytes.put_u32_le(at + 20, if i % 2 == 0 { 0x3e800000 } else { 0x3f400000 })
+        t.bytes.put_u32_le(at + 24, if i < 2 { 0x3e800000 } else { 0x3f400000 })
+    }
+}
+
+priv fn d9_use_texture(mut t: D9Rig, obj: u64) -> bool {
+    if d9_bind(mut t, obj).is_err() { return false }
+    t.regs[2] = 0x144
+    d9_method(mut t, true, 89).is_ok()
+}
+
+test "D3D9 texture vtable, QueryInterface, parent and bound resource lifetimes" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_ready(mut t)
+    let obj = d9_create_tex(mut t, 2, 2, 21, false)
+    assert obj == D9_H + 0x800
+    assert std.bytes.load_u64_le(t.bytes, obj - D9_B) == D9_H + 0x700
+    assert std.bytes.load_u64_le(t.bytes, 0x10700 + 19 * 8) == D9_TEXTURE + 19 * 8
+    assert d9_tex_call(mut t, obj, 10).is_ok() && t.regs[0] == 3
+    assert d9_tex_call(mut t, obj, 13).is_ok() && t.regs[0] == 1
+    t.regs[2] = 0
+    t.regs[8] = D9_B + D9_TEX_VALUE
+    assert d9_tex_call(mut t, obj, 17).is_ok()
+    let desc: Vec<u32> = [21,1,0,1,0,0,2,2]
+    for i in 0..desc.len() {
+        assert std.bytes.load_u32_le(t.bytes, D9_TEX_VALUE + i * 4) == desc[i]
+    }
+    let lo: Vec<u64> = [0,0x43628f7d05eec05d,0x4d541d3c580ca87e,0x4f003de585c31227]
+    let hi: Vec<u64> = [0x46000000000000c0,0x04c757f3bad199b9,0xce98c2e3d3b71d99,0xb5188cc31af13a9b]
+    for i in 0..4 {
+        t.bytes.put_u64_le(D9_TEX_RECT, lo[i])
+        t.bytes.put_u64_le(D9_TEX_RECT + 8, hi[i])
+        t.regs[2] = D9_B + D9_TEX_RECT
+        t.regs[8] = D9_B + D9_TEX_VALUE
+        assert d9_tex_call(mut t, obj, 0).is_ok() && t.regs[0] == 0
+        assert std.bytes.load_u64_le(t.bytes, D9_TEX_VALUE) == obj
+        assert d9_tex_call(mut t, obj, 2).is_ok() && t.regs[0] == 1
+    }
+    assert d9_bind(mut t, obj).is_ok()
+    assert d9_tex_call(mut t, obj, 2).is_ok() && t.regs[0] == 1
+    assert d9_tex_call(mut t, obj, 1).is_err()
+    assert d9_bind(mut t, obj).is_err()
+    t.regs[2] = 0
+    t.regs[8] = D9_B + D9_TEX_VALUE
+    assert d9_method(mut t, true, 64).is_ok()
+    assert std.bytes.load_u64_le(t.bytes, D9_TEX_VALUE) == obj
+    assert d9_method(mut t, true, 2).is_ok() && t.regs[0] == 1
+    t.regs[2] = D9_B + D9_TEX_VALUE
+    assert d9_tex_call(mut t, obj, 3).is_ok()
+    assert std.bytes.load_u64_le(t.bytes, D9_TEX_VALUE) == D9_H + 16
+    assert d9_tex_call(mut t, obj, 2).is_ok() && t.regs[0] == 1
+    assert d9_bind(mut t, 0).is_ok()
+    assert t.state.texture.allocated == 0
+    assert d9_bind(mut t, obj).is_err()
+    assert d9_method(mut t, true, 2).is_ok() && t.regs[0] == 0
+    assert d9_method(mut t, false, 2).is_ok() && t.regs[0] == 0
+}
+
+test "D3D9 texture heap and CreateTexture reject invalid addresses or unsupported descriptors" {
+    let t = d9_rig()
+    assert d3d_texture_heap(mut t.state, t.bytes, t.perms, D9_H, 4096).is_err()
+    assert d3d_texture_heap(mut t.state, t.bytes, t.perms, D9_B + 2, 4096).is_err()
+    assert d3d_texture_heap(mut t.state, t.bytes, t.perms, D9_B + 4096, 2).is_err()
+    assert d3d_texture_heap(mut t.state, t.bytes, t.perms, D9_B + 4096, 0).is_err()
+    assert d3d_texture_heap(mut t.state, t.bytes, t.perms, std.u64.MAX - 4095, 4096).is_err()
+    assert d9_tex_heap(mut t)
+    assert d3d_texture_heap(mut t.state, t.bytes, t.perms, D9_LOCK_HEAP, 8192).is_err()
+    assert d9_ready(mut t)
+    for width in [0u64,4097,0xffffffff] { assert d9_create_tex(mut t, width, 1, 21, false) == 0 }
+    assert d9_create_tex(mut t, 64, 64, 21, false) == 0
+    let bad: Vec<u64> = [1,23,2,D9_LOCK_HEAP,1]
+    for i in 0..5 {
+        d9_tex_args(mut t, 16, 8, 21, false)
+        t.bytes.put_u64_le(D9_SP + 40 + 8 * i, bad[i])
+        assert d9_method(mut t, true, 23).is_err()
+    }
+    d9_tex_args(mut t, 16, 8, 21, false)
+    t.regs[9] = 0
+    assert d9_method(mut t, true, 23).is_err()
+    t.regs[9] = 1
+    t.perms[3] = 0
+    assert d9_method(mut t, true, 23).is_err()
+    assert t.state.texture.allocated == 0 && std.bytes.load_u64_le(t.bytes, D9_TEX_PTR) == 0
+    t.perms[3] = 3
+    let obj = d9_create_tex(mut t, 64, 32, 22, true)
+    assert obj != 0
+    t.perms[34] = 1
+    assert d9_tex_lock(mut t, obj, 0, 0x2000).is_err()
+    t.perms[34] = 3
+    assert d9_tex_lock(mut t, obj, 0, 0x2000).is_ok()
+    assert d9_tex_unlock(mut t, obj).is_ok()
+}
+
+test "D3D9 texture lock honors pitch, subrect bounds, read-only locks and discarded guest writes" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_ready(mut t)
+    let obj = d9_create_tex(mut t, 4, 3, 21, false)
+    let other = d9_create_tex(mut t, 2, 2, 22, true)
+    assert obj != 0 && obj != other && other != 0
+    assert d9_tex_unlock(mut t, obj).is_err()
+    assert d9_tex_lock(mut t, obj, 0, 0x2000).is_err()
+    assert d9_tex_lock(mut t, obj, 0, 0x8000).is_err()
+    assert d9_tex_lock(mut t, other, 0, 0x2010).is_err()
+    assert d9_tex_lock(mut t, other, D9_B + D9_TEX_RECT, 0x2000).is_err()
+    assert d9_tex_lock(mut t, obj, 0, 0).is_ok()
+    let dst = std.bytes.load_u64_le(t.bytes, D9_TEX_LOCK + 8) - D9_B
+    assert dst == 0x21000 && std.bytes.load_u32_le(t.bytes, D9_TEX_LOCK) == 16
+    for i in 0..12 { t.bytes.put_u32_le(dst + 4 * i, 0xff010000 + i.to_u32()) }
+    assert d9_tex_lock(mut t, obj, 0, 0).is_err()
+    assert d9_tex_lock(mut t, other, 0, 0).is_err()
+    assert d9_tex_unlock(mut t, other).is_err()
+    assert d9_tex_call(mut t, obj, 2).is_err()
+    assert d9_tex_unlock(mut t, obj).is_ok()
+    let bounds: Vec<u32> = [1,1,3,3]
+    let malformed: Vec<u32> = [0xffffffff,3,5,4]
+    for i in 0..4 { t.bytes.put_u32_le(D9_TEX_RECT + i * 4, bounds[i]) }
+    for i in 0..4 {
+        t.bytes.put_u32_le(D9_TEX_RECT + i * 4, malformed[i])
+        assert d9_tex_lock(mut t, obj, D9_B + D9_TEX_RECT, 0).is_err()
+        t.bytes.put_u32_le(D9_TEX_RECT + i * 4, bounds[i])
+    }
+    assert d9_tex_lock(mut t, obj, D9_B + D9_TEX_RECT, 0x800).is_ok()
+    assert std.bytes.load_u64_le(t.bytes, D9_TEX_LOCK + 8) == D9_LOCK_HEAP + 20
+    assert std.bytes.load_u32_le(t.bytes, D9_TEX_LOCK) == 16
+    for i in 0..12 { t.bytes.put_u32_le(dst + 4 * i, 0xffaabbcc) }
+    assert d9_tex_unlock(mut t, obj).is_ok()
+    t.bytes.put_u32_le(dst + 20, 0xff555555)
+    assert d9_tex_lock(mut t, obj, 0, 0x10).is_ok()
+    for i in 0..12 {
+        let changed = i == 5 || i == 6 || i == 9 || i == 10
+        let expected: u32 = if changed { 0xffaabbcc } else { 0xff010000 + i.to_u32() }
+        assert std.bytes.load_u32_le(t.bytes, dst + 4 * i) == expected
+    }
+    t.bytes.put_u32_le(dst, 123)
+    assert d9_tex_unlock(mut t, obj).is_ok()
+    assert std.bytes.load_u32_le(t.state.texture.slots[0].pixels, 0) == 0xff010000
+}
+
+test "D3D9 mixed batches keep old texture bytes, coalesce adjacent state and reuse snapshots" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_frame(mut t)
+    d9_quad(mut t, 20)
+    assert d9_submit(mut t, 4, 1, 20).is_ok()
+    assert t.state.batches.is_empty() && t.state.textures.is_empty()
+    let a = d9_create_tex(mut t, 2, 2, 21, false)
+    let b = d9_create_tex(mut t, 2, 2, 22, false)
+    assert a != 0 && b != 0 && a != b
+    assert d9_tex_upload(mut t, a, 0x80405060)
+    assert d9_tex_upload(mut t, b, 0x00a0b0c0)
+    d9_tex_quad(mut t, 32)
+    assert d9_use_texture(mut t, a)
+    assert d9_submit(mut t, 5, 2, 32).is_ok()
+    assert d9_submit(mut t, 5, 2, 32).is_ok()
+    assert t.state.textures.len() == 16 && t.state.batches.len() == 2
+    assert !t.state.batches[0].textured && t.state.batches[0].count == 3
+    assert t.state.batches[1].first == 60 && t.state.batches[1].count == 12
+    assert t.state.vertices.len() == 396
+    assert std.bytes.load_u32_le(t.state.vertices, 60 + 28 + 20) == 0x3f400000
+    assert d9_bind(mut t, b).is_ok()
+    assert d9_submit(mut t, 4, 1, 32).is_ok()
+    assert d9_bind(mut t, a).is_ok()
+    assert d9_submit(mut t, 4, 1, 32).is_ok()
+    assert t.state.batches[2].texture == 16 && t.state.batches[3].texture == 0
+    assert t.state.textures.len() == 32
+    assert d9_tex_upload(mut t, a, 0x40778899)
+    assert d9_submit(mut t, 4, 1, 32).is_ok()
+    assert d9_set_state(mut t, 69, 1, 3)
+    assert d9_submit(mut t, 4, 1, 32).is_ok()
+    assert t.state.batches.len() == 6 && t.state.textures.len() == 48
+    assert t.state.batches[4].texture == 32 && t.state.batches[5].texture == 32
+    assert t.state.batches[4].address_u == 1 && t.state.batches[5].address_u == 3
+    assert std.bytes.load_u32_le(t.state.textures, 0) == 0x80405060
+    assert std.bytes.load_u32_le(t.state.textures, 16) == 0xffa0b0c0
+    assert std.bytes.load_u32_le(t.state.textures, 32) == 0x40778899
+    assert d9_tex_call(mut t, a, 2).is_ok()
+    assert d9_tex_call(mut t, b, 2).is_ok()
+    assert d9_bind(mut t, 0).is_ok()
+    assert t.state.texture.allocated == 0
+    assert d9_submit(mut t, 4, 1, 32).is_ok()
+    assert !t.state.batches[6].textured && t.state.batches[6].first == 732
+    assert t.state.vertices.len() == 792
+    assert d9_method(mut t, true, 42).is_ok()
+    assert d9_show(mut t).ok() == .Some(1)
+    assert t.state.textures.len() == 48 && t.state.batches.len() == 7
+    assert d9_clear_call(mut t, 0xff113355).is_ok()
+    assert t.state.textures.is_empty() && t.state.batches.is_empty() && t.state.vertices.is_empty()
+}
+
+test "D3D9 checks texture readiness, TEX1 stride and every indexed UV before submission" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_frame(mut t)
+    let obj = d9_create_tex(mut t, 2, 2, 21, false)
+    assert obj != 0
+    d9_tex_quad(mut t, 28)
+    assert d9_bind(mut t, obj).is_ok()
+    assert d9_submit(mut t, 4, 1, 28).is_err()
+    assert d9_use_texture(mut t, obj)
+    assert d9_submit(mut t, 4, 1, 28).is_err()
+    assert d9_tex_upload(mut t, obj, 0xff0055aa)
+    assert d9_tex_lock(mut t, obj, 0, 0).is_ok()
+    assert d9_submit(mut t, 4, 1, 28).is_err()
+    assert d9_tex_unlock(mut t, obj).is_ok()
+    assert d9_submit(mut t, 4, 1, 20).is_err()
+    t.regs[2] = D9_B + D9_TEX_VALUE
+    assert d9_method(mut t, true, 90).is_ok()
+    assert std.bytes.load_u32_le(t.bytes, D9_TEX_VALUE) == 0x144
+    d9_index_args(mut t, 101)
+    t.bytes.put_u64_le(D9_SP + 64, D9_B + D9_INPUT - 56)
+    t.bytes.put_u64_le(D9_SP + 72, 28)
+    for p in [20u64, 24] {
+        for bits in [0x47800001u32,0xc7800001,0x7f800000,0xff800000,0x7fc01234] {
+            t.bytes.put_u32_le(D9_INPUT + 84 + p, bits)
+            assert d9_method(mut t, true, 84).is_err()
+        }
+        t.bytes.put_u32_le(D9_INPUT + 84 + p, 0xc7800000)
+    }
+    assert t.state.vertices.is_empty() && t.state.batches.is_empty() && t.state.textures.is_empty()
+    assert d9_method(mut t, true, 84).is_ok()
+    assert t.state.batches.len() == 1 && t.state.batches[0].count == 6
+    assert std.bytes.load_u32_le(t.state.vertices, 5 * 28 + 20) == 0xc7800000
+    assert d9_clear_call(mut t, 0).is_ok()
+    t.bytes.put_u32_le(D9_INPUT + 20, 0x7fc00000)
+    assert d9_submit(mut t, 4, 1, 28).is_err()
+    t.bytes.put_u32_le(D9_INPUT + 20, 0x47800000)
+    assert d9_set_state(mut t, 57, 22, 2)
+    assert d9_submit(mut t, 4, 1, 28).is_ok()
+    assert t.state.vertices.is_empty() && t.state.batches.is_empty() && t.state.textures.is_empty()
+    assert d9_set_state(mut t, 57, 22, 1)
+    assert d9_submit(mut t, 4, 1, 28).is_ok()
+    assert t.state.textures.len() == 16 && t.state.batches[0].texture == 0
+}
+
+test "D3D9 stage operations and blend combinations preserve exact draw ordering" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_frame(mut t)
+    let obj = d9_create_tex(mut t, 2, 2, 21, false)
+    assert obj != 0 && d9_tex_upload(mut t, obj, 0x88ed1313)
+    assert d9_use_texture(mut t, obj)
+    d9_tex_quad(mut t, 28)
+    assert d9_get_state(mut t, 66, 1) == 4 && d9_get_state(mut t, 66, 4) == 2
+    assert d9_get_state(mut t, 68, 1) == 1 && d9_get_state(mut t, 68, 7) == 0
+    assert d9_get_state(mut t, 58, 19) == 2 && d9_get_state(mut t, 58, 20) == 1
+    assert !d9_set_state(mut t, 69, 1, 2)
+    assert !d9_set_state(mut t, 69, 5, 3)
+    assert !d9_set_state(mut t, 67, 1, 7)
+    assert !d9_set_state(mut t, 57, 171, 2)
+    assert d9_set_state(mut t, 69, 5, 2) && d9_get_state(mut t, 68, 5) == 2
+    assert d9_set_state(mut t, 69, 6, 2) && d9_get_state(mut t, 68, 6) == 2
+    assert d9_set_state(mut t, 69, 2, 3) && d9_get_state(mut t, 68, 2) == 3
+    assert d9_set_state(mut t, 67, 2, 0) && d9_set_state(mut t, 67, 3, 2)
+    assert d9_set_state(mut t, 67, 1, 3) && d9_get_state(mut t, 66, 1) == 3
+    assert d9_set_state(mut t, 67, 4, 4)
+    assert d9_set_state(mut t, 57, 27, 1)
+    let sources: Vec<u64> = [2,5,2,5,2]
+    let destinations: Vec<u64> = [1,6,6,2,2]
+    for i in 0..5 {
+        assert d9_set_state(mut t, 57, 19, sources[i])
+        assert d9_set_state(mut t, 57, 20, destinations[i])
+        assert d9_submit(mut t, 4, 1, 28).is_ok()
+        assert t.state.batches[i].first == i * 84 && t.state.batches[i].blend == i
+        assert t.state.batches[i].color_op == 2 && t.state.batches[i].alpha_op == 4
+        assert t.state.batches[i].address_v == 3 && t.state.batches[i].mag_filter == 2
+    }
+    assert t.state.textures.len() == 16
+    assert d9_set_state(mut t, 57, 19, 5) && d9_set_state(mut t, 57, 20, 1)
+    assert d9_submit(mut t, 4, 1, 28).is_err()
+    assert t.state.batches.len() == 5 && t.state.vertices.len() == 420
+    assert d9_set_state(mut t, 57, 27, 0)
+    assert d9_set_state(mut t, 67, 1, 1)
+    assert d9_submit(mut t, 4, 1, 28).is_ok()
+    assert !t.state.batches[5].textured && t.state.vertices.len() == 480
+}
+
+test "D3D9 exhausted texture slots reuse dead storage and reject stale pointers" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_ready(mut t)
+    for i in 0..64 { assert d9_create_tex(mut t, 2, 2, 21, false) == D9_H + 0x800 + i * 16 }
+    assert d9_create_tex(mut t, 2, 2, 21, false) == 0
+    assert t.state.texture.external == 64 && t.state.texture.allocated == 1024
+    let object = D9_H + 0x900
+    assert d9_tex_call(mut t, object, 2).is_ok()
+    assert d9_tex_call(mut t, object, 10).is_err()
+    assert d9_bind(mut t, object).is_err()
+    assert d9_bind(mut t, object + 2).is_err()
+    assert d9_bind(mut t, D9_H + 16).is_err()
+    assert d9_bind(mut t, std.u64.MAX).is_err()
+    assert d9_create_tex(mut t, 2, 2, 22, false) == object
+    assert t.state.texture.allocated == 1024
+    assert d9_bind(mut t, object).is_ok()
+    assert d9_method(mut t, true, 2).is_ok() && t.regs[0] == 64
+    for i in 0..64 { assert d9_tex_call(mut t, D9_H + 0x800 + i * 16, 2).is_ok() }
+    assert t.state.width == 0 && t.state.texture.allocated == 0
+    d9_arguments(mut t)
+    assert d9_method(mut t, false, 16).is_ok()
+    assert d9_create_tex(mut t, 2, 2, 21, false) != 0
+}
+
+test "D3D9 filling texture storage still leaves its independent draw snapshot budget" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_frame(mut t)
+    assert d9_create_tex(mut t, 4096, 257, 21, true) == 0
+    // Model existing allocations in the VM. The opt-in native stress
+    // test also fills both limits using four actual 1024-square textures.
+    t.state.texture.allocated = D9_TEXTURE_BYTES - 16
+    let obj = d9_create_tex(mut t, 2, 2, 21, true)
+    assert obj != 0
+    assert d9_create_tex(mut t, 1, 1, 21, false) == 0
+    assert t.state.texture.allocated == D9_TEXTURE_BYTES
+    d9_tex_quad(mut t, 28)
+    assert d9_use_texture(mut t, obj)
+    assert d9_tex_upload(mut t, obj, 0xff001000)
+    assert d9_submit(mut t, 4, 1, 28).is_ok()
+    assert d9_tex_upload(mut t, obj, 0xff001001)
+    assert d9_submit(mut t, 4, 1, 28).is_ok()
+    assert t.state.batches.len() == 2 && t.state.vertices.len() == 168
+    assert t.state.textures.len() == 32 && t.state.submitted == 2
+    assert std.bytes.load_u32_le(t.state.textures, 0) == 0xff001000
+    assert d9_clear_call(mut t, 0).is_ok()
+    assert d9_submit(mut t, 4, 1, 28).is_ok()
+    assert t.state.textures.len() == 16 && t.state.batches[0].texture == 0
+    assert std.bytes.load_u32_le(t.state.textures, 0) == 0xff001001
+}
+
+test "D3D9 caps distinct batches but lets a matching draw extend the last batch" {
+    let t = d9_rig()
+    assert d9_frame(mut t)
+    assert d9_set_state(mut t, 57, 19, 5)
+    assert d9_set_state(mut t, 57, 20, 6)
+    d9_quad(mut t, 20)
+    for i in 0..D9_MAX_BATCHES - 1 {
+        t.state.batches.push(D9Batch { first: i * 60, count: 3, blend: 1 - (i % 2) })
+    }
+    t.state.submitted = D9_MAX_BATCHES - 1
+    t.state.vertices.resize_u8(t.state.submitted * 60, 0)
+    assert d9_submit(mut t, 4, 1, 20).is_ok()
+    assert t.state.batches.len() == D9_MAX_BATCHES
+    assert d9_submit(mut t, 4, 1, 20).is_ok()
+    assert t.state.batches[D9_MAX_BATCHES - 1].count == 6
+    assert d9_set_state(mut t, 57, 27, 1)
+    assert d9_submit(mut t, 4, 1, 20).is_err()
+    assert t.state.submitted == D9_MAX_BATCHES + 1
+    assert t.state.vertices.len() == (D9_MAX_BATCHES + 1) * 60
+    assert t.state.batches.len() == D9_MAX_BATCHES && t.state.textures.is_empty()
+}

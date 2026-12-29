@@ -1,0 +1,115 @@
+namespace optimizer
+
+priv fn assert_all_equal(ops: [Instr], budget: u64) -> RunResult {
+    let r_map = run_map(prepare_map(ops), budget)
+    let r_idx = run_indexed(prepare_indexed(ops), budget)
+    let r_lnk = run_linked(prepare_blocks(ops), budget)
+    assert r_map == r_idx
+    assert r_idx == r_lnk
+    r_lnk
+}
+
+test "workloads match across map, indexed, and block-linked engines" {
+    for iters in [0u32, 1, 5, 20, 400] {
+        let res = assert_all_equal(medium_block_program(iters), 100000)
+        assert !res.timed_out
+        if iters == 0 {
+            assert res.steps == 9
+        }
+    }
+    for iters in [0u32, 1, 7, 50, 600] {
+        let res = assert_all_equal(branchy_program(iters), 100000)
+        assert !res.timed_out
+    }
+}
+
+test "exact mid-block and terminator step budget exhaustion" {
+    let med = medium_block_program(10)
+    // Sweep every step count across entry, first loop body, and back-edge.
+    for budget in 0..45 {
+        let res = assert_all_equal(med, budget)
+        assert res.timed_out
+        assert res.steps == budget
+    }
+
+    let br = branchy_program(10)
+    for budget in 0..45 {
+        let res = assert_all_equal(br, budget)
+        assert res.timed_out
+        assert res.steps == budget
+    }
+
+    // Exact completion budget (ret executes on the final step).
+    let full = assert_all_equal(med, 100000)
+    let exact = assert_all_equal(med, full.steps)
+    assert !exact.timed_out && exact == full
+    let one_short = assert_all_equal(med, full.steps - 1)
+    assert one_short.timed_out && one_short.steps == full.steps - 1
+}
+
+test "signed and unsigned comparisons plus test flags" {
+    // r0 = 0xffffffff (-1 signed, max unsigned), r1 = 1
+    // Signed: -1 < 1 (Jl taken), Unsigned: 0xffffffff > 1 (Ja taken)
+    let ops: Vec<Instr> = [
+        Instr { pc: 0, size: 5, kind: .Mov, dst: 0, src: 8, imm: 0xffffffff, target_pc: 5 },
+        Instr { pc: 5, size: 5, kind: .Mov, dst: 1, src: 8, imm: 1, target_pc: 10 },
+        Instr { pc: 10, size: 2, kind: .Cmp, dst: 0, src: 1, imm: 0, target_pc: 12 },
+        Instr { pc: 12, size: 6, kind: .Jl, dst: 0, src: 8, imm: 0, target_pc: 23 },
+        Instr { pc: 18, size: 5, kind: .Mov, dst: 2, src: 8, imm: 99, target_pc: 23 },
+        Instr { pc: 23, size: 6, kind: .Ja, dst: 0, src: 8, imm: 0, target_pc: 34 },
+        Instr { pc: 29, size: 5, kind: .Mov, dst: 3, src: 8, imm: 88, target_pc: 34 },
+        Instr { pc: 34, size: 5, kind: .Test, dst: 0, src: 8, imm: 0x80000000, target_pc: 39 },
+        Instr { pc: 39, size: 6, kind: .Jl, dst: 0, src: 8, imm: 0, target_pc: 50 },
+        Instr { pc: 45, size: 5, kind: .Mov, dst: 5, src: 8, imm: 77, target_pc: 50 },
+        Instr { pc: 50, size: 5, kind: .Mov, dst: 0, src: 8, imm: 42, target_pc: 55 },
+        Instr { pc: 55, size: 1, kind: .Ret, dst: 0, src: 8, imm: 0, target_pc: 56 },
+    ]
+    let res = assert_all_equal(ops, 100)
+    assert !res.timed_out && res.eax == 42
+    // All three taken branches skipped setting r2, r3, r5:
+    // Verify via exact step count: 2 mov + cmp + jl + ja + test + jl + mov + ret = 9 steps.
+    assert res.steps == 9
+}
+
+test "fallthrough into a branch target leader preserves semantics" {
+    // Block 0 (mov r0=5; add r0=r0+3) falls directly into block 1 (leader at pc=10).
+    let ops: Vec<Instr> = [
+        Instr { pc: 0, size: 5, kind: .Mov, dst: 0, src: 8, imm: 5, target_pc: 5 },
+        Instr { pc: 5, size: 5, kind: .Add, dst: 0, src: 8, imm: 3, target_pc: 10 },
+        Instr { pc: 10, size: 2, kind: .Inc, dst: 0, src: 8, imm: 0, target_pc: 12 },
+        Instr { pc: 12, size: 5, kind: .Cmp, dst: 0, src: 8, imm: 10, target_pc: 17 },
+        Instr { pc: 17, size: 6, kind: .Jl, dst: 0, src: 8, imm: 0, target_pc: 10 },
+        Instr { pc: 23, size: 1, kind: .Ret, dst: 0, src: 8, imm: 0, target_pc: 24 },
+    ]
+    let linked = prepare_blocks(ops)
+    assert linked.blocks.len() == 3
+    let res = assert_all_equal(ops, 100)
+    assert !res.timed_out && res.eax == 10 && res.steps == 9
+    // Also check budget exhaustion right at the fallthrough boundary (step 2).
+    let cut = assert_all_equal(ops, 2)
+    assert cut.timed_out && cut.eax == 8 && cut.steps == 2
+}
+
+test "wrapping 32-bit arithmetic matches across engines" {
+    let ops: Vec<Instr> = [
+        Instr { pc: 0, size: 5, kind: .Mov, dst: 0, src: 8, imm: 0xffffffff, target_pc: 5 },
+        Instr { pc: 5, size: 2, kind: .Inc, dst: 0, src: 8, imm: 0, target_pc: 7 },
+        Instr { pc: 7, size: 2, kind: .Dec, dst: 0, src: 8, imm: 0, target_pc: 9 },
+        Instr { pc: 9, size: 5, kind: .Sub, dst: 0, src: 8, imm: 0xffffffff, target_pc: 14 },
+        Instr { pc: 14, size: 5, kind: .Add, dst: 0, src: 8, imm: 0x80000001, target_pc: 19 },
+        Instr { pc: 19, size: 5, kind: .Imul, dst: 0, src: 8, imm: 2, target_pc: 24 },
+        Instr { pc: 24, size: 1, kind: .Ret, dst: 0, src: 8, imm: 0, target_pc: 25 },
+    ]
+    let res = assert_all_equal(ops, 100)
+    assert !res.timed_out && res.eax == 2 && res.steps == 7
+}
+
+test "block structure reflects workload density" {
+    let med_ops = medium_block_program(400)
+    let med_linked = prepare_blocks(med_ops)
+    assert med_linked.blocks.len() == 3
+
+    let br_ops = branchy_program(600)
+    let br_linked = prepare_blocks(br_ops)
+    assert br_linked.blocks.len() == 7
+}

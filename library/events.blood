@@ -1,0 +1,98 @@
+namespace library
+
+@derive(Copy)
+priv struct Session {
+    app: Obj
+    window: Obj
+    mode: Obj
+    hidden: bool
+}
+
+priv fn keyboard(code: u16, modifiers: u64, repeat_key: bool) -> Action {
+    let command = (modifiers & 0x100000) != 0
+    if command {
+        if repeat_key { return .None }
+        return match code {
+            12 | 13 => .Quit
+            31 => .Add
+            3 => .SteamSearch
+            11 => .Benchmark
+            1 => .Steam
+            47 => .Back
+            34 => .Details
+            15 => .Recheck
+            18 => .Select(.Native)
+            19 => .Select(.Wine)
+            _ => .None
+        }
+    }
+    if (modifiers & 0xc0000) != 0 { return .None }
+    match code {
+        125 => .Next
+        126 => .Previous
+        36 | 76 if !repeat_key => .Play
+        53 if !repeat_key => .Back
+        _ => .None
+    }
+}
+
+priv fn poll(session: Session, seconds: f64) -> Action needs { Kit } {
+    let pool = Kit.push()
+    defer Kit.pop(pool)
+    let until = Kit.after(Kit.named(c"NSDate"), seconds)
+    let result = Action.None
+    if Kit.next_event(session.app, std.u64.MAX, until, session.mode, true) is .Some(event) {
+        if Kit.event_type(event) == 10 {
+            if Kit.event_window(event) is .Some(target) && target.raw == session.window.raw {
+                result = keyboard(Kit.key(event), Kit.mods(event), Kit.repeat_key(event))
+            }
+        }
+        if result == .None { Kit.dispatch(session.app, event) }
+    }
+    Kit.update(session.app)
+    if session.hidden { return .None }
+    if !Kit.hidden(session.app) && !Kit.visible(session.window) && !Kit.minimized(session.window) { return .Quit }
+    result
+}
+
+priv struct Dialog {
+    header: str
+    body: str
+    first: str = "OK"
+    second: str = ""
+}
+
+priv fn alert(info: Dialog) -> bool needs { Kit } {
+    let modal = Kit.new_obj(Kit.named(c"NSAlert"))
+    defer Kit.release(modal)
+    Kit.header(modal, ns(info.header))
+    Kit.body(modal, ns(short(info.body, 1200)))
+    let _ = Kit.alert_button(modal, ns(info.first))
+    if !info.second.is_empty() { let _ = Kit.alert_button(modal, ns(info.second)) }
+    Kit.modal(modal) == 1001
+}
+
+priv fn notice(header: str, message: str) needs { Kit } {
+    let _ = alert(Dialog { header: header.clone(), body: message.clone() })
+}
+
+priv fn confirm_quit(session: Session) -> bool needs { Kit } {
+    Kit.show(session.window, .None)
+    alert(Dialog { header: "Stop the game and quit ArmArc?", body: "Stopping the game can lose unsaved progress.",
+        first: "Keep playing", second: "Stop and quit" })
+}
+
+priv fn choose_file() -> Option<str> needs { Kit } {
+    let panel = Kit.panel(Kit.named(c"NSOpenPanel"))
+    Kit.title(panel, ns("Add a Windows game"))
+    Kit.prompt(panel, ns("Add game"))
+    Kit.message(panel, ns("Select an .exe file to inspect. ArmArc only runs it when you press Play."))
+    Kit.choose_files(panel, true)
+    Kit.choose_dirs(panel, false)
+    Kit.multiple(panel, false)
+    Kit.allowed(panel, Kit.array(Kit.named(c"NSArray"), ns("exe")))
+    if Kit.modal(panel) != 1 { return .None }
+    let .Some(url) = Kit.file_url(panel) else { return .None }
+    let .Some(path) = Kit.file_path(url) else { return .None }
+    .Some(native_text(path))
+}

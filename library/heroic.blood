@@ -1,0 +1,88 @@
+namespace library
+
+// Heroic keeps manually added games in a separate library. Ignore artwork,
+// launch arguments and configuration. Only the selected sideload ID leaves.
+@derive(std.Json)
+priv struct HeroicInstall {
+    executable: str = ""
+    platform: str = ""
+}
+
+@derive(std.Json)
+priv struct HeroicGame {
+    app_name: str
+    runner: str = ""
+    is_installed: bool = false
+    install: HeroicInstall = HeroicInstall {}
+    browserUrl: str = ""
+    launchUrl: str = ""
+}
+
+@derive(std.Json)
+priv struct HeroicLibrary {
+    games: Vec<HeroicGame>
+}
+
+priv struct HeroicTarget {
+    app: str
+    id: str
+    revision: str
+}
+
+priv fn heroic_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122)
+            && c != 45 && c != 95 { return false }
+    }
+    true
+}
+
+priv fn heroic_match(data: str, path: str) -> Option<str> {
+    let .Ok(library) = try std.json.decode<HeroicLibrary>(data) else { return .None }
+    let id = ""
+    for game in library.games {
+        if game.install.executable != path { continue }
+        if !id.is_empty() || !heroic_id(game.app_name) || game.runner != "sideload"
+            || !game.is_installed || game.install.platform != "Windows"
+            || !game.browserUrl.is_empty() || !game.launchUrl.is_empty() { return .None }
+        id = game.app_name.clone()
+    }
+    if id.is_empty() { return .None }
+    // Heroic resolves by ID. Reject a conflicting record even for another path.
+    for game in library.games {
+        if game.app_name == id && game.install.executable != path { return .None }
+    }
+    .Some(move id)
+}
+
+priv fn heroic_target(path: str) -> Option<HeroicTarget> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if !safe_path(home) || !executable_path(path) { return .None }
+    let .Ok(file) = try std.sys.Fs.lstat(path) else { return .None }
+    if file.kind != .File || file.len == 0 { return .None }
+    for app in ["/Applications/Heroic.app", "$home/Applications/Heroic.app"] {
+        if !app_bundle(app) || !macnative_directory("$app/Contents/MacOS") { continue }
+        let .Ok(binary) = try std.sys.Fs.lstat("$app/Contents/MacOS/Heroic") else { continue }
+        if binary.kind != .File || binary.len == 0 { continue }
+        let dir = "$home/Library/Application Support/heroic/sideload_apps"
+        if !macnative_directory(dir) { return .None }
+        let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow("$dir/library.json", 8388608) else { return .None }
+        let hash = std.crypto.Sha256.new()
+        hash.update(raw.view_of())
+        let .Ok(data) = try raw.to_str() else { return .None }
+        let .Some(id) = heroic_match(data, path) else { return .None }
+        return .Some(HeroicTarget { app: app.clone(), id: move id, revision: std.enc.hex_32(hash.finish()) })
+    }
+    .None
+}
+
+priv fn heroic_command(original: HeroicTarget, path: str) -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(current) = heroic_target(path) else { return .None }
+    if original.app != current.app || original.id != current.id || original.revision != current.revision { return .None }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = ["-a", current.app.clone(), "heroic://launch/sideload/${current.id}"]
+    cmd.timeout_ns = 12000000000
+    .Some(move cmd)
+}

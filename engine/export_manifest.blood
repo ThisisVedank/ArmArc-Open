@@ -1,0 +1,116 @@
+namespace engine
+
+priv const EX_LAUNCHER: str = "Contents/MacOS/ArmArcGame"
+priv const EX_PE: str = "Contents/Resources/program.exe"
+priv const EX_LIB: str = "Contents/Frameworks/ArmArc.dylib"
+priv const EX_RECORD: str = "Contents/Resources/ArmArc.txt"
+priv const EX_VERSION: str = "ArmArc-export-v1"
+
+pub struct ExportedApp {
+    pub root: str
+    pub guest: str
+    pub name: str
+    pub optimized: bool
+    pub afp: bool
+    priv record: str
+}
+
+// Only the original basename enters the guest command line. All bundle
+// resources have fixed names independent of the input and destination.
+priv fn ex_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." ||
+        name.contains("/") || name.contains("\\") || name.contains("\"") { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn ex_record(name: str, input: [u8], code: [u8], assembly: str, opt: bool, afp: bool) -> str {
+    let text = "$EX_VERSION\nabi=$NC_ABI\nname=$name\noptimized=$opt\nafp=$afp\n"
+    text.push("input=${nc_digest(input)}\nmodule=${nc_digest(code)}\nassembly=${nc_digest(assembly)}\n")
+    text
+}
+
+priv fn ex_parse(root: str, record: str) -> Option<ExportedApp> {
+    let rows = record.lines()
+    if rows.len() != 8 || rows[0] != EX_VERSION || rows[1] != "abi=$NC_ABI" { return .None }
+    let .Ok(name) = try rows[2].strip_prefix("name=") else { return .None }
+    if !ex_name(name) || (rows[3] != "optimized=true" && rows[3] != "optimized=false") ||
+        (rows[4] != "afp=true" && rows[4] != "afp=false") { return .None }
+    let labels = ["input=", "module=", "assembly="]
+    for i in 0..labels.len() {
+        let .Ok(value) = try rows[5 + i].strip_prefix(labels[i]) else { return .None }
+        if value.len() != 64 { return .None }
+        let bytes: [u8] = value
+        for b in bytes {
+            if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return .None }
+        }
+    }
+    .Some(ExportedApp {
+        root: root.clone(), guest: "$root/$EX_PE", name: move name,
+        optimized: rows[3] == "optimized=true", afp: rows[4] == "afp=true",
+        record: record.clone()
+    })
+}
+
+priv fn ex_plist(display: str, identity: str, icon: bool) -> str {
+    let title = display.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n"
+    text.push("<key>CFBundleIdentifier</key><string>com.vedankpurohit.armarc.game.$identity</string>\n")
+    text.push("<key>CFBundleExecutable</key><string>ArmArcGame</string>\n")
+    text.push("<key>CFBundleName</key><string>$title</string>\n")
+    text.push("<key>CFBundleDisplayName</key><string>$title</string>\n")
+    text.push("<key>CFBundlePackageType</key><string>APPL</string>\n")
+    text.push("<key>CFBundleVersion</key><string>4</string>\n")
+    text.push("<key>CFBundleShortVersionString</key><string>0.4.0</string>\n")
+    text.push("<key>LSMinimumSystemVersion</key><string>15.0</string>\n")
+    text.push("<key>NSHighResolutionCapable</key><true/>\n")
+    if icon { text.push("<key>CFBundleIconFile</key><string>ArmArc.icns</string>\n") }
+    text.push("</dict></plist>\n")
+    text
+}
+
+priv fn ex_shape(root: str) -> bool needs { std.sys.Fs } {
+    for piece in ["", "Contents", "Contents/MacOS", "Contents/Resources", "Contents/Frameworks", "Contents/_CodeSignature"] {
+        let .Ok(st) = try std.sys.Fs.lstat(std.path.join(root, piece)) else { return false }
+        if st.kind != .Dir || (st.mode & 0o022) != 0 { return false }
+    }
+    for piece in [EX_LAUNCHER, EX_PE, EX_LIB, EX_RECORD, "Contents/Info.plist", "Contents/_CodeSignature/CodeResources"] {
+        if !nc_plain_file("$root/$piece") { return false }
+    }
+    true
+}
+
+priv fn ex_candidate(path: str) -> Result<Option<ExportedApp>, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if (std.path.file_name(path) ?? "") != "ArmArcGame" { return .Ok(.None) }
+    let .Ok(root) = try path.strip_suffix("/$EX_LAUNCHER") else {
+        return .Err("ArmArcGame must run from its signed application bundle.")
+    }
+    if !root.starts_with("/") || !ex_shape(root) { return .Err("The exported app is missing or has unsafe files.") }
+    if ex_verify(root)? is .Err(reason) { return .Err(reason.clone()) }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$root/$EX_RECORD", 4096)?
+    let .Some(app) = ex_parse(root, std.text.from_utf8_lossy(data.view_of())) else {
+        return .Err("Invalid export manifest or incompatible engine ABI.")
+    }
+    .Ok(.Some(move app))
+}
+
+/// Discover a packaged game only from the running executable, never argv.
+pub fn current_export() -> Result<Option<ExportedApp>, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    ex_candidate(std.path.resolve(std.sys.Process.self_path()?)?)?
+}
+
+/// Validate the precise PE bytes and newly emitted source against the local
+/// signed record. Reuse the packaged library without probing the toolchain.
+pub fn exported_artifact(app: ExportedApp, input: [u8], assembly: str) -> Result<NativeArtifact, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${app.root}/$EX_LIB"
+    if !ex_shape(app.root) || app.guest != "${app.root}/$EX_PE" { return .Err("Invalid app layout.") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 134217728)?
+    if !nc_macho(data.view_of()) ||
+        ex_record(app.name, input, data.view_of(), assembly, app.optimized, app.afp) != app.record {
+        return .Err("The packaged program, ABI, native library or generated assembly changed. Export the app again.")
+    }
+    .Ok(NativeArtifact { path: move path, key: nc_digest(app.record), hit: true })
+}

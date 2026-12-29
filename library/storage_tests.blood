@@ -1,0 +1,92 @@
+namespace library
+
+test "only absolute executable paths with valid labels are accepted" {
+    for path in ["", "/", "/Program.exe/", "/Game.exe\n", "/G\0ame.exe", "/Test.zip", "/Game.exe.sh", "relative.exe", "/App"] {
+        assert !executable_path(path)
+    }
+    let path = "/Gården/試験/🎮 Game.x64.ExE"
+    assert executable_path(path)
+    let game = imported(path)
+    assert game.title == "🎮 Game.x64" && game.path == path
+    let long_path = "/Applications/"
+    for _ in 0..100 { long_path.push("🎮🎮🎮/") }
+    long_path.push("Final game.exe")
+    let shown = display_path(long_path)
+    assert shown.len() <= 800 && shown.starts_with("/Applications/") && shown.ends_with("Final game.exe")
+    let invalid: Vec<Vec<str>> = [["relative.exe"], ["/a.exe", "/a.exe"], ["/foo.dmg"], Vec.filled(MAX_GAMES + 1, "/a.exe")]
+    for paths in invalid { assert parse_list(std.json.encode(paths)).is_err() }
+    assert parse_list("{\"paths\":[]}").is_err()
+    assert parse_list("[").is_err()
+    assert parse_list("[\"/a.exe\"]").is_ok()
+}
+
+test "persistence round-trips paths and detects changed files" {
+    provide { std.sys.MemFs } {
+        let file = "Library/Application Support/ArmArc/library.json"
+        let first = Store { path: file.clone() }
+        let empty = restore(mut first, "/app")
+        assert empty.games.len() == 2 && first.warning.is_empty()
+        let paths: Vec<str> = ["/Space Here.exe", "/foo/🎮.EXE"]
+        assert persist(mut first, saved_games(paths.clone())).is_ok()
+        let second = Store { path: file.clone() }
+        let loaded = restore(mut second, "/app")
+        assert loaded.games.len() == 4 && second.warning.is_empty()
+        assert loaded.games[2].path == paths[0] && loaded.games[3].path == paths[1]
+        assert persist(mut second, preferences(loaded, .Some(2))).is_ok()
+        assert persist(mut first, saved_games([])).is_err()
+        let third = Store { path: file.clone() }
+        let final_state = restore(mut third, "/app")
+        assert final_state.games.len() == 3 && final_state.games[2].path == paths[1]
+    }
+}
+
+test "malformed and empty files survive attempts to write" {
+    provide { std.sys.MemFs } {
+        for broken in ["", "not json", "[\"bad.exe\"]"] {
+            std.sys.Fs.write_atomic("bad.json", broken)?
+            let store = Store { path: "bad.json" }
+            let loaded = restore(mut store, "/app")
+            assert !store.warning.is_empty() && loaded.games.len() == 2
+            assert persist(mut store, saved_games(["/new.exe"])).is_err()
+            let original = std.sys.Fs.read_regular_bounded_nofollow("bad.json", 256)?
+            assert original.to_str()? == broken
+        }
+    }
+}
+
+test "MetalFX persists by game across app moves and is cleared on removal" {
+    provide { std.sys.MemFs } {
+        let store = Store { path: "ArmArc/library.json" }
+        let state = catalogue("/home/build", ["/external/game.exe"])
+        checked(mut state, Check { ok: true }, Check { ok: true })
+        assert toggle_spatial(mut store, mut state).is_none()
+        assert state.games[0].spatial && !state.games[1].spatial
+        select_game(mut state, 2)
+        checked(mut state, Check { ok: true }, Check { ok: true })
+        assert toggle_spatial(mut store, mut state).is_none()
+        state.route = .Wine
+        assert toggle_spatial(mut store, mut state).is_none() && state.games[2].spatial
+        let second = Store { path: store.path.clone() }
+        let next = restore(mut second, "/Applications/Arc.app/Contents/Resources")
+        assert next.games[0].spatial && !next.games[1].spatial && next.games[2].spatial
+        let updated = preferences(next, .Some(2))
+        assert updated.metalfx.len() == 1 && updated.metalfx[0] == PRISM_KEY
+        assert updated.games.len() == 0
+        assert persist(mut second, updated).is_ok()
+        state.route = .Native
+        assert toggle_spatial(mut store, mut state).is_some()
+        assert state.games[2].spatial
+    }
+}
+
+test "invalid MetalFX keys cannot inject or duplicate an executable" {
+    let saved = saved_games([])
+    saved.metalfx.push("/not-listed.exe")
+    assert validate_list(saved).is_some()
+    saved.games.push("/not-listed.exe")
+    assert validate_list(saved).is_none()
+    saved.metalfx.push("/not-listed.exe")
+    assert validate_list(saved).is_some()
+    assert !executable_path("/spoof\u{202e}.exe")
+    assert !executable_path("/multi\u{2028}line.exe")
+}

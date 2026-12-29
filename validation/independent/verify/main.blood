@@ -1,0 +1,108 @@
+namespace replay
+
+// FTE prints one digit after the decimal point for elapsed time and rate.
+priv fn tenths(s: str) -> u64 {
+    let fields = s.split(".")
+    if fields.len() != 2 || fields[0].is_empty() || fields[0].len() > 6 || fields[1].len() != 1 { return 0 }
+    let whole = std.num.parse_u64(fields[0]) ?? 1000000
+    let fraction = std.num.parse_u64(fields[1]) ?? 10
+    if whole >= 1000000 || fraction >= 10 { return 0 }
+    whole * 10 + fraction
+}
+
+priv fn read_rate(line: str) -> Option<str> {
+    let words = line.trim().split(" ").filter { w => !w.is_empty() }
+    if words.len() != 8 || words[2] != "4528" || words[3] != "frames" ||
+       words[5] != "seconds" || words[7] != "fps" { return .None }
+    let duration = tenths(words[4])
+    let rate = tenths(words[6])
+    if duration == 0 || rate == 0 { return .None }
+    // Require a compatible frame count after rounding each printed number.
+    let twice_frames: u64 = 4528 * 400
+    if (duration * 2 - 1) * (rate * 2 - 1) > twice_frames ||
+       (duration * 2 + 1) * (rate * 2 + 1) < twice_frames { return .None }
+    .Some("frames=4528 seconds=${words[4]} internal_fps=${words[6]}")
+}
+
+// Match checkpoints in sequence, fail closed if the game restarted or the
+// replay ended early. A DLL in the process isn't sufficient by itself.
+priv fn result(route: str, log: str, trace: str) -> str {
+    let is_dxmt = route == "dxmt"
+    let uses_vulkan = trace.contains("Using the Vulkan renderer for d3d10/11 applications.")
+    let has_metal = trace.contains("winemetal.dll")
+    if trace.contains("GL_INVALID_") || trace.contains("DXGI_ERROR_") ||
+       trace.contains("VK_ERROR_DEVICE_LOST") || trace.contains("err:d3d:") {
+        return "reject=graphics-error"
+    }
+    if route == "native" {
+        if !trace.contains("cache=") || !trace.contains("guest_status=0\n") ||
+           !trace.contains("width=640 height=480") || trace.contains("frames=0 ") {
+            return "reject=native"
+        }
+    } else if !trace.contains("d3d11.dll") || !trace.contains("fteqw64.exe") {
+        return "reject=modules"
+    } else if is_dxmt {
+        if uses_vulkan || !has_metal || !trace.contains("Using feature level D3D_FEATURE_LEVEL_11_0") {
+            return "reject=dxmt"
+        }
+        for line in trace.lines() {
+            if line.contains("Unloaded module") && line.contains("winemetal.dll") { return "reject=unload" }
+        }
+    } else {
+        if route != "control" && route != "stock" { return "reject=unknown" }
+        if has_metal || !trace.contains("wined3d.dll") || uses_vulkan != (route == "control") {
+            return "reject=wined3d"
+        }
+    }
+    let level = if is_dxmt || route == "native" { "11_0" } else { "9_3" }
+    let stages = [
+        "Engine Version: FTE git-30-c781d13",
+        "Setting windowed mode 640*480 Direct3D11",
+        "D3D11 Feature level: $level",
+        "Direct3D11 renderer initialized",
+        "LibreQuake Version V0.09-beta",
+        "Playing demo from demo1.dem.",
+        "VERSION 1.09 SERVER (22264 CRC)",
+        "Baseless Base Banter"
+    ]
+    let next: u64 = 0
+    let rate: Option<str> = .None
+    for line in log.lines() {
+        let text = line.trim()
+        if text.contains("demo didn't finish loading") ||
+           (text.contains("D3D11 Feature level:") && !text.ends_with(stages[2])) ||
+           (text.contains("Playing demo from ") && !text.ends_with(stages[5])) ||
+           (text.contains("renderer initialized") && !text.ends_with("Direct3D11 renderer initialized")) {
+            return "reject=renderer-or-load"
+        }
+        for i in 0..stages.len() {
+            if text.ends_with(stages[i]) {
+                if i != next { return "reject=checkpoint-order" }
+                next += 1
+            }
+        }
+        if text.ends_with(" fps") {
+            if next != stages.len() || !rate.is_none() { return "reject=ambiguous" }
+            rate = read_rate(text)
+            if rate.is_none() { return "reject=timedemo" }
+        }
+    }
+    let .Some(summary) = rate else { return "reject=incomplete" }
+    "accepted level=$level $summary"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let name = args[0]
+    let dir = args[1]
+    if std.sys.Fs.read_text("$dir/rc")?.trim() != "0" {
+        std.sys.Stdio.write_out("$name reject=guest-exit\n")?
+        return 1
+    }
+    let log = std.sys.Fs.read_text("$dir/fte/qconsole.log")?
+    let trace = std.sys.Fs.read_text("$dir/err")?
+    let report = result(name, log, trace)
+    std.sys.Stdio.write_out("$name $report\n")?
+    if report.starts_with("accepted ") { 0 } else { 1 }
+}

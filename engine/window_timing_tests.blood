@@ -1,0 +1,60 @@
+namespace engine
+
+priv fn wbench_upload(win: ArcWindow, mut source: Vec<u8>, mut output: Vec<u8>, async_mode: bool, frames: u64, seed: u64) -> u64 needs { WindowKit } fails { WFailure } {
+    let target = wneed(win.offscreen, "test texture")?
+    let start = std.perf.now_ns()
+    for n in 0..frames {
+        source[0] = ((seed + n) % 256).to_u8()
+        source[source.len() - 2] = ((seed + n * 3) % 256).to_u8()
+        wupload(win, source, async_mode)?
+    }
+    if !window_drain(win) { fail WFailure { step: "fence" } }
+    let elapsed = std.perf.now_ns() - start
+    WindowKit.read(target, mut output, win.width * 4, warea(win), 0)
+    if output != source { fail WFailure { step: "pixel mismatch" } }
+    elapsed
+}
+
+priv fn wbench(width: u64, height: u64, frames: u64, report: bool) needs { WindowKit, std.sys.Stdio } fails { std.sys.IoError, WFailure } {
+    let win = wopen("hidden", width, height, false, false, false)?
+    defer window_close(move win)
+    let source: Vec<u8> = Vec.filled(width * height * 4, 255)
+    let output: Vec<u8> = Vec.filled(source.len(), 0)
+    for i in 0..width * height {
+        source[4 * i] = (i % 241).to_u8()
+        source[4 * i + 1] = (i % 183).to_u8()
+        source[4 * i + 2] = (i % 113).to_u8()
+    }
+    let _ = wbench_upload(win, mut source, mut output, false, 8, 0)?
+    let _ = wbench_upload(win, mut source, mut output, true, 8, 0)?
+    let serial: Vec<u64> = []
+    let queued: Vec<u64> = []
+    let pairs: u64 = if report { 11 } else { 2 }
+    for n in 0..pairs {
+        let queue_first = n % 2 == 1
+        let a = wbench_upload(win, mut source, mut output, queue_first, frames, n * 2)?
+        let b = wbench_upload(win, mut source, mut output, !queue_first, frames, n * 2 + 1)?
+        let first = if queue_first { b } else { a }
+        let second = if queue_first { a } else { b }
+        serial.push(first)
+        queued.push(second)
+        if report { std.sys.Stdio.write_out("$width,$height,$frames,$n,$first,$second\n")? }
+    }
+    if report {
+        serial.sort()
+        queued.sort()
+        std.sys.Stdio.write_out("frame=${width}x$height serial_median_ns=${serial[5] / frames} queued_median_ns=${queued[5] / frames}\n")?
+    }
+}
+
+test "window upload timing checks the final image for both queue depths" {
+    provide { WindowKit, std.sys.Host } {
+        if (std.sys.Env.var("ARMARC_WINDOW_BENCH") ?? "") == "1" {
+            std.sys.Stdio.write_out("width,height,frames,pair,serial_total_ns,queued_total_ns\n")?
+            wbench(400, 225, 120, true)?
+            wbench(1200, 675, 90, true)?
+        } else {
+            wbench(73, 41, 9, false)?
+        }
+    }
+}

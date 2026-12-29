@@ -1,0 +1,54 @@
+namespace library
+
+priv fn heroic_record(id: str, path: str) -> str {
+    "{\"runner\":\"sideload\",\"app_name\":\"$id\",\"is_installed\":true,\"install\":{\"platform\":\"Windows\",\"executable\":\"$path\"},\"args\":[\"--ignored\"]}"
+}
+
+test "Heroic opens only a sideload ID and rechecks the library after confirmation" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/Test")
+        let app = "/Users/Test/Applications/Heroic.app"
+        let dir = "/Users/Test/Library/Application Support/heroic/sideload_apps"
+        let path = "/Games/Été & #1.EXE"
+        let game = heroic_record("x7-b_A9", path)
+        let data = "{\"games\":[{\"app_name\":\"website\",\"browserUrl\":\"https://example.org\"},$game]}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/library.json", data)?
+        std.sys.Fs.make_dir_all("/Games")?
+        std.sys.Fs.write_atomic(path, "MZ")?
+        assert heroic_target(path).is_none()
+        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+        std.sys.Fs.write_atomic("$app/Contents/Info.plist", "<plist/>")?
+        assert heroic_target(path).is_none()
+        std.sys.Fs.write_atomic("$app/Contents/MacOS/Heroic", "binary")?
+        let .Some(target) = heroic_target(path) else { assert false; return }
+        let .Some(cmd) = heroic_command(target, path) else { assert false; return }
+        assert cmd.program == "/usr/bin/open" && cmd.args.len() == 3
+        assert cmd.args[0] == "-a" && cmd.args[1] == app
+        assert cmd.args[2] == "heroic://launch/sideload/x7-b_A9"
+        std.sys.Fs.write_atomic("$dir/library.json", "$data\n")?
+        assert heroic_command(target, path).is_none()
+        std.sys.Fs.write_atomic("$dir/library.json", data)?
+        std.sys.Fs.write_atomic(path, "")?
+        assert heroic_command(target, path).is_none()
+    }
+}
+
+test "Heroic declines duplicate paths and IDs, non-Windows entries and alternate URLs" {
+    let path = "/Games/one.exe"
+    let game = heroic_record("abc", path)
+    let another = heroic_record("xyz", path)
+    let duplicate = heroic_record("abc", "/Games/two.exe")
+    for item in ["", "{}", "$game,$another", "$duplicate,$game", "$game,$duplicate",
+        game.replace("true", "false"), game.replace("sideload", "legendary"),
+        game.replace("Windows", "Linux"), game.replace(path, "/Other/one.exe"),
+        game.replace("\"args\"", "\"browserUrl\":\"external\",\"args\""),
+        game.replace("\"args\"", "\"launchUrl\":\"external\",\"args\"")] {
+        assert heroic_match("{\"games\":[$item]}", path).is_none()
+    }
+    for id in ["", "a/b", "../a", "a?arg=other", "abc#fragment", "game%20id", "space here", "é"] {
+        let item = heroic_record(id, path)
+        assert heroic_match("{\"games\":[$item]}", path).is_none()
+    }
+    assert heroic_match("not JSON", path).is_none()
+}

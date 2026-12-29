@@ -1,0 +1,61 @@
+namespace library
+
+priv fn starred(pane: SteamPane, id: str) -> bool {
+    for item in pane.stars { if item == id { return true } }
+    false
+}
+
+priv fn filter_library(mut pane: SteamPane) {
+    pane.visible = []
+    let query = std.text.ascii_lower_str(pane.query)
+    let stars: Set<str> = Set.new()
+    for id in pane.stars { let _ = stars.insert(id.clone()) }
+    let found = false
+    pane.page = 0
+    for i in 0..pane.games.len() {
+        let g = pane.games[i]
+        if pane.filter == 1 && !pane.installed.contains(g.id) && !pane.windows.contains(g.id)
+            && !pane.mn.contains(g.id) && !pane.cx.contains(g.id) { continue }
+        if pane.filter == 2 && !stars.contains(g.id) { continue }
+        if !query.is_empty() && !std.text.ascii_lower_str(g.title).contains(query) && g.id != query { continue }
+        if pane.index == i {
+            found = true
+            pane.page = pane.visible.len() / 5 * 5
+        }
+        pane.visible.push(i)
+    }
+    if !found { pane.index = if pane.visible.is_empty() { pane.games.len() } else { pane.visible[0] } }
+}
+
+priv fn load_covers(mut pane: SteamPane) needs { std.sys.Env, std.sys.Fs } {
+    pane.art = ""
+    pane.covers = []
+    if pane.index >= pane.games.len() { return }
+    pane.art = steam_image(pane.games[pane.index].id, "library_hero.jpg")
+    for i in pane.page..std.num.min(pane.page + 5, pane.visible.len()) {
+        pane.covers.push(steam_image(pane.games[pane.visible[i]].id, "library_capsule.jpg"))
+    }
+}
+
+priv fn steam_connect(session: Session, mut pane: SteamPane) -> bool needs { Kit, std.sys.Process, std.sys.Env } {
+    let installed = shortcut_path(pane.client)
+    if session.hidden || !alert(Dialog { header: "Use Steam on this Mac", first: "Cancel",
+        second: if installed { "Open Steam" } else { "Get Steam" },
+        body: "Sign in through Steam and open your Library. Return here and click Refresh.\n\nArmArc reads installed games and a single local profile’s cached game list. Steam controls installs and sign-in. Some titles may be missing. Use Import library for a GetOwnedGames JSON export." }) { return true }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = if installed { [pane.client.clone()] } else { ["https://store.steampowered.com/about/"] }
+    cmd.env = .Some(child_env(.Native, false, false))
+    cmd.timeout_ns = 12000000000
+    let job = run_job(session, cmd, .Inspect)
+    if !job.check.ok && !job.quit { notice("Unable to open Steam", job.check.detail) }
+    !job.quit
+}
+
+priv fn toggle_star(mut store: Store, mut state: Library, id: str) needs { Kit, std.sys.Fs } {
+    let next = preferences(state, .None)
+    next.stars = []
+    for old in state.steam.stars { if old != id { next.stars.push(old.clone()) } }
+    if !starred(state.steam, id) { next.stars.push(id.clone()) }
+    if persist(mut store, next) is .Err(why) { blocked(why) }
+    else { state.steam.stars = next.stars.clone() }
+}

@@ -1,0 +1,84 @@
+namespace engine
+
+// Independent check for the backward worklist. Build small x64 programs
+// with cyclic branches. Every PC is a root, so even disconnected cycles
+// need a correct answer. The oracle scans whole rows to a fixed point.
+@derive(Copy)
+priv struct XOracleStep {
+    a: u8
+    b: u8
+    via: u64
+    falls: bool = true
+    reads: u64 = 0
+    carries: u64 = 0x8c5
+    outside: bool = false
+}
+
+priv fn xlift_scenario(i: u64, n: u64, seed: u64) -> XOracleStep {
+    let cc = (seed / 27) % 16
+    let dest = (seed / 499) % n
+    let delta = ((256 + 2 * dest - 2 * (i + 1)) % 256).to_u8()
+    let choice = if i + 1 == n { 0 } else { seed % 27 }
+    match choice {
+        0 => XOracleStep { a: 0xeb, b: delta, via: dest, falls: false },
+        1 => XOracleStep { a: 0xe2, b: delta, via: dest },
+        2 => XOracleStep { a: 0xff, b: 0xe0, via: n, falls: false, outside: true },
+        3 => XOracleStep { a: 0xff, b: 0xd0, via: n, outside: true },
+        4 | 5 => XOracleStep { a: 0xff, b: 0xc1, via: n, carries: 1 },
+        6 | 7 => XOracleStep { a: 0x11, b: 0xd0, via: n, reads: 1, carries: 0 },
+        8 | 9 => XOracleStep { a: 0x39, b: 0xc0, via: n, carries: 0 },
+        10 => XOracleStep { a: 0xf7, b: 0xe1, via: n, carries: 0xc4 },
+        11 | 12 => XOracleStep { a: 0x89, b: 0xd0, via: n },
+        _ => {
+            let masks: Vec<u64> = [0x800, 1, 0x40, 0x41, 0x80, 4, 0x880, 0x8c0]
+            XOracleStep { a: 0x70 + cc.to_u8(), b: delta, via: dest, reads: masks[cc / 2] }
+        }
+    }
+}
+
+priv fn xlift_oracle(steps: [XOracleStep]) -> Vec<u64> {
+    let before: Vec<u64> = Vec.filled(steps.len(), 0)
+    let after: Vec<u64> = Vec.filled(steps.len(), 0)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..steps.len() {
+            let step = steps[i]
+            let bits: u64 = if step.outside { 0x8c5 } else { 0 }
+            if step.falls { bits |= before[i + 1] }
+            if step.via < steps.len() { bits |= before[step.via] }
+            after[i] = bits
+            let needed = (bits & step.carries) | step.reads
+            if needed != before[i] {
+                changed = true
+                before[i] = needed
+            }
+        }
+    }
+    after
+}
+
+test "xlift matches a dense flag analysis on cyclic graphs" {
+    let base: u64 = 0x140001000
+    let n: u64 = 48
+    let seed: u64 = 19
+    for _ in 0..64 {
+        let bytes: Vec<u8> = []
+        let roots: Vec<u64> = []
+        let steps: Vec<XOracleStep> = []
+        for i in 0..n {
+            seed = seed * 48271 % 2147483647
+            let step = xlift_scenario(i, n, seed)
+            roots.push(base + 2 * i)
+            bytes.push(step.a)
+            bytes.push(step.b)
+            steps.push(step)
+        }
+        let .Ok(g) = xlift(bytes, [5], base, roots) else {
+            assert false
+            return
+        }
+        assert g.ops.len() == n
+        assert g.flags == xlift_oracle(steps)
+    }
+}

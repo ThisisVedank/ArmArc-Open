@@ -1,0 +1,145 @@
+namespace engine
+
+// Immutable textures have one array slice, one mip and a single sample.
+// SysMemPitch is the step between source rows. SysMemSlicePitch is only
+// meaningful for 3D, and no padding is required after the last row.
+priv fn d11_image(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8], at: u64) -> Result<u64, str> {
+    let width = d11_uint(m, at)
+    let height = d11_uint(m, at + 4)
+    if width == 0 || height == 0 || width > 2048 || height > 2048 || width * height > 1048576 {
+        return .Err("D3D11 texture dimensions must be 1..2048 with at most 1,048,576 texels")
+    }
+    if d11_uint(m, at + 8) != 1 || d11_uint(m, at + 12) != 1 || d11_uint(m, at + 16) != 28 ||
+       d11_u64(m, at + 20) != 1 || d11_uint(m, at + 32) != 8 || d11_u64(m, at + 36) != 0 {
+        return .Err("D3D11 needs a single-level immutable RGBA8 UNORM texture bound as a shader resource")
+    }
+    let .Some(initial) = d11_span(s, m, p, regs[8], 16, 1) else {
+        return .Err("D3D11 immutable textures require initial subresource data")
+    }
+    let pitch = d11_uint(m, initial + 8)
+    let row = width * 4
+    if pitch < row { return .Err("D3D11 source pitch is shorter than a texture row") }
+    let span = (height - 1) * pitch + row
+    let .Some(src) = d11_span(s, m, p, d11_u64(m, initial), span, 1) else {
+        return .Err("D3D11 cannot read all texture rows at the supplied pitch")
+    }
+    if regs[9] == 0 { return d11_result(mut regs, 1) }
+    if d11_total(s, D11_TEX) != 0 { return .Err("D3D11 supports one live immutable texture") }
+    if d11_span(s, m, p, regs[9], 8, 2).is_none() { return .Err("D3D11 needs a writable texture pointer") }
+    let data: Vec<u8> = Vec.filled(row * height, 0)
+    if pitch == row {
+        data.copy_from_slice(0, m, src, span)
+    } else {
+        for y in 0..height { data.copy_from_slice(y * row, m, src + y * pitch, row) }
+    }
+    s.image = D11Image { width, height, data: move data }
+    d11_acquire(mut s, D11_TEX, mut regs, mut m, p, regs[9])
+}
+
+priv fn d11_srv(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    if !d11_is(s, regs[2], D11_TEX) {
+        return .Err("D3D11 shader-resource views need a live immutable RGBA8 texture")
+    }
+    if regs[8] != 0 {
+        let .Some(at) = d11_span(s, m, p, regs[8], 24, 1) else {
+            return .Err("D3D11 cannot read D3D11_SHADER_RESOURCE_VIEW_DESC")
+        }
+        let format = d11_uint(m, at)
+        let levels = d11_uint(m, at + 12)
+        if (format != 0 && format != 28) || d11_uint(m, at + 4) != 4 ||
+           d11_uint(m, at + 8) != 0 || (levels != 1 && levels != D11_MASK) {
+            return .Err("D3D11 shader-resource views must select mip zero of the RGBA8 Texture2D")
+        }
+    }
+    if regs[9] == 0 { return d11_result(mut regs, 1) }
+    d11_acquire(mut s, D11_SRV, mut regs, mut m, p, regs[9])
+}
+
+priv fn d11_sampler(mut s: D11State, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    let .Some(at) = d11_span(s, m, p, regs[2], 52, 1) else {
+        return .Err("D3D11 cannot read D3D11_SAMPLER_DESC")
+    }
+    let u = d11_uint(m, at + 4)
+    let w = d11_uint(m, at + 12)
+    if d11_uint(m, at) != 0 || (u != 1 && u != 3) || d11_uint(m, at + 8) != u || (w != 1 && w != 3) {
+        return .Err("D3D11 needs a point sampler with U and V both CLAMP or both WRAP")
+    }
+    let max_anisotropy = d11_uint(m, at + 20)
+    let comparison = d11_uint(m, at + 24)
+    if max_anisotropy == 0 || max_anisotropy > 16 || comparison == 0 || comparison > 8 {
+        return .Err("D3D11 sampler needs MaxAnisotropy 1..16 and ComparisonFunc 1..8")
+    }
+    for i in 0..4 {
+        let bits = std.bytes.load_u32_le(m, at + 28 + i * 4)
+        if (bits & 0x7fffffff) > 0x3f800000 || std.f32.from_bits(bits) < 0.0 {
+            return .Err("D3D11 sampler border colors must be finite and in 0..1")
+        }
+    }
+    let min_lod = std.f32.from_bits(std.bytes.load_u32_le(m, at + 44))
+    let max_lod = std.f32.from_bits(std.bytes.load_u32_le(m, at + 48))
+    if d11_uint(m, at + 16) & 0x7fffffff != 0 || (min_lod.to_bits() & 0x7f800000) == 0x7f800000 ||
+       (max_lod.to_bits() & 0x7f800000) == 0x7f800000 || min_lod > 0.0 || max_lod < 0.0 {
+        return .Err("D3D11 sampler needs zero mip bias and a finite LOD range containing zero")
+    }
+    // Identical immutable sampler states on one device have COM identity,
+    // even if only the context still references the earlier instance.
+    if d11_span(s, m, p, regs[8], 8, 2).is_none() { return .Err("D3D11 needs a writable sampler pointer") }
+    let desc: Vec<u8> = Vec.filled(52, 0)
+    desc.copy_from_slice(0, m, at, 52)
+    for id in D11_SAMPLER..D11_END {
+        if d11_total(s, id) != 0 && s.samplers[id - D11_SAMPLER] == desc {
+            return d11_acquire(mut s, id, mut regs, mut m, p, regs[8])
+        }
+    }
+    let .Some(id) = d11_available(s, D11_SAMPLER, D11_END) else {
+        return .Err("D3D11 supports four live sampler states")
+    }
+    s.samplers[id - D11_SAMPLER] = move desc
+    d11_acquire(mut s, id, mut regs, mut m, p, regs[8])
+}
+
+priv fn d11_sample_slot(mut s: D11State, slot: u64, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    let n = regs[8] & D11_MASK
+    if regs[2] & D11_MASK != 0 || n > 1 {
+        return .Err("D3D11 supports only pixel shader slots t0 and s0")
+    }
+    if n == 0 { return d11_result(mut regs, 0) }
+    if slot == 73 || slot == 75 { // PSGetShaderResources or PSGetSamplers
+        let id = if slot == 75 { s.sampler } else if s.srv { D11_SRV } else { 0 }
+        if id != 0 { return d11_acquire(mut s, id, mut regs, mut m, p, regs[9]) }
+        let .Some(out) = d11_span(s, m, p, regs[9], 8, 2) else {
+            return .Err("D3D11 needs a writable resource or sampler array")
+        }
+        std.bytes.store_u64_le_slice(mut m, out, 0)
+        return d11_result(mut regs, 0)
+    }
+    let .Some(at) = d11_span(s, m, p, regs[9], 8, 1) else {
+        return .Err("D3D11 cannot read the resource or sampler array")
+    }
+    let ptr = d11_u64(m, at)
+    let id = if ptr == 0 { 0u64 } else {
+        let .Some(obj) = d11_id(s, ptr) else { return .Err("Invalid or released D3D11 resource view or sampler") }
+        obj
+    }
+    if slot == 8 {
+        if id != 0 && id != D11_SRV { return .Err("D3D11 t0 needs a shader-resource view") }
+        s.srv = id != 0
+    } else {
+        if id != 0 && id < D11_SAMPLER { return .Err("D3D11 s0 needs a sampler state") }
+        s.sampler = id
+    }
+    d11_result(mut regs, 0)
+}
+
+// Move the byte vector between the resource and the frame without copying
+// pixels during Draw. A newly created texture may replace a released one
+// while its earlier frame still owns the old pixels until the next clear.
+priv fn d11_reset_image(mut s: D11State) {
+    if s.image.data.is_empty() {
+        s.image.data = std.mem.take(mut s.texture)
+    } else {
+        s.texture = []
+    }
+    s.tex_width = 0
+    s.tex_height = 0
+}

@@ -1,0 +1,190 @@
+namespace library
+
+// Only the fixed classes/selectors in this package are callable. NSString
+// and AppKit object ownership never crosses into the data model.
+@repr(transparent)
+@derive(Copy)
+priv struct Obj { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct Rect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Point {
+    x: f64
+    y: f64
+}
+
+priv extern service Kit {
+    fn clock_ns(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    fn push() -> Obj = "objc_autoreleasePoolPush"
+    fn pop(pool: Obj) = "objc_autoreleasePoolPop"
+    fn release(obj: Obj) = "objc_release"
+    fn named(name: std.ffi.CStr) -> Obj = "objc_getClass"
+    @objc("alloc") fn alloc(cls: Obj) -> Obj
+    @objc("new") fn new_obj(cls: Obj) -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, s: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(obj: Obj) -> Option<std.ffi.CStr>
+    @objc("sharedApplication") fn application(cls: Obj) -> Obj
+    @objc("setActivationPolicy:") fn policy(app: Obj, n: i64) -> bool
+    @objc("finishLaunching") fn launch(app: Obj)
+    @objc("activate") fn activate(app: Obj)
+    @objc("updateWindows") fn update(app: Obj)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    fn next_event(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>
+    @objc("dateWithTimeIntervalSinceNow:") fn after(cls: Obj, seconds: f64) -> Obj
+    @objc("sendEvent:") fn dispatch(app: Obj, event: Obj)
+    @objc("type") fn event_type(event: Obj) -> u64
+    @objc("keyCode") fn key(event: Obj) -> u16
+    @objc("modifierFlags") fn mods(event: Obj) -> u64
+    @objc("isARepeat") fn repeat_key(event: Obj) -> bool
+    @objc("window") fn event_window(event: Obj) -> Option<Obj>
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    fn init_window(obj: Obj, move frame: Rect, style: u64, backing: u64, lazy: bool) -> Obj
+    @objc("setReleasedWhenClosed:") fn close_release(win: Obj, release_it: bool)
+    @objc("setTitle:") fn title(obj: Obj, title: Obj)
+    @objc("setTitleVisibility:") fn title_mode(win: Obj, mode: i64)
+    @objc("setTitlebarAppearsTransparent:") fn titlebar(win: Obj, enabled: bool)
+    @objc("setMovableByWindowBackground:") fn movable(win: Obj, enabled: bool)
+    @objc("setBackgroundColor:") fn background(obj: Obj, color: Obj)
+    @objc("setAppearance:") fn appearance(obj: Obj, value: Obj)
+    @objc("appearanceNamed:") fn appearance_named(cls: Obj, name: Obj) -> Option<Obj>
+    @objc("center") fn center(win: Obj)
+    @objc("makeKeyAndOrderFront:") fn show(win: Obj, sender: Option<Obj>)
+    @objc("isVisible") fn visible(win: Obj) -> bool
+    @objc("isHidden") fn hidden(app: Obj) -> bool
+    @objc("hitTest:") fn hit(obj: Obj, move point: Point) -> Option<Obj>
+    @objc("isMiniaturized") fn minimized(win: Obj) -> bool
+    @objc("close") fn close(win: Obj)
+    @objc("contentView") fn content(win: Obj) -> Obj
+    @objc("initWithFrame:") fn init_view(obj: Obj, move frame: Rect) -> Obj
+    @objc("bounds") fn bounds(obj: Obj) -> Rect
+    @objc("setFrame:") fn frame(obj: Obj, move frame: Rect)
+    @objc("addSubview:") fn add(parent: Obj, child: Obj)
+    @objc("removeFromSuperview") fn remove(view: Obj)
+    @objc("setWantsLayer:") fn wants_layer(view: Obj, enabled: bool)
+    @objc("layer") fn layer(view: Obj) -> Obj
+    @objc("setMasksToBounds:") fn clip(layer: Obj, enabled: bool)
+    @objc("setCornerRadius:") fn radius(layer: Obj, n: f64)
+    @objc("setBorderColor:") fn border_color(layer: Obj, cg_color: Obj)
+    @objc("setBorderWidth:") fn border_width(layer: Obj, n: f64)
+    @objc("setNeedsDisplay:") fn dirty(obj: Obj, refresh: bool)
+    @objc("layoutSubtreeIfNeeded") fn layout(obj: Obj)
+    @objc("displayIfNeeded") fn display(obj: Obj)
+    @objc("flush") fn flush(cls: Obj)
+    @objc("colorWithSRGBRed:green:blue:alpha:")
+    fn make_color(cls: Obj, red: f64, green: f64, blue: f64, alpha: f64) -> Obj
+    @objc("CGColor") fn cg_color(obj: Obj) -> Obj
+    @objc("systemFontOfSize:weight:") fn system_font(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("monospacedSystemFontOfSize:weight:") fn mono_font(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("labelWithString:") fn label(cls: Obj, value: Obj) -> Obj
+    @objc("setFont:") fn font(obj: Obj, value: Obj)
+    @objc("setAlignment:") fn alignment(obj: Obj, align: i64)
+    @objc("setTextColor:") fn text_color(obj: Obj, color: Obj)
+    @objc("setLineBreakMode:") fn line_break(obj: Obj, mode: u64)
+    @objc("setUsesSingleLineMode:") fn single_line(obj: Obj, enabled: bool)
+    @objc("setToolTip:") fn tip(view: Obj, text: Obj)
+    @objc("setSelectable:") fn selectable(view: Obj, value: bool)
+    @objc("initWithContentsOfFile:") fn load_image(obj: Obj, path: Obj) -> Option<Obj>
+    @objc("imageWithSystemSymbolName:accessibilityDescription:")
+    fn symbol(cls: Obj, name: Obj, description: Option<Obj>) -> Option<Obj>
+    @objc("configurationWithPointSize:weight:")
+    fn symbol_config(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("imageWithSymbolConfiguration:") fn icon_config(obj: Obj, config: Obj) -> Option<Obj>
+    @objc("imageViewWithImage:") fn image_view(cls: Obj, image: Obj) -> Obj
+    @objc("setImageScaling:") fn image_scaling(view: Obj, mode: u64)
+    @objc("setContentTintColor:") fn tint(view: Obj, color: Obj)
+    @objc("setButtonType:") fn button_type(btn: Obj, mode: u64)
+    @objc("initWithFrame:pullsDown:") fn new_choices(obj: Obj, move rect: Rect, menu: bool) -> Obj
+    @objc("addItemWithTitle:") fn add_choice(obj: Obj, name: Obj)
+    @objc("selectItemAtIndex:") fn select_choice(obj: Obj, index: i64)
+    @objc("indexOfSelectedItem") fn selected_choice(obj: Obj) -> i64
+    @objc("setResolvesAliases:") fn resolve_aliases(obj: Obj, enabled: bool)
+    @objc("setTransparent:") fn transparent(btn: Obj, enabled: bool)
+    @objc("setBordered:") fn bordered(btn: Obj, enabled: bool)
+    @objc("setEnabled:") fn enabled(btn: Obj, enabled: bool)
+    @objc("setState:") fn set_state(btn: Obj, state: i64)
+    @objc("state") fn state(btn: Obj) -> i64
+    @objc("performClick:") fn click(btn: Obj, sender: Option<Obj>)
+    @objc("setAccessibilityLabel:") fn accessibility_label(btn: Obj, text: Obj)
+    @objc("bitmapImageRepForCachingDisplayInRect:") fn bitmap(view: Obj, move rect: Rect) -> Option<Obj>
+    @objc("cacheDisplayInRect:toBitmapImageRep:") fn cache(view: Obj, move rect: Rect, bitmap: Obj)
+    @objc("dictionary") fn dictionary(cls: Obj) -> Obj
+    @objc("representationUsingType:properties:") fn encode(rep: Obj, mode: u64, props: Obj) -> Option<Obj>
+    @objc("writeToFile:atomically:") fn write(data: Obj, path: Obj, atomic: bool) -> bool
+    @objc("openPanel") fn panel(cls: Obj) -> Obj
+    @objc("savePanel") fn save_panel(cls: Obj) -> Obj
+    @objc("setNameFieldStringValue:") fn save_name(obj: Obj, value: Obj)
+    @objc("nameFieldStringValue") fn proposed_name(obj: Obj) -> Obj
+    @objc("setCanCreateDirectories:") fn new_dirs(panel: Obj, enabled: bool)
+    @objc("setExtensionHidden:") fn hide_extension(panel: Obj, hidden: bool)
+    @objc("setAllowsOtherFileTypes:") fn other_types(panel: Obj, allowed: bool)
+    @objc("setCanChooseDirectories:") fn choose_dirs(panel: Obj, enabled: bool)
+    @objc("canChooseDirectories") fn allows_dirs(panel: Obj) -> bool
+    @objc("canChooseFiles") fn allows_files(panel: Obj) -> bool
+    @objc("setCanChooseFiles:") fn choose_files(panel: Obj, enabled: bool)
+    @objc("setAllowsMultipleSelection:") fn multiple(panel: Obj, enabled: bool)
+    @objc("setAllowedFileTypes:") fn allowed(panel: Obj, types: Obj)
+    @objc("arrayWithObject:") fn array(cls: Obj, object: Obj) -> Obj
+    @objc("setMessage:") fn message(obj: Obj, text: Obj)
+    @objc("setPrompt:") fn prompt(obj: Obj, text: Obj)
+    @objc("runModal") fn modal(obj: Obj) -> i64
+    @objc("URL") fn file_url(panel: Obj) -> Option<Obj>
+    @objc("path") fn file_path(url: Obj) -> Option<Obj>
+    @objc("setMessageText:") fn header(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn body(alert: Obj, text: Obj)
+    @objc("addButtonWithTitle:") fn alert_button(alert: Obj, text: Obj) -> Obj
+    @objc("buttons") fn buttons(alert: Obj) -> Obj
+    @objc("count") fn count(items: Obj) -> u64
+    @objc("setPlaceholderString:") fn placeholder(field: Obj, value: Obj)
+    @objc("makeFirstResponder:") fn focus(window: Obj, obj: Obj) -> bool
+    @objc("addSubview:positioned:relativeTo:") fn position(parent: Obj, child: Obj, order: i64, relative: Obj)
+    @objc("stringValue") fn value(field: Obj) -> Obj
+    @objc("setStringValue:") fn set_value(field: Obj, text: Obj)
+    @objc("setAccessoryView:") fn accessory(alert: Obj, view: Obj)
+    @objc("layout") fn layout_alert(alert: Obj)
+    @objc("setHasVerticalScroller:") fn scroll_y(obj: Obj, enabled: bool)
+    @objc("setDocumentView:") fn document(obj: Obj, view: Obj)
+    @objc("setRichText:") fn rich(obj: Obj, enabled: bool)
+    @objc("setEditable:") fn editable(obj: Obj, enabled: bool)
+    @objc("setHorizontallyResizable:") fn resize_x(obj: Obj, enabled: bool)
+    @objc("setVerticallyResizable:") fn resize_y(obj: Obj, enabled: bool)
+    @objc("setTextContainerInset:") fn padding(obj: Obj, move size: Point)
+    @objc("textContainer") fn text_container(obj: Obj) -> Obj
+    @objc("setWidthTracksTextView:") fn text_wrap(obj: Obj, enabled: bool)
+    @objc("setString:") fn set_text(obj: Obj, text: Obj)
+    @objc("sharedWorkspace") fn workspace(cls: Obj) -> Obj
+    @objc("absoluteString") fn absolute_url_string(url: Obj) -> Obj
+    @objc("fileURLWithPath:") fn url(cls: Obj, path: Obj) -> Obj
+    @objc("activateFileViewerSelectingURLs:") fn reveal(obj: Obj, urls: Obj)
+
+    @objc("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:")
+    fn create_bitmap(obj: Obj, planes: Option<Obj>, w: i64, h: i64, bps: i64, spp: i64,
+        alpha: bool, planar: bool, space: Obj, row: i64, bpp: i64) -> Option<Obj>
+    @objc("graphicsContextWithBitmapImageRep:") fn context(cls: Obj, rep: Obj) -> Obj
+    @objc("saveGraphicsState") fn save_context(cls: Obj)
+    @objc("restoreGraphicsState") fn restore_context(cls: Obj)
+    @objc("setCurrentContext:") fn current(cls: Obj, context: Obj)
+    @objc("transform") fn transform(cls: Obj) -> Obj
+    @objc("scaleBy:") fn scale(obj: Obj, value: f64)
+    @objc("concat") fn concatenate(obj: Obj)
+    @objc("bezierPath") fn path(cls: Obj) -> Obj
+    @objc("bezierPathWithRoundedRect:xRadius:yRadius:") fn rounded(cls: Obj, move box: Rect, x: f64, y: f64) -> Obj
+    @objc("moveToPoint:") fn start_path(obj: Obj, move point: Point)
+    @objc("lineToPoint:") fn line(obj: Obj, move point: Point)
+    @objc("curveToPoint:controlPoint1:controlPoint2:") fn curve(obj: Obj, move point: Point, move a: Point, move b: Point)
+    @objc("closePath") fn close_path(obj: Obj)
+    @objc("setFill") fn fill_color(obj: Obj)
+    @objc("fill") fn paint(obj: Obj)
+    @objc("initWithStartingColor:endingColor:") fn gradient(obj: Obj, a: Obj, b: Obj) -> Obj
+    @objc("drawInBezierPath:angle:") fn paint_gradient(obj: Obj, path: Obj, angle: f64)
+    @objc("initWithSize:") fn image_size(obj: Obj, move size: Point) -> Obj
+    @objc("addRepresentation:") fn representation(obj: Obj, rep: Obj)
+}

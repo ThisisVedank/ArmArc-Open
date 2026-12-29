@@ -1,0 +1,122 @@
+namespace engine
+
+priv const WIN_PROCESS_HEAP: u64 = 0x30001
+priv const WIN_MAX_CHUNKS: u64 = 4096
+
+// Live blocks are sorted by address. Gaps are free space. The guest has
+// no access to this metadata and freeing adjacent blocks joins the gap.
+@derive(Copy)
+priv struct WinAllocation {
+    start: u64
+    span: u64
+    size: u64
+    gdi: bool = false
+}
+
+priv fn win_live_index(win: WinState, address: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = win.allocations.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let va = win.allocations[mid].start
+        if va == address { return .Some(mid) }
+        if va < address { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+// Return a 16-byte aligned physical span. A zero-size request still
+// receives a distinct pointer. Check the cap before rounding up.
+priv fn win_chunk(win: WinState, size: u64) -> Option<u64> {
+    if size > win.heap_end - win.heap_start { return .None }
+    .Some((std.num.max(size, 1) + 15) & 0xfffffffffffffff0)
+}
+
+priv fn win_allocate(mut win: WinState, base: u64, mut memory: [u8], perms: [u8], size: u64, zero: bool) -> u64 {
+    if win.allocations.len() >= WIN_MAX_CHUNKS { return 0 }
+    let .Some(span) = win_chunk(win, size) else { return 0 }
+    let start = win.heap_start
+    let i: u64 = 0
+    while i < win.allocations.len() {
+        let live = win.allocations[i]
+        if span <= live.start - start { break }
+        start = live.start + live.span
+        i += 1
+    }
+    if span > win.heap_end - start { return 0 }
+    let .Some(at) = win_span(base, memory.len(), perms, start, span, 3) else { return 0 }
+    let block = WinAllocation { start, span, size }
+    if i == win.allocations.len() {
+        win.allocations.push(block)
+    } else {
+        win.allocations.insert_copy(i, block) catch { std.NotFound => return 0 }
+    }
+    if zero { for j in 0..size { memory[at + j] = 0 } }
+    start
+}
+
+priv fn win_release(mut win: WinState, address: u64, gdi: bool) -> bool {
+    let .Some(i) = win_live_index(win, address) else { return false }
+    if win.allocations[i].gdi != gdi { return false }
+    win.allocations.try_remove(i).is_some()
+}
+
+priv fn win_resize(mut win: WinState, base: u64, mut memory: [u8], perms: [u8], address: u64, size: u64, flags: u64) -> u64 {
+    let .Some(i) = win_live_index(win, address) else { return 0 }
+    let .Some(span) = win_chunk(win, size) else { return 0 }
+    let old = win.allocations[i]
+    if old.gdi { return 0 }
+    let limit = if i + 1 == win.allocations.len() { win.heap_end } else { win.allocations[i + 1].start }
+    let zero = (flags & 8) != 0
+    if span <= limit - address {
+        let .Some(at) = win_span(base, memory.len(), perms, address, span, 3) else { return 0 }
+        if zero && size > old.size {
+            for j in old.size..size { memory[at + j] = 0 }
+        }
+        win.allocations[i] = WinAllocation { start: address, span, size }
+        return address
+    }
+    if (flags & 16) != 0 { return 0 }
+    let .Some(from) = win_span(base, memory.len(), perms, address, old.span, 1) else { return 0 }
+    let dest = win_allocate(mut win, base, mut memory, perms, size, zero)
+    if dest == 0 { return 0 }
+    let to = dest - base
+    // Growth into a separate allocation cannot overlap the original.
+    for j in 0..old.size { memory[to + j] = memory[from + j] }
+    let _ = win_release(mut win, address, false)
+    dest
+}
+
+priv fn win_process_heap(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    if regs[1] != WIN_PROCESS_HEAP { return .Err("$name requires the process heap") }
+    let flags = regs[2] & WIN_MASK
+    let allowed: u64 = if name == "HeapReAlloc" { 25 } else if name == "HeapAlloc" { 9 } else { 1 }
+    if (flags & allowed) != flags { return .Err("Unsupported flags for $name") }
+    let base = regs[XBASE]
+    let arg = regs[8]
+    match name {
+        "HeapAlloc" => {
+            regs[0] = win_allocate(mut win, base, mut memory, perms, arg, (flags & 8) != 0)
+        },
+        "HeapReAlloc" => {
+            regs[0] = win_resize(mut win, base, mut memory, perms, arg, regs[9], flags)
+        },
+        "HeapFree" => {
+            if win_release(mut win, arg, false) {
+                regs[0] = 1
+            } else {
+                regs[0] = 0
+                win.last_error = 87
+            }
+        },
+        "HeapSize" => {
+            if win_live_index(win, arg) is .Some(i) {
+                regs[0] = if win.allocations[i].gdi { std.u64.MAX } else { win.allocations[i].size }
+            } else {
+                regs[0] = std.u64.MAX
+            }
+        },
+        _ => return .Err("Unknown heap service")
+    }
+    .Ok(0)
+}

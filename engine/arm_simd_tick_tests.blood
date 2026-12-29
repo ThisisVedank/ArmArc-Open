@@ -1,0 +1,185 @@
+namespace engine
+
+// One row contains all guest state, all guest memory, the permission map
+// and the tick result together with the caller's FPCR and FPSR afterwards.
+priv fn simd_tick_row(mut rows: std.bytes.Bytes, regs: [u64], memory: [u8],
+                      perms: [u8], status: u64, fpcr: u64, fpsr: u64) {
+    for word in regs { rows.push_u64_le(word) }
+    rows.push_bytes(memory)
+    rows.push_bytes(perms)
+    for word in [status, fpcr, fpsr, 0u64] { rows.push_u64_le(word) }
+}
+
+priv fn simd_tick_driver(count: u64, length: u64) -> str {
+    // Force a non-default rounding mode, default NaNs and flush-to-zero
+    // on the host. Even on a fault, the guest must not leak its FP state.
+    let s = r#".text
+.globl _main
+_main:
+    stp x29, x30, [sp, #-48]!
+    stp x19, x20, [sp, #16]
+    mrs x9, fpcr
+    mrs x10, fpsr
+    stp x9, x10, [sp, #32]
+    adrp x19, LtickRows@PAGE
+    add x19, x19, LtickRows@PAGEOFF
+"#
+    s.push("    mov x20, #$count\n")
+    s.push(r#"LtickNext:
+    mov x9, #0x3400000
+    mov x10, #16
+    msr fpcr, x9
+    msr fpsr, x10
+    mov x0, x19
+    add x1, x19, #512
+    add x2, x1, #16384
+    bl _arc_tick
+    mrs x9, fpcr
+    mrs x10, fpsr
+    add x19, x19, #16384
+    add x19, x19, #528
+    stp x0, x9, [x19]
+    str x10, [x19, #16]
+    add x19, x19, #32
+    subs x20, x20, #1
+    b.ne LtickNext
+    ldp x9, x10, [sp, #32]
+    msr fpcr, x9
+    msr fpsr, x10
+    mov x0, #1
+    adrp x1, LtickRows@PAGE
+    add x1, x1, LtickRows@PAGEOFF
+"#)
+    s.push("    mov x2, #${length & 65535}\n    movk x2, #${length >> 16}, lsl #16\n")
+    s.push(r#"    bl _write
+    mov w0, #0
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    ret
+.data
+.p2align 4
+LtickRows:
+    .incbin "ticks.bin"
+"#)
+    s
+}
+
+priv const SIMD_TICK_BYTES: u64 = 16944
+
+priv fn simd_check_ticks(dir: str, graph: XGraph, base: u64, mode: str, input: [u8], expected: [u8])
+        needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    assert input.len() == expected.len() && input.len() % SIMD_TICK_BYTES == 0
+    std.sys.Fs.write_atomic("$dir/ticks.bin", input)?
+    let .Ok(asm) = assemble_target(graph, base, mode != "spill", mode == "afp") else {
+        assert false
+        return
+    }
+    asm.push(simd_tick_driver(input.len() / SIMD_TICK_BYTES, expected.len()))
+    let program = simd_build(dir, true, asm, mode)?
+    let result = simd_capture(program, expected.len())?
+    if std.bytes.eq(result, expected) { return }
+    for i in 0..result.len() {
+        if result[i] == expected[i] { continue }
+        std.sys.Stdio.eprintln("$mode fixture ${i / SIMD_TICK_BYTES} byte ${i % SIMD_TICK_BYTES}, got ${result[i]}, expected ${expected[i]}")
+        assert false
+        return
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 30000)
+test "ARM SIMD tick preserves guest lanes and host FP state on budget, fault and normal exits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-simd-tick-")?
+        defer { tmp.close_quiet() }
+        let base: u64 = 0x140000000
+        let perms: Vec<u8> = [5, 3, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let memory: Vec<u8> = Vec.filled(16384, 0xa5)
+        let code: Vec<u8> = [
+            0x44,0x0f,0x10,0x3a,       // movups xmm15,[rdx]
+            0x45,0x0f,0x59,0xfa,       // mulps xmm15,xmm10
+            0xf3,0x44,0x0f,0x58,0xf9,  // addss xmm15,xmm1
+            0x44,0x0f,0x2e,0xf9,       // ucomiss xmm15,xmm1
+            // Both conversions saturate, setting the host FPSR.QC bit.
+            0x66,0x45,0x0f,0x6b,0xd7,  // packssdw xmm10,xmm15
+            0x66,0x45,0x0f,0x63,0xd2,  // packsswb xmm10,xmm10
+            0x44,0x0f,0x29,0x39,       // movaps [rcx],xmm15
+            0xf3,0x45,0x0f,0x7f,0x38,  // movdqu [r8],xmm15
+            0xff,0xe0                   // jmp rax
+        ]
+        for j in 0..code.len() { memory[j] = code[j] }
+        // Subnormal, 2.0, signaling NaN, infinity.
+        let data: Vec<u8> = [1,0,0,0, 0,0,0,0x40, 0x45,0x23,0x81,0x7f, 0,0,0x80,0x7f]
+        for j in 0..16 { memory[4097 + j] = data[j] }
+        // Allow direct budget stops at every instruction boundary.
+        let roots = [base, base + 4, base + 8, base + 13, base + 17,
+                     base + 22, base + 27, base + 31, base + 36]
+        let .Ok(graph) = xlift(memory, perms, base, roots) else {
+            assert false
+            return
+        }
+        let steps = roots.len()
+        let misaligned = steps + 1
+        let readonly = steps + 2
+        let overrun = steps + 3
+        let fixtures = overrun + 1
+        let source = std.bytes.Bytes.with_capacity(SIMD_TICK_BYTES * fixtures)
+        let output = std.bytes.Bytes.with_capacity(SIMD_TICK_BYTES * fixtures)
+        let held = std.bytes.Bytes.with_capacity(SIMD_TICK_BYTES)
+        let deferred = std.bytes.Bytes.with_capacity(SIMD_TICK_BYTES)
+        for i in 0..fixtures {
+            let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+            regs[XRIP] = base
+            regs[XBASE] = base
+            regs[XLIMIT] = base + memory.len()
+            regs[XLEFT] = if i <= steps { i } else { steps + 1 }
+            regs[XFLAGS] = 0xcc5
+            regs[0] = XRETURN
+            regs[1] = base + (if i == misaligned { 8193 } else { 8192 })
+            regs[2] = base + (if i == overrun { 16380 } else { 4097 })
+            regs[8] = base + (if i == readonly { 12280 } else { 8209 })
+            regs[26] = 1
+            regs[44] = 0xbf80000040000000
+            regs[45] = 0xbf800000
+            regs[54] = 0xaabbccdd
+            regs[55] = 0x11223344
+            let state = memory.clone()
+            simd_tick_row(mut source, regs, state, perms, 0, 0, 0)
+            if i == 3 {
+                // In the larger blocks below, four steps cover the first
+                // three instructions but cannot cover the second block.
+                regs[XLEFT] = 4
+                simd_tick_row(mut held, regs, state, perms, 0, 0, 0)
+                regs[XLEFT] = 3
+            }
+            let status = xreference(graph.ops, graph.pcmap, mut regs, mut state, perms)
+            let expected: u64 = if i < steps { XBUDGET } else if i == steps { XUNMAPPED } else { XFAULT }
+            assert status == expected
+            if i >= 3 && i != overrun {
+                assert regs[54] == 0xc000000000000003 && regs[55] == 0xffc000007fc12345
+            }
+            if i >= 4 && i != overrun { assert regs[XFLAGS] == 0x400 }
+            if i == 5 { assert regs[44] == 0x0000800080007fff && regs[45] == 0x80007fff80000003 }
+            if i >= 6 && i != overrun {
+                assert regs[44] == 0x807f80030080807f && regs[45] == regs[44]
+            }
+            simd_tick_row(mut output, regs, state, perms, status, 0x3400000, 16)
+            if i == 3 {
+                regs[XLEFT] = 1
+                simd_tick_row(mut deferred, regs, state, perms, XDEFER, 0x3400000, 16)
+            }
+        }
+        let .Ok(regions) = xlift(memory, perms, base, [base, base + 13]) else {
+            assert false
+            return
+        }
+        let afp = simd_test_afp()
+        for mode in ["spill", "live", "afp"] {
+            if mode == "afp" && !afp { continue }
+            simd_check_ticks(tmp.path(), graph, base, mode, source.view_of(), output.view_of())?
+            if mode != "spill" {
+                simd_check_ticks(tmp.path(), regions, base, mode, held.view_of(), deferred.view_of())?
+            }
+        }
+    }
+}

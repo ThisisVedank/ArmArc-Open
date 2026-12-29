@@ -1,0 +1,116 @@
+namespace presentation
+
+priv struct Sample {
+    hz: u64
+    width: u64
+    height: u64
+    visible: u64
+    values: Vec<u64>
+}
+
+priv fn labels() -> Vec<str> {
+    ["guest_millihz", "p50_ns", "p95_ns", "p99_ns", "low1_millihz",
+     "run_ns", "present_ns", "drawable_wait_ns", "present_wait_ns",
+     "present_submit_ns", "present_gpu_ns", "present_gpu_samples", "wall_ns",
+     "present_depth_max", "present_requests", "present_reused", "present_discard_ns"]
+}
+
+priv fn word(raw: [u8], offset: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = (n << 8) | raw[offset + 7 - i].to_u64() }
+    n
+}
+
+priv fn duration(ticks: u64, hz: u64) -> u64 {
+    ticks / hz * 1000000000 + ticks % hz * 1000000000 / hz
+}
+
+// One QPC frequency followed by one timestamp per completed Present call.
+// The first completion starts the clock, leaving frames - 1 intervals.
+priv fn intervals(raw: [u8], frames: u64, run: u64) -> Option<Vec<u64>> {
+    if frames < 2 || frames > 4100 || raw.len() != (frames + 1) * 8 { return .None }
+    let hz = word(raw, 0)
+    if hz == 0 || hz > 10000000000 { return .None }
+    let first = word(raw, 8)
+    let prev = first
+    let spans: Vec<u64> = []
+    for i in 2..=frames {
+        let t = word(raw, i * 8)
+        if t <= prev || t - first > hz * 180 { return .None }
+        let delta = duration(t - prev, hz)
+        if delta == 0 { return .None }
+        spans.push(delta)
+        prev = t
+    }
+    let elapsed = duration(prev - first, hz)
+    if elapsed > run { return .None }
+    spans.sort()
+    let n = frames - 1
+    let slow = (n + 99) / 100
+    let tail: u64 = 0
+    for i in (n - slow)..n { tail += spans[i] }
+    .Some([n * 1000000000000 / elapsed, spans[(n * 50 + 99) / 100 - 1],
+        spans[(n * 95 + 99) / 100 - 1], spans[(n * 99 + 99) / 100 - 1],
+        slow * 1000000000000 / tail])
+}
+
+priv fn counters(stats: str) -> Option<Map<str,u64>> {
+    let fields = Map.new<str,u64>()
+    for token in std.text.split_whitespace(stats) {
+        let kv = token.split("=")
+        if kv.len() != 2 || kv[0].is_empty() || fields.contains(kv[0]) { return .None }
+        let value = if token == "spatial=false" || token == "cache=miss" { 0 }
+            else if token == "cache=hit" { 1 }
+            else {
+                if kv[0] == "spatial" || kv[0] == "cache" { return .None }
+                let parsed: Option<u64> = try std.num.parse_u64(kv[1])
+                let .Some(n) = parsed else { return .None }
+                n
+            }
+        fields.insert(kv[0].clone(), value)
+    }
+    .Some(move fields)
+}
+
+priv fn checked(stats: str, raw: [u8], frames: u64, mode: u64, wall: u64) -> Option<Sample> {
+    let .Some(c) = counters(stats) else { return .None }
+    if wall == 0 || wall > 181000000000 || c.lookup("stdout_bytes") != .Some(raw.len()) ||
+        c.lookup("width") != .Some(768) || c.lookup("height") != .Some(432) ||
+        c.lookup("present_queued") != .Some(mode) { return .None }
+    for key in ["spatial", "guest_status", "present_resizes"] {
+        if c.lookup(key) != .Some(0) { return .None }
+    }
+    for key in ["frames", "present_calls", "present_submitted", "present_completed"] {
+        if c.lookup(key) != .Some(frames) { return .None }
+    }
+    let run = c.lookup("run_ns") ?? 0
+    let present = c.lookup("present_ns") ?? 0
+    let visible = c.lookup("present_visible_count") ?? std.u64.MAX
+    let width = c.lookup("drawable_width") ?? 0
+    let height = c.lookup("drawable_height") ?? 0
+    let depth = c.lookup("present_depth_max") ?? 0
+    let recycled = c.lookup("present_reused") ?? std.u64.MAX
+    if depth == 0 || depth > 3 || c.lookup("present_requests") != .Some(mode * frames) ||
+        (mode == 0 && recycled != 0) || (mode == 1 && (recycled == 0 || recycled >= frames)) { return .None }
+    if present == 0 || present > run || run > wall || visible > frames || width == 0 || height == 0 ||
+        (c.lookup("present_gpu_samples") ?? std.u64.MAX) > frames { return .None }
+    let values: Vec<u64> = []
+    let hz: u64 = 0
+    if frames == 120 {
+        if !std.bytes.eq(raw, "ASTER a8c51f2f\n") { return .None }
+    } else {
+        if c.lookup("cache") != .Some(1) { return .None }
+        if frames == 4100 && c.lookup("sleep_ns") != .Some(0) { return .None }
+        let .Some(times) = intervals(raw, frames, run) else { return .None }
+        hz = word(raw, 0)
+        values = times.clone()
+        let keys = labels()
+        for key in keys[values.len()..keys.len()] {
+            if key == "wall_ns" { values.push(wall); continue }
+            let .Some(n) = c.lookup(key) else { return .None }
+            if n > 1000000000000 { return .None }
+            values.push(n)
+        }
+    }
+    .Some(Sample { hz, width, height, visible, values: move values })
+}

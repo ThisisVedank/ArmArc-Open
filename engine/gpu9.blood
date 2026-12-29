@@ -1,0 +1,304 @@
+namespace engine
+
+priv const GPU9_TRIANGLE_BYTES: u64 = D9_VERTEX_BYTES * 3
+priv const GPU9_LIMIT_BYTES: u64 = GPU9_TRIANGLE_BYTES * D9_TRIANGLES
+
+/// Each of three upload buffers has an independent GPU completion fence.
+/// The host must close the instance after the final render.
+pub struct Gpu9 {
+    pub width: u64
+    pub height: u64
+    pub frames: u64 = 0
+    pub encode_ns: u64 = 0
+    pub submit_ns: u64 = 0
+    pub wait_ns: u64 = 0
+    pub readback_ns: u64 = 0
+    pub gpu_ns: u64 = 0
+    pub gpu_samples: u64 = 0
+    pub last_error: str = ""
+    priv staging: Option<Gpu9Handle> = .None
+    priv staged: bool = false
+    priv area: Gpu9Area
+    priv queue: Gpu9Handle
+    priv pipeline: Option<Gpu9Handle> = .None
+    priv target: Gpu9Handle
+    priv pass: Gpu9Handle
+    priv color: Gpu9Handle
+    priv cache: Gpu9Cache
+    priv capacities: [u64; 3] = [GPU9_LIMIT_BYTES, GPU9_LIMIT_BYTES, GPU9_LIMIT_BYTES]
+    priv streams: [Gpu9Handle; 3]
+    priv pending: [Option<Gpu9Handle>; 3] = [.None, .None, .None]
+}
+
+// Shared surface for renderers that supply their own shader pipelines.
+priv fn gpu9_surface(width: u64, height: u64) -> Gpu9 needs { GpuKit } fails { Gpu9Error } {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        fail Gpu9Error { step: "expected a render target between 1 and 4096 pixels on each axis" }
+    }
+    let pool = GpuKit.push_pool()
+    defer GpuKit.pop_pool(pool)
+    let device = gpu9_require(GpuKit.default_device(), "default Metal device")?
+    defer GpuKit.release(device)
+    let queue = gpu9_require(GpuKit.queue(device), "Metal command queue")?
+    errdefer GpuKit.release(queue)
+    let target = gpu9_target(device, width, height)?
+    errdefer GpuKit.release(target)
+    let pass = gpu9_new(c"MTLRenderPassDescriptor")?
+    errdefer GpuKit.release(pass)
+    let color = gpu9_color0(pass)?
+    GpuKit.set_texture(color, target)
+    GpuKit.load(color, GPU9_CLEAR)
+    GpuKit.store(color, GPU9_STORE)
+    let a = gpu9_require(GpuKit.buffer(device, GPU9_LIMIT_BYTES, GPU9_SHARED), "shared vertex buffer")?
+    errdefer GpuKit.release(a)
+    let b = gpu9_require(GpuKit.buffer(device, GPU9_LIMIT_BYTES, GPU9_SHARED), "shared vertex buffer")?
+    errdefer GpuKit.release(b)
+    let c = gpu9_require(GpuKit.buffer(device, GPU9_LIMIT_BYTES, GPU9_SHARED), "shared vertex buffer")?
+    let area = Gpu9Area { x: 0, y: 0, z: 0, width, height, depth: 1 }
+    Gpu9 { width, height, area, queue, target, pass, color, cache: Gpu9Cache {}, streams: [a, b, c] }
+}
+
+priv fn gpu9_prepare(width: u64, height: u64) -> Gpu9 needs { GpuKit } fails { Gpu9Error } {
+    let gpu = gpu9_surface(width, height)?
+    errdefer gpu9_close(move gpu)
+    let pool = GpuKit.push_pool()
+    defer GpuKit.pop_pool(pool)
+    let device = gpu9_require(GpuKit.device(gpu.queue), "Metal queue device")?
+    gpu.pipeline = .Some(gpu9_pipeline(device)?)
+    gpu
+}
+
+/// Includes the localized Metal shader or pipeline error on failure.
+pub fn gpu9_create(width: u64, height: u64) -> Result<Gpu9, str> needs { GpuKit } {
+    let gpu = gpu9_prepare(width, height) catch {
+        Gpu9Error { step } => return .Err(step.clone())
+    }
+    .Ok(move gpu)
+}
+
+pub fn gpu9_close(move gpu: Gpu9) needs { GpuKit } {
+    let pool = GpuKit.push_pool()
+    defer GpuKit.pop_pool(pool)
+    let _ = gpu9_drain(mut gpu)
+    gpu9_free_cache(mut gpu.cache)
+    for stream in gpu.streams { GpuKit.release(stream) }
+    if gpu.staging is .Some(buffer) { GpuKit.release(buffer) }
+    GpuKit.release(gpu.pass)
+    GpuKit.release(gpu.target)
+    if gpu.pipeline is .Some(pipeline) { GpuKit.release(pipeline) }
+    GpuKit.release(gpu.queue)
+}
+
+priv fn gpu9_validate_vertices(vertices: [u8]) -> bool {
+    if vertices.len() > GPU9_LIMIT_BYTES || vertices.len() % GPU9_TRIANGLE_BYTES != 0 { return false }
+    let offset: u64 = 0
+    while offset < vertices.len() {
+        if !d9_vertex_ok(vertices, offset) { return false }
+        offset += D9_VERTEX_BYTES
+    }
+    true
+}
+
+priv fn gpu9_clear(value: u32) -> Gpu9Clear {
+    Gpu9Clear {
+        r: ((value / 65536) % 256).to_f64() / 255.0,
+        g: ((value / 256) % 256).to_f64() / 255.0,
+        b: (value % 256).to_f64() / 255.0,
+        a: 1.0
+    }
+}
+
+// A retained command owns each vertex slot until the GPU has finished
+// reading it. A new frame may then replace only that slot's bytes.
+priv fn gpu9_retire(mut gpu: Gpu9, slot: u64) needs { GpuKit } fails { Gpu9Error } {
+    let .Some(cmd) = gpu.pending[slot] else { return }
+    defer GpuKit.release(cmd)
+    gpu.pending[slot] = .None
+    let start = std.perf.now_ns()
+    if GpuKit.status(cmd) < GPU9_COMPLETED { GpuKit.wait(cmd) }
+    gpu.wait_ns += std.perf.now_ns() - start
+    let status = GpuKit.status(cmd)
+    if status != GPU9_COMPLETED {
+        if GpuKit.error(cmd) is .Some(error) {
+            if GpuKit.describe(error) is .Some(detail) {
+                fail Gpu9Error { step: gpu9_text(detail) }
+            }
+        }
+        fail Gpu9Error { step: "GPU command status $status" }
+    }
+    let begin = GpuKit.gpu_start(cmd)
+    let end = GpuKit.gpu_end(cmd)
+    if begin > 0.0 && end > begin {
+        gpu.gpu_ns += ((end - begin) * 1000000000.0).to_u64()
+        gpu.gpu_samples += 1
+    }
+}
+
+/// Finish all pending GPU work, collect timestamps and report any errors
+/// discovered after gpu9_submit returned.
+pub fn gpu9_drain(mut gpu: Gpu9) -> bool needs { GpuKit } {
+    let pool = GpuKit.push_pool()
+    defer GpuKit.pop_pool(pool)
+    let ok = true
+    for i in 0..3 {
+        let slot = (gpu.frames % 3 + i) % 3
+        gpu9_retire(mut gpu, slot) catch {
+            Gpu9Error { step } => {
+                if ok { gpu.last_error = step.clone() }
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+priv fn gpu9_valid_size(gpu: Gpu9) -> bool {
+    gpu.width == gpu.area.width && gpu.height == gpu.area.height
+}
+
+// Put the transfer in the render command so the CPU waits only once.
+// Allocate the shared buffer on the first requested readback. Direct
+// display never needs it. getBytes can still read a frame without a blit.
+priv fn gpu9_stage(mut gpu: Gpu9, cmd: Gpu9Handle) -> bool needs { GpuKit } {
+    let row = gpu.width * 4
+    let image = row * gpu.height
+    if gpu.staging is .None {
+        let .Some(device) = GpuKit.device(gpu.queue) else { return false }
+        gpu.staging = GpuKit.buffer(device, image, GPU9_SHARED)
+    }
+    let .Some(dst) = gpu.staging else { return false }
+    let .Some(blit) = GpuKit.blit(cmd) else { return false }
+    let origin = Gpu9Triple { x: 0, y: 0, z: 0 }
+    let size = Gpu9Triple { x: gpu.width, y: gpu.height, z: 1 }
+    GpuKit.stage(blit, gpu.target, 0, 0, move origin, move size, dst, 0, row, image)
+    GpuKit.end_encoding(blit)
+    true
+}
+
+// An opaque-only frame fits in the original buffers. Grow a slot only
+// after its fence completes and only for a larger, validated UV stream.
+priv fn gpu9_stream(mut gpu: Gpu9, slot: u64, len: u64) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    if len > gpu.capacities[slot] {
+        let device = gpu9_require(GpuKit.device(gpu.queue), "Metal queue device")?
+        let capacity = D9_TRIANGLES * 3 * D9_UV_BYTES
+        let larger = gpu9_require(GpuKit.buffer(device, capacity, GPU9_SHARED), "UV vertex buffer")?
+        GpuKit.release(gpu.streams[slot])
+        gpu.streams[slot] = larger
+        gpu.capacities[slot] = capacity
+    }
+    gpu.streams[slot]
+}
+
+priv fn gpu9_encode(mut gpu: Gpu9, clear: u32, vertices: [u8], batches: [D9Batch], textures: [u8], readback: bool) needs { GpuKit } fails { Gpu9Error } {
+    if !gpu9_valid_size(gpu) { fail Gpu9Error { step: "unexpected render target dimensions" } }
+    let start = std.perf.now_ns()
+    let pipeline = gpu9_require(gpu.pipeline, "uninitialized D3D9 pipeline")?
+    let indices = gpu9_batch_indices(vertices, batches, textures)?
+    let pool = GpuKit.push_pool()
+    defer GpuKit.pop_pool(pool)
+    let before_fence = std.perf.now_ns()
+    let slot = gpu.frames % 3
+    gpu9_retire(mut gpu, slot)?
+    let after_fence = std.perf.now_ns()
+    let stream = gpu9_stream(mut gpu, slot, vertices.len())?
+    let bindings = gpu9_bindings(mut gpu.cache, gpu.queue, batches, textures, indices)?
+    if !vertices.is_empty() {
+        let .Some(dest) = GpuKit.contents(stream) else { fail Gpu9Error { step: "shared vertex mapping" } }
+        let _ = GpuKit.copy(dest, vertices, vertices.len())
+    }
+    GpuKit.clear(gpu.color, gpu9_clear(clear))
+    let cmd = gpu9_require(GpuKit.command_buffer(gpu.queue), "command buffer")?
+    let encoder = gpu9_require(GpuKit.render(cmd, gpu.pass), "render command encoder")?
+    if !vertices.is_empty() {
+        GpuKit.set_vertices(encoder, stream, 0, 0)
+        if batches.is_empty() {
+            GpuKit.set_pipeline(encoder, pipeline)
+            let size = [gpu.width.to_u32(), gpu.height.to_u32()]
+            GpuKit.set_vs_bytes(encoder, size, 8, 1)
+            GpuKit.draw(encoder, GPU9_TRIANGLES, 0, vertices.len() / D9_VERTEX_BYTES)
+        } else {
+            gpu9_render_batches(encoder, gpu.width, gpu.height, batches, bindings)
+        }
+    }
+    GpuKit.end_encoding(encoder)
+    let staged = readback && gpu9_stage(mut gpu, cmd)
+    gpu.staged = staged
+    gpu.pending[slot] = .Some(GpuKit.retain(cmd))
+    let encoded = std.perf.now_ns()
+    GpuKit.commit(cmd)
+    let submitted = std.perf.now_ns()
+    gpu.encode_ns += (before_fence - start) + (encoded - after_fence)
+    gpu.submit_ns += submitted - encoded
+    gpu.frames += 1
+}
+
+priv fn gpu9_commit(mut gpu: Gpu9, clear: u32, vertices: [u8], batches: [D9Batch], textures: [u8], readback: bool) -> bool needs { GpuKit } {
+    gpu9_encode(mut gpu, clear, vertices, batches, textures, readback) catch {
+        Gpu9Error { step } => {
+            gpu.last_error = step.clone()
+            return false
+        }
+    }
+    gpu.last_error = ""
+    true
+}
+
+/// Submit a full cleared frame. The window presenter may sample gpu.target
+/// on gpu.queue immediately after this call, before the next submission.
+pub fn gpu9_submit(mut gpu: Gpu9, clear: u32, vertices: [u8]) -> bool needs { GpuKit } {
+    gpu9_commit(mut gpu, clear, vertices, [], [], false)
+}
+
+/// Batches index immutable frame snapshots. Empty batches use the
+/// tightly packed untextured path and require an empty texture buffer.
+pub fn gpu9_submit_batches(mut gpu: Gpu9, clear: u32, vertices: [u8], batches: [D9Batch], textures: [u8]) -> bool needs { GpuKit } {
+    if batches.is_empty() && textures.is_empty() { return gpu9_submit(mut gpu, clear, vertices) }
+    gpu9_commit(mut gpu, clear, vertices, batches, textures, false)
+}
+
+priv fn gpu9_download(gpu: Gpu9, mut bgra: [u8]) needs { GpuKit } {
+    if gpu.staged {
+        if gpu.staging is .Some(buffer) {
+            if GpuKit.contents(buffer) is .Some(src) {
+                let _ = GpuKit.download(mut bgra, src, bgra.len())
+                return
+            }
+        }
+    }
+    let area = gpu.area
+    GpuKit.read(gpu.target, mut bgra, gpu.width * 4, move area, 0)
+}
+
+priv fn gpu9_readback(mut gpu: Gpu9, mut bgra: [u8]) -> bool needs { GpuKit } {
+    if !gpu9_valid_size(gpu) || bgra.len() != gpu.width * gpu.height * 4 || gpu.frames == 0 {
+        gpu.last_error = "unexpected BGRA frame dimensions or no rendered frame"
+        return false
+    }
+    if !gpu9_drain(mut gpu) { return false }
+    let pool = GpuKit.push_pool()
+    defer GpuKit.pop_pool(pool)
+    let start = std.perf.now_ns()
+    gpu9_download(gpu, mut bgra)
+    gpu.readback_ns += std.perf.now_ns() - start
+    true
+}
+
+/// Consume one complete cleared triangle list and return top-down BGRA8.
+/// The X8R8G8B8 target exposes alpha as 255. Failed draws leave bgra intact.
+pub fn gpu9_draw(mut gpu: Gpu9, clear: u32, vertices: [u8], mut bgra: [u8]) -> bool needs { GpuKit } {
+    gpu9_capture(mut gpu, clear, vertices, [], [], mut bgra)
+}
+
+pub fn gpu9_draw_batches(mut gpu: Gpu9, clear: u32, vertices: [u8], batches: [D9Batch], textures: [u8], mut bgra: [u8]) -> bool needs { GpuKit } {
+    if batches.is_empty() && textures.is_empty() { return gpu9_draw(mut gpu, clear, vertices, mut bgra) }
+    gpu9_capture(mut gpu, clear, vertices, batches, textures, mut bgra)
+}
+
+priv fn gpu9_capture(mut gpu: Gpu9, clear: u32, vertices: [u8], batches: [D9Batch], textures: [u8], mut bgra: [u8]) -> bool needs { GpuKit } {
+    if !gpu9_valid_size(gpu) || bgra.len() != gpu.width * gpu.height * 4 {
+        gpu.last_error = "unexpected BGRA frame dimensions"
+        return false
+    }
+    if !gpu9_commit(mut gpu, clear, vertices, batches, textures, true) { return false }
+    gpu9_readback(mut gpu, mut bgra)
+}

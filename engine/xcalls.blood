@@ -1,0 +1,213 @@
+namespace engine
+
+// Follow only straight-line setup within one already lifted basic block.
+// At most four generations of callbacks can introduce further roots.
+priv const XCALL_WINDOW: u64 = 48
+priv const XCALL_LIMIT: u64 = 64
+priv const XCALL_ROUNDS: u64 = 4
+
+priv fn xc_slots(m: XModule) -> Set<u64> {
+    let slots: Set<u64> = Set.new()
+    for f in m.imports {
+        if f.dll != "user32.dll" { continue }
+        if f.name == "RegisterClassA" || f.name == "RegisterClassW" ||
+                f.name == "RegisterClassExA" || f.name == "RegisterClassExW" {
+            let _ = slots.insert(f.slot)
+        }
+    }
+    slots
+}
+
+priv fn xc_rip(op: XIns, arg: XArg) -> Option<u64> {
+    if arg.tag != 3 || arg.reg != 17 || arg.index != 16 || arg.width != 8 { return .None }
+    .Some((op.pc + op.size).wrapping_add(arg.value))
+}
+
+// Stop at calls, branches, register effects with implicit operands and
+// any entry edge. No inference across merged control flow or stack changes.
+priv fn xc_start(g: XGraph, call: u64) -> u64 {
+    let i = call
+    while i > 0 && call - i < XCALL_WINDOW && !g.blocks.contains(g.ops[i].pc) {
+        let op = g.ops[i - 1]
+        if op.pc + op.size != g.ops[i].pc { break }
+        match op.kind {
+            "mov" | "lea" | "nop" | "cmp" | "test" |
+            "movaps" | "movups" | "movapd" | "movupd" | "movdqa" | "movdqu" |
+            "movsd" | "movss" | "movd" | "movq" => {},
+            _ => break
+        }
+        i -= 1
+    }
+    i
+}
+
+// Check only an exact IAT operand, a single imported JMP thunk, or a
+// register loaded from that IAT slot in the same straight-line sequence.
+priv fn xc_registration(g: XGraph, slots: Set<u64>, start: u64, call: u64) -> bool {
+    let op = g.ops[call]
+    if op.dst.tag == 3 {
+        let .Some(slot) = xc_rip(op, op.dst) else { return false }
+        return slots.contains(slot)
+    }
+    if op.dst.tag == 2 {
+        let .Some(at) = g.pcmap.lookup(op.dst.value) else { return false }
+        let thunk = g.ops[at]
+        if thunk.kind != "jmp" { return false }
+        let .Some(slot) = xc_rip(thunk, thunk.dst) else { return false }
+        return slots.contains(slot)
+    }
+    if op.dst.tag != 1 { return false }
+    let reg = op.dst.reg
+    let i = call
+    while i > start {
+        i -= 1
+        let prev = g.ops[i]
+        if !xc_writes(prev, reg) { continue }
+        if prev.kind != "mov" || prev.dst.width != 8 { return false }
+        if prev.src.tag == 1 { reg = prev.src.reg; continue }
+        let .Some(slot) = xc_rip(prev, prev.src) else { return false }
+        return slots.contains(slot)
+    }
+    false
+}
+
+priv fn xc_writes(op: XIns, reg: u64) -> bool {
+    (op.dst.tag == 1 || op.dst.tag == 4) && op.dst.reg == reg &&
+        op.kind != "cmp" && op.kind != "test"
+}
+
+// Track the register stored into lpfnWndProc back to its last definition.
+// A literal is a candidate only when it flows to the exact callback field.
+priv fn xc_definition(g: XGraph, start: u64, store: u64, source: XArg) -> Option<u64> {
+    if source.tag == 2 && source.width == 8 { return .Some(source.value) }
+    if source.tag != 1 || source.width != 8 { return .None }
+    let reg = source.reg
+    let i = store
+    while i > start {
+        i -= 1
+        let op = g.ops[i]
+        if !xc_writes(op, reg) { continue }
+        if op.kind == "lea" && op.dst.width == 8 { return xc_rip(op, op.src) }
+        if op.kind != "mov" { return .None }
+        if op.src.tag == 2 && op.dst.width == 4 { return .Some(op.src.value & 0xffffffff) }
+        if op.dst.width != 8 { return .None }
+        if op.src.tag == 2 { return .Some(op.src.value) }
+        if op.src.tag != 1 { return .None }
+        reg = op.src.reg
+    }
+    .None
+}
+
+// An immutable class object can contain a pointer fixed by the linker.
+// Inspect exactly one aligned field only if the entire common 72-byte
+// class layout lies on read-only, non-code pages of this image.
+priv fn xc_constant(m: XModule, field: u64) -> Option<u64> {
+    if field < 8 || field - 8 < m.base || field % 8 != 0 { return .None }
+    let at = field - 8 - m.base
+    if at >= m.bytes.len() || m.bytes.len() - at < 72 { return .None }
+    let first = at / 4096
+    let last = (at + 71) / 4096
+    if last >= m.permissions.len() || m.permissions[first] != 1 || m.permissions[last] != 1 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(m.bytes, at + 8))
+}
+
+// Win64 RCX points at WNDCLASS or WNDCLASSEX. Both have the eight-byte
+// function pointer at offset 8. Track [RCX+8] backwards through copies
+// and simple base+displacement LEAs. Base 16 denotes an absolute address.
+priv fn xc_procedure(m: XModule, g: XGraph, start: u64, call: u64) -> Option<u64> {
+    let base: u64 = 1
+    let field: u64 = 8
+    let i = call
+    while i > start {
+        i -= 1
+        let op = g.ops[i]
+        if op.kind == "cmp" || op.kind == "test" || op.kind == "nop" { continue }
+        if op.dst.tag == 3 {
+            if op.dst.index != 16 { return .None }
+            let dst_base = op.dst.reg
+            let address = op.dst.value
+            if dst_base == 17 {
+                dst_base = 16
+                address = (op.pc + op.size).wrapping_add(address)
+            }
+            // An unrelated base may alias the field. A partial write may
+            // leave a new pointer. Neither is safe to interpret statically.
+            if dst_base != base { return .None }
+            if address == field && op.dst.width == 8 && op.kind == "mov" {
+                return xc_definition(g, start, i, op.src)
+            }
+            if address.wrapping_sub(field) < 8 || field.wrapping_sub(address) < op.dst.width {
+                return .None
+            }
+        }
+        if !xc_writes(op, base) { continue }
+        if op.kind == "mov" && op.src.tag == 2 && (op.dst.width == 4 || op.dst.width == 8) {
+            base = 16
+            let address = if op.dst.width == 4 { op.src.value & 0xffffffff } else { op.src.value }
+            field = field.wrapping_add(address)
+        } else if op.dst.width != 8 {
+            return .None
+        } else if op.kind == "mov" && op.src.tag == 1 {
+            base = op.src.reg
+        } else if op.kind == "lea" && op.src.index == 16 {
+            base = op.src.reg
+            field = field.wrapping_add(op.src.value)
+            if base == 17 {
+                base = 16
+                field = field.wrapping_add(op.pc + op.size)
+            }
+        } else { return .None }
+        if base == 16 && xc_constant(m, field) is .Some(target) { return .Some(target) }
+    }
+    .None
+}
+
+priv fn xc_executable(m: XModule, pc: u64) -> bool {
+    if pc < m.base || pc - m.base >= m.bytes.len() { return false }
+    let page = (pc - m.base) / 4096
+    page < m.permissions.len() && (m.permissions[page] & 6) == 4
+}
+
+/// Expand a validated entry graph with statically identified Win64 window
+/// procedures. Analysis never calls a guest or follows an arbitrary pointer.
+pub fn xcallback_graph(m: XModule, terminal: Set<u64>, move initial: XGraph) -> Result<XGraph, str> {
+    let slots = xc_slots(m)
+    if slots.is_empty() { return .Ok(move initial) }
+    let graph = move initial
+    let roots: Vec<u64> = []
+    for op in graph.ops {
+        if graph.blocks.contains(op.pc) { roots.push(op.pc) }
+    }
+    let found: Set<u64> = Set.new()
+    let rounds: u64 = 0
+    loop {
+        let changed = false
+        for i in 0..graph.ops.len() {
+            let op = graph.ops[i]
+            if op.kind != "call" && op.kind != "jmp" { continue }
+            let start = xc_start(graph, i)
+            if i == start || !xc_registration(graph, slots, start, i) { continue }
+            let .Some(pc) = xc_procedure(m, graph, start, i) else { continue }
+            if !found.insert(pc) { continue }
+            if found.len() > XCALL_LIMIT { return .Err("Too many window procedure addresses") }
+            if !xc_executable(m, pc) {
+                return .Err("Window procedure ${xlift_address(pc)} is outside nonwritable executable guest memory")
+            }
+            if graph.blocks.contains(pc) { continue }
+            roots.push(pc)
+            changed = true
+        }
+        if !changed { return .Ok(move graph) }
+        if rounds >= XCALL_ROUNDS { return .Err("Too many nested window procedure registrations") }
+        rounds += 1
+        // Re-run the ordinary lifter with all old and new roots together.
+        // This also rejects transfers into the middle of any instruction,
+        // including overlaps between independently identified callbacks.
+        match move xlift_bound(m.bytes, m.permissions, m.base, roots, terminal) {
+            .Ok(next) => graph = move next,
+            .Err(reason) => return .Err("Window procedure lift failed: $reason")
+        }
+    }
+}

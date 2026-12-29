@@ -1,0 +1,132 @@
+namespace engine
+
+// Paint at twice the logical size for Retina. NSImageView preserves the
+// terminal's aspect ratio when the user resizes the window.
+priv const TERM_COLUMNS: u64 = 90
+priv const TERM_ROWS: u64 = 32
+priv const TERM_PAD: u64 = 36
+priv const TERM_DX: u64 = 20
+priv const TERM_DY: u64 = 42
+priv const TERM_W: u64 = TERM_COLUMNS * TERM_DX + 2 * TERM_PAD
+priv const TERM_H: u64 = TERM_ROWS * TERM_DY + 2 * TERM_PAD
+
+priv fn term_new() -> vt.Terminal {
+    let config = vt.Config.new(TERM_ROWS, TERM_COLUMNS)
+    config.scrollback = .Disabled
+    let term = vt.Terminal.with_config(config)
+    term.sink.kitty = vt.KittyGraphicsStore.with_limit(0)
+    term.palette.base_bg = vt.Rgb.new(18, 21, 26)
+    term.palette.base_fg = vt.Rgb.new(237, 243, 249)
+    term.palette.base_cursor = vt.Rgb.new(106, 247, 202)
+    term
+}
+
+priv fn term_rgb(term: vt.Terminal, value: vt.Color, default_color: vt.ColorTarget) -> vt.Rgb {
+    match value {
+        .Default => term.palette_color(default_color),
+        .Indexed(n) => term.palette_color(.Palette(n)),
+        .Rgb { r, g, b } => vt.Rgb.new(r, g, b)
+    }
+}
+
+priv fn term_color(cls: WObject, color: vt.Rgb) -> WObject needs { ConsoleKit } {
+    ConsoleKit.color(cls, color.r.to_f64() / 255.0, color.g.to_f64() / 255.0, color.b.to_f64() / 255.0, 1.0)
+}
+
+priv fn term_rect(cls: WObject, color: WObject, x: u64, y: u64, width: u64, height: u64) needs { ConsoleKit } {
+    ConsoleKit.fill(color)
+    ConsoleKit.box(cls, WRect { x: x.to_f64(), y: y.to_f64(), w: width.to_f64(), h: height.to_f64() })
+}
+
+priv fn term_glyph(term: vt.Terminal, row: u64, col: u64) -> str {
+    let cell = term.cell(row, col)
+    match cell.content() {
+        .Grapheme(_) => term.grapheme_at(row, col),
+        .Scalar(cp) => {
+            if cp <= 32 { return "" }
+            let b = std.bytes.Bytes.with_capacity(4)
+            let _ = b.push_scalar(cp)
+            b.to_str() ?? ""
+        },
+        _ => ""
+    }
+}
+
+priv fn term_draw(term: vt.Terminal, bitmap: WObject) needs { WindowKit, ConsoleKit } fails { WFailure } {
+    let gc = wclass(c"NSGraphicsContext")?
+    let context = wneed(ConsoleKit.context(gc, bitmap), "console context")?
+    ConsoleKit.save(gc)
+    defer ConsoleKit.restore(gc)
+    ConsoleKit.current(gc, context)
+    let colors = wclass(c"NSColor")?
+    let path = wclass(c"NSBezierPath")?
+    let fonts = wclass(c"NSFont")?
+    let normal = ConsoleKit.mono(fonts, 32.0, 0.0)
+    let heavy = ConsoleKit.mono(fonts, 32.0, 0.4)
+    let attrs = wnew(c"NSMutableDictionary")?
+    defer WindowKit.release(attrs)
+    let font_key = wstring("NSFont")?
+    let ink_key = wstring("NSColor")?
+    let base = term.palette_color(.Background)
+    term_rect(path, term_color(colors, base), 0, 0, TERM_W, TERM_H)
+    for row in 0..TERM_ROWS {
+        let y = TERM_H - TERM_PAD - (row + 1) * TERM_DY
+        for col in 0..TERM_COLUMNS {
+            let x = TERM_PAD + col * TERM_DX
+            let style = term.style_at(row, col)
+            if style.is_default() && !term.modes.reverse_video { continue }
+            let swap = style.has_attr(vt.ATTR_REVERSE) != term.modes.reverse_video
+            let bg = if swap { term_rgb(term, style.fg(), .Foreground) } else { term_rgb(term, style.bg(), .Background) }
+            if bg != base {
+                term_rect(path, term_color(colors, bg), x, y, TERM_DX, TERM_DY)
+            }
+        }
+        // Fill the whole row before drawing any glyph. Drawing the second
+        // cell of a wide glyph afterwards would cover its right half.
+        for col in 0..TERM_COLUMNS {
+            let x = TERM_PAD + col * TERM_DX
+            let style = term.style_at(row, col)
+            if style.has_attr(vt.ATTR_HIDDEN) { continue }
+            let text = term_glyph(term, row, col)
+            if text.is_empty() && style.underline == .None && !style.has_attr(vt.ATTR_STRIKE) { continue }
+            let swap = style.has_attr(vt.ATTR_REVERSE) != term.modes.reverse_video
+            let fg = if swap { term_rgb(term, style.bg(), .Background) } else { term_rgb(term, style.fg(), .Foreground) }
+            let ink = term_color(colors, fg)
+            if !text.is_empty() {
+                ConsoleKit.set(attrs, if style.has_attr(vt.ATTR_BOLD) { heavy } else { normal }, font_key)
+                ConsoleKit.set(attrs, ink, ink_key)
+                ConsoleKit.glyph(wstring(text)?, WSize { w: x.to_f64(), h: y.to_f64() + 1.0 }, attrs)
+            }
+            if style.underline != .None { term_rect(path, ink, x, y + 2, TERM_DX, 2) }
+            if style.has_attr(vt.ATTR_STRIKE) { term_rect(path, ink, x, y + TERM_DY / 2, TERM_DX, 2) }
+        }
+    }
+    let at = term.cursor()
+    if term.modes.cursor_visible && at.visible && at.row < TERM_ROWS && at.col < TERM_COLUMNS {
+        let x = TERM_PAD + at.col * TERM_DX
+        let y = TERM_H - TERM_PAD - (at.row + 1) * TERM_DY
+        term_rect(path, term_color(colors, term.palette_color(.Cursor)), x, y, TERM_DX, 4)
+    }
+}
+
+priv fn term_bitmap(term: vt.Terminal) -> WObject needs { WindowKit, ConsoleKit } fails { WFailure } {
+    let space = wstring("NSDeviceRGBColorSpace")?
+    let allocated = wneed(WindowKit.alloc(wclass(c"NSBitmapImageRep")?), "console bitmap allocation")?
+    let bitmap = wneed(ConsoleKit.bitmap(allocated, .None, TERM_W.to_i64(), TERM_H.to_i64(), 8, 4,
+        true, false, space, TERM_W.to_i64() * 4, 32), "console bitmap")?
+    errdefer WindowKit.release(bitmap)
+    term_draw(term, bitmap)?
+    bitmap
+}
+
+priv fn term_present(term: vt.Terminal, view: WObject, window: WObject) needs { WindowKit, ConsoleKit } fails { WFailure } {
+    let bitmap = term_bitmap(term)?
+    defer WindowKit.release(bitmap)
+    let allocated = wneed(WindowKit.alloc(wclass(c"NSImage")?), "console image allocation")?
+    let size = WSize { w: TERM_W.to_f64() / 2.0, h: TERM_H.to_f64() / 2.0 }
+    let image = wneed(ConsoleKit.image(allocated, move size), "console image")?
+    defer WindowKit.release(image)
+    ConsoleKit.representation(image, bitmap)
+    ConsoleKit.show(view, image)
+    ConsoleKit.display(window)
+}

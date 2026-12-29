@@ -1,0 +1,38 @@
+namespace library
+
+test "Windows libraries merge by App ID and installed filtering excludes catalog-only titles" {
+    let pane = SteamPane { client: "/Applications/Steam.app", macnative: "/Applications/MacNative.app" }
+    let a = SteamGame { id: "100", title: "Alpha", build: "4" }
+    let b = SteamGame { id: "200", title: "Beta", build: "5" }
+    let c = SteamGame { id: "300", title: "Charlie", build: "0" }
+    let d = SteamGame { id: "400", title: "Delta", build: "0" }
+    pane.bottle_games = [a.clone(), b.clone()]
+    pane.collection.installed = [b, c]
+    pane.collection.available = [d]
+    pane.imported_list = "ARMARC-STEAM-1\n200\t1\tDuplicate"
+    steam_merge(mut pane, [a], [])
+    assert pane.games.len() == 4 && pane.games[1].title == "Beta"
+    assert !windows_primary(pane, "100") && windows_primary(pane, "200")
+    assert windows_primary(pane, "300") && !windows_primary(pane, "400")
+    assert steam_source(pane, "100") == "Installed on Mac"
+    assert steam_source(pane, "200") == "CrossOver"
+    assert steam_source(pane, "300") == "MacNative"
+    assert steam_source(pane, "400") == "MacNative library"
+    pane.filter = 1
+    filter_library(mut pane)
+    assert pane.visible.len() == 3
+    pane.bottle_games = []
+    pane.collection = MacNativeLibrary {}
+    steam_merge(mut pane, [], [])
+    assert pane.visible.is_empty() && pane.games.len() == 1
+}
+
+test "Explicit shortcuts win over Windows choices and known Windows titles avoid Mac install" {
+    let pane = SteamPane { client: "/Applications/Steam.app" }
+    pane.cached = [SteamGame { id: "550", title: "Example", build: "0", platforms: "windows" }]
+    steam_merge(mut pane, [], [])
+    assert windows_primary(pane, "550") && steam_command(pane, .Play).is_none()
+    assert steam_command(pane, .RemotePlay).is_some()
+    pane.shortcuts = [SteamShortcut { id: "550", path: "/Applications/Example.app" }]
+    assert !windows_primary(pane, "550") && steam_command(pane, .Play).is_some()
+}

@@ -1,0 +1,472 @@
+namespace engine
+
+// All offsets below are relative to data[0], the prefix or opcode at pc.
+// xdecode bounds data to 15 bytes, so field reads also enforce x86's
+// instruction length limit, even when callers supply the whole section.
+@derive(Copy)
+priv struct XdHead {
+    pc: u64
+    rex: u64
+    width: u64
+    word_prefix: bool
+}
+
+priv struct XdPair {
+    next: u64
+    digit: u64
+    named: XArg
+    rm: XArg
+}
+
+priv fn xd_field(data: [u8], at: u64, size: u64, signed: bool) -> Option<u64> {
+    if at > data.len() || size > data.len() - at { return .None }
+    if size == 8 { return .Some(std.bytes.load_u64_le(data, at)) }
+    if size == 4 {
+        let v = std.bytes.load_u32_le(data, at).to_u64()
+        if signed && v >= 0x80000000 { return .Some(0xffffffff00000000 + v) }
+        return .Some(v)
+    }
+    if size == 2 {
+        let v = data[at].to_u64() + data[at + 1].to_u64() * 256
+        if signed && v >= 0x8000 { return .Some(0xffffffffffff0000 + v) }
+        return .Some(v)
+    }
+    if size != 1 { return .None }
+    let v = data[at].to_u64()
+    if signed && v >= 0x80 { return .Some(0xffffffffffffff00 + v) }
+    .Some(v)
+}
+
+priv fn xd_imm(value: u64, width: u64) -> XArg {
+    XArg { tag: 2, value, width }
+}
+
+// The mere presence of REX, including 0x40, hides AH/CH/DH/BH.
+priv fn xd_reg(h: XdHead, reg: u64, width: u64) -> XArg {
+    if width == 1 && h.rex == 0 && reg >= 4 && reg < 8 {
+        return XArg { tag: 4, reg: reg - 4, width }
+    }
+    XArg { tag: 1, reg, width }
+}
+
+// reg_width and rm_width can differ for extending moves. The opcode
+// extension ("digit") uses the unextended three-bit reg field, never REX.R.
+priv fn xd_pair(data: [u8], h: XdHead, at: u64, reg_width: u64, rm_width: u64) -> Option<XdPair> {
+    if at >= data.len() { return .None }
+    let modrm = data[at].to_u64()
+    let mode = modrm / 64
+    let digit = modrm / 8 % 8
+    let low = modrm % 8
+    let named = xd_reg(h, digit + (h.rex & 4) * 2, reg_width)
+    let base = low + (h.rex & 1) * 8
+    let next = at + 1
+    if mode == 3 {
+        return .Some(XdPair { next, digit, named, rm: xd_reg(h, base, rm_width) })
+    }
+    let index: u64 = 16
+    let scale: u64 = 1
+    if low == 4 {
+        if next >= data.len() { return .None }
+        let sib = data[next].to_u64()
+        next += 1
+        // SIB index 4 with REX.X set means r12, not a missing index.
+        let x = sib / 8 % 8 + (h.rex & 2) * 4
+        if x != 4 {
+            index = x
+            scale = 1u64 << (sib / 64)
+        }
+        // mod=00 base 5 always means no base. r13 requires mod=01/10.
+        base = if mode == 0 && sib % 8 == 5 { 16 } else { sib % 8 + (h.rex & 1) * 8 }
+    } else if mode == 0 && low == 5 {
+        base = 17
+    }
+    let value: u64 = 0
+    if mode != 0 || base >= 16 {
+        let size: u64 = if mode == 1 { 1 } else { 4 }
+        let .Some(disp) = xd_field(data, next, size, true) else { return .None }
+        value = disp
+        next += size
+    }
+    let rm = XArg { tag: 3, reg: base, index, scale, value, width: rm_width }
+    .Some(XdPair { next, digit, named, rm })
+}
+
+priv fn xd_zero(h: XdHead, size: u64, kind: str) -> Option<XIns> {
+    .Some(XIns { pc: h.pc, size, kind: kind.clone() })
+}
+
+priv fn xd_one(h: XdHead, size: u64, kind: str, dst: XArg) -> Option<XIns> {
+    .Some(XIns { pc: h.pc, size, kind: kind.clone(), dst })
+}
+
+priv fn xd_two(h: XdHead, size: u64, kind: str, dst: XArg, src: XArg) -> Option<XIns> {
+    .Some(XIns { pc: h.pc, size, kind: kind.clone(), dst, src })
+}
+
+priv fn xd_relative(data: [u8], h: XdHead, at: u64, count: u64, kind: str, cc: u64) -> Option<XIns> {
+    let .Some(disp) = xd_field(data, at, count, true) else { return .None }
+    let size = at + count
+    let target = h.pc.wrapping_add(size).wrapping_add(disp)
+    .Some(XIns { pc: h.pc, size, kind: kind.clone(), dst: xd_imm(target, 8), cc })
+}
+
+priv fn xd_immediate(data: [u8], h: XdHead, at: u64, count: u64, kind: str, dst: XArg) -> Option<XIns> {
+    let .Some(value) = xd_field(data, at, count, count < dst.width) else { return .None }
+    xd_two(h, at + count, kind, dst, xd_imm(value, dst.width))
+}
+
+priv fn xd_group_kind(index: u64) -> str {
+    match index {
+        0 => "add",
+        1 => "or",
+        2 => "adc",
+        3 => "sbb",
+        4 => "and",
+        5 => "sub",
+        6 => "xor",
+        _ => "cmp"
+    }
+}
+
+// 00..3D use a common format: low bits select direction, operand size
+// and the accumulator-immediate forms. Low bits 6 and 7 are other opcodes.
+priv fn xd_alu(data: [u8], h: XdHead, at: u64, opcode: u64) -> Option<XIns> {
+    let op = xd_group_kind(opcode / 8)
+    let width = if opcode % 2 == 0 { 1 } else { h.width }
+    if opcode % 8 >= 4 {
+        return xd_immediate(data, h, at, std.num.min(4, width), op, xd_reg(h, 0, width))
+    }
+    let .Some(p) = xd_pair(data, h, at, width, width) else { return .None }
+    if (opcode & 2) == 0 { return xd_two(h, p.next, op, p.rm, p.named) }
+    xd_two(h, p.next, op, p.named, p.rm)
+}
+
+// Group 2. The count is always a byte, from 1, imm8 or CL.
+priv fn xd_shift(data: [u8], h: XdHead, at: u64, opcode: u64) -> Option<XIns> {
+    let width = if opcode % 2 == 0 { 1 } else { h.width }
+    let .Some(p) = xd_pair(data, h, at, width, width) else { return .None }
+    let op = match p.digit {
+        0 => "rol",
+        1 => "ror",
+        4 => "shl",
+        5 => "shr",
+        7 => "sar",
+        _ => return .None
+    }
+    if opcode == 0xc0 || opcode == 0xc1 {
+        let .Some(count) = xd_field(data, p.next, 1, false) else { return .None }
+        return xd_two(h, p.next + 1, op, p.rm, xd_imm(count, 1))
+    }
+    let count = if opcode < 0xd2 { xd_imm(1, 1) } else { xd_reg(h, 1, 1) }
+    xd_two(h, p.next, op, p.rm, count)
+}
+
+priv fn xd_group3(data: [u8], h: XdHead, at: u64, width: u64) -> Option<XIns> {
+    let .Some(p) = xd_pair(data, h, at, width, width) else { return .None }
+    if p.digit == 0 {
+        return xd_immediate(data, h, p.next, std.num.min(4, width), "test", p.rm)
+    }
+    let op = match p.digit {
+        2 => "not",
+        3 => "neg",
+        4 => "mul",
+        5 => "imul",
+        6 => "div",
+        7 => "idiv",
+        _ => return .None
+    }
+    xd_one(h, p.next, op, p.rm)
+}
+
+priv fn xd_stack_size(h: XdHead) -> u64 {
+    if h.width == 2 { 2 } else { 8 }
+}
+
+// FE and FF include inc/dec. FF also has near absolute indirect
+// calls/jumps and pushes. Far calls and jumps are outside the IR.
+priv fn xd_group45(data: [u8], h: XdHead, at: u64, opcode: u64) -> Option<XIns> {
+    if at >= data.len() { return .None }
+    let digit = data[at] / 8 % 8
+    if opcode == 0xfe && digit > 1 { return .None }
+    let width = match digit {
+        0 | 1 => if opcode == 0xfe { 1 } else { h.width },
+        2 | 4 if !h.word_prefix => 8,
+        6 => xd_stack_size(h),
+        _ => return .None
+    }
+    let .Some(p) = xd_pair(data, h, at, width, width) else { return .None }
+    let op = match p.digit {
+        0 => "inc",
+        1 => "dec",
+        2 => "call",
+        4 => "jmp",
+        _ => "push"
+    }
+    xd_one(h, p.next, op, p.rm)
+}
+
+priv fn xd_group1(data: [u8], h: XdHead, at: u64, opcode: u64) -> Option<XIns> {
+    let width = if opcode == 0x80 { 1 } else { h.width }
+    let .Some(p) = xd_pair(data, h, at, width, width) else { return .None }
+    let count = if opcode == 0x83 { 1 } else { std.num.min(4, width) }
+    xd_immediate(data, h, p.next, count, xd_group_kind(p.digit), p.rm)
+}
+
+priv fn xd_general_pair(data: [u8], h: XdHead, at: u64, opcode: u64) -> Option<XIns> {
+    let width = if opcode % 2 == 0 { 1 } else { h.width }
+    let .Some(p) = xd_pair(data, h, at, width, width) else { return .None }
+    match opcode {
+        0x84 | 0x85 => xd_two(h, p.next, "test", p.rm, p.named),
+        0x86 | 0x87 => xd_two(h, p.next, "xchg", p.rm, p.named),
+        0x88 | 0x89 => xd_two(h, p.next, "mov", p.rm, p.named),
+        0x8a | 0x8b => xd_two(h, p.next, "mov", p.named, p.rm),
+        0x8d if p.rm.tag == 3 => xd_two(h, p.next, "lea", p.named, p.rm),
+        0xc6 | 0xc7 if p.digit == 0 => xd_immediate(data, h, p.next, std.num.min(4, width), "mov", p.rm),
+        _ => .None
+    }
+}
+
+priv fn xd_imul(data: [u8], h: XdHead, at: u64, opcode: u64) -> Option<XIns> {
+    let .Some(p) = xd_pair(data, h, at, h.width, h.width) else { return .None }
+    let count = if opcode == 0x6b { 1 } else { std.num.min(4, h.width) }
+    let .Some(value) = xd_field(data, p.next, count, true) else { return .None }
+    .Some(XIns {
+        pc: h.pc, size: p.next + count, kind: "imul",
+        dst: p.named, src: p.rm, aux: xd_imm(value, h.width)
+    })
+}
+
+priv fn xd_double_shift(data: [u8], h: XdHead, at: u64, op: u64) -> Option<XIns> {
+    let .Some(p) = xd_pair(data, h, at, h.width, h.width) else { return .None }
+    let size = p.next
+    let aux = xd_reg(h, 1, 1)
+    if op % 2 == 0 {
+        let .Some(count) = xd_field(data, p.next, 1, false) else { return .None }
+        aux = xd_imm(count, 1)
+        size += 1
+    }
+    let kind = if op < 0xac { "shld" } else { "shrd" }
+    .Some(XIns { pc: h.pc, size, kind: move kind, dst: p.rm, src: p.named, aux })
+}
+
+// The explicit operands preserve the memory accesses and accumulator
+// width. Advancing RSI/RDI and consuming RCX are implicit in the kind.
+priv fn xd_string(h: XdHead, size: u64, opcode: u64, repeated: bool) -> Option<XIns> {
+    let width = if opcode % 2 == 0 { 1 } else { h.width }
+    let di = XArg { tag: 3, reg: 7, width }
+    let si = XArg { tag: 3, reg: 6, width }
+    let ax = xd_reg(h, 0, width)
+    match opcode {
+        0xa4 | 0xa5 if repeated => xd_two(h, size, "rep_movs", di, si),
+        0xaa | 0xab => xd_two(h, size, if repeated { "rep_stos" } else { "stos" }, di, ax),
+        0xac | 0xad if !repeated => xd_two(h, size, "lods", ax, si),
+        _ => .None
+    }
+}
+
+priv fn xd_extended(data: [u8], h: XdHead, at: u64) -> Option<XIns> {
+    if at >= data.len() { return .None }
+    let op = data[at].to_u64()
+    let pos = at + 1
+    if op == 0x1f {
+        let .Some(p) = xd_pair(data, h, pos, h.width, h.width) else { return .None }
+        if p.digit != 0 { return .None }
+        return xd_zero(h, p.next, "nop")
+    }
+    if op >= 0x80 && op <= 0x8f {
+        // 66-prefixed near transfers differ across x86-64 targets.
+        // A following REX.W cannot make their lengths unambiguous.
+        if h.word_prefix { return .None }
+        return xd_relative(data, h, pos, 4, "jcc", op % 16)
+    }
+    if op >= 0x40 && op <= 0x4f {
+        let .Some(p) = xd_pair(data, h, pos, h.width, h.width) else { return .None }
+        return .Some(XIns { pc: h.pc, size: p.next, kind: "cmovcc", cc: op % 16, dst: p.named, src: p.rm })
+    }
+    if op >= 0x90 && op <= 0x9f {
+        let .Some(p) = xd_pair(data, h, pos, 1, 1) else { return .None }
+        return .Some(XIns { pc: h.pc, size: p.next, kind: "setcc", cc: op % 16, dst: p.rm })
+    }
+    if op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf {
+        let .Some(p) = xd_pair(data, h, pos, h.width, op % 2 + 1) else { return .None }
+        let kind = if op < 0xbe { "movzx" } else { "movsx" }
+        return xd_two(h, p.next, kind, p.named, p.rm)
+    }
+    if op == 0xaf {
+        let .Some(p) = xd_pair(data, h, pos, h.width, h.width) else { return .None }
+        return xd_two(h, p.next, "imul", p.named, p.rm)
+    }
+    if op == 0xa2 { return xd_zero(h, pos, "cpuid") }
+    if op == 0xc7 {
+        // Only /6 with a register operand is RDRAND. Memory and /7
+        // forms here have different semantics.
+        let .Some(p) = xd_pair(data, h, pos, h.width, h.width) else { return .None }
+        if p.digit != 6 || p.rm.tag != 1 { return .None }
+        return xd_one(h, p.next, "rdrand", p.rm)
+    }
+    if op == 0xa3 || op == 0xba {
+        // Memory BT addresses a bit string. Register BT instead masks the
+        // index by operand size. Do not give memory the latter semantics.
+        let .Some(p) = xd_pair(data, h, pos, h.width, h.width) else { return .None }
+        if p.rm.tag != 1 { return .None }
+        if op == 0xa3 { return xd_two(h, p.next, "bt", p.rm, p.named) }
+        if p.digit != 4 { return .None }
+        let .Some(index) = xd_field(data, p.next, 1, false) else { return .None }
+        return xd_two(h, p.next + 1, "bt", p.rm, xd_imm(index, 1))
+    }
+    if op == 0xa4 || op == 0xa5 || op == 0xac || op == 0xad {
+        return xd_double_shift(data, h, pos, op)
+    }
+    if op >= 0xc8 && op <= 0xcf && h.width != 2 {
+        let reg = op % 8 + (h.rex & 1) * 8
+        return xd_one(h, pos, "bswap", xd_reg(h, reg, h.width))
+    }
+    .None
+}
+
+priv fn xd_body(data: [u8], h: XdHead, at: u64, op: u64) -> Option<XIns> {
+    if op < 0x40 && op % 8 <= 5 { return xd_alu(data, h, at, op) }
+    let base = op % 8 + (h.rex & 1) * 8
+    if op >= 0x50 && op <= 0x5f {
+        let kind = if op < 0x58 { "push" } else { "pop" }
+        return xd_one(h, at, kind, xd_reg(h, base, xd_stack_size(h)))
+    }
+    if op >= 0x70 && op <= 0x7f { return xd_relative(data, h, at, 1, "jcc", op % 16) }
+    if op >= 0x90 && op <= 0x97 {
+        if base == 0 { return xd_zero(h, at, "nop") }
+        return xd_two(h, at, "xchg", xd_reg(h, 0, h.width), xd_reg(h, base, h.width))
+    }
+    if op >= 0xb0 && op <= 0xbf {
+        let width = if op < 0xb8 { 1 } else { h.width }
+        return xd_immediate(data, h, at, width, "mov", xd_reg(h, base, width))
+    }
+    let width = if op % 2 == 0 { 1 } else { h.width }
+    match op {
+        0x0f => xd_extended(data, h, at),
+        0x63 if h.width != 2 => {
+            // MOVSXD reads a dword. Keep the same source width for its
+            // 32-bit destination form. The uncommon word form is omitted.
+            let .Some(p) = xd_pair(data, h, at, h.width, 4) else { return .None }
+            xd_two(h, p.next, "movsx", p.named, p.rm)
+        },
+        0x68 | 0x6a => {
+            let stack = xd_stack_size(h)
+            let count = if op == 0x6a { 1 } else { std.num.min(4, stack) }
+            let .Some(value) = xd_field(data, at, count, true) else { return .None }
+            xd_one(h, at + count, "push", xd_imm(value, stack))
+        },
+        0x69 | 0x6b => xd_imul(data, h, at, op),
+        0x80 | 0x81 | 0x83 => xd_group1(data, h, at, op),
+        0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8a | 0x8b | 0x8d | 0xc6 | 0xc7 => {
+            xd_general_pair(data, h, at, op)
+        },
+        0x8f => {
+            let stack = xd_stack_size(h)
+            let .Some(p) = xd_pair(data, h, at, stack, stack) else { return .None }
+            if p.digit != 0 { return .None }
+            xd_one(h, p.next, "pop", p.rm)
+        },
+        0x98 => xd_two(h, at, "movsx", xd_reg(h, 0, h.width), xd_reg(h, 0, h.width / 2)),
+        0x99 => {
+            let kind = match h.width {
+                2 => "cwd",
+                4 => "cdq",
+                _ => "cqo"
+            }
+            xd_zero(h, at, kind)
+        },
+        0xa0 | 0xa1 | 0xa2 | 0xa3 => {
+            let .Some(value) = xd_field(data, at, 8, false) else { return .None }
+            let mem = XArg { tag: 3, value, width }
+            let ax = xd_reg(h, 0, width)
+            if op < 0xa2 { return xd_two(h, at + 8, "mov", ax, mem) }
+            xd_two(h, at + 8, "mov", mem, ax)
+        },
+        0xa8 | 0xa9 => xd_immediate(data, h, at, std.num.min(4, width), "test", xd_reg(h, 0, width)),
+        0xaa | 0xab | 0xac | 0xad => xd_string(h, at, op, false),
+        0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 => xd_shift(data, h, at, op),
+        0xc2 if !h.word_prefix => {
+            let .Some(extra) = xd_field(data, at, 2, false) else { return .None }
+            xd_one(h, at + 2, "ret", xd_imm(extra, 2))
+        },
+        0xc3 if !h.word_prefix => xd_zero(h, at, "ret"),
+        0xc9 if !h.word_prefix => xd_zero(h, at, "leave"),
+        0xcc => xd_zero(h, at, "int3"),
+        0xe2 => xd_relative(data, h, at, 1, "loop", 16),
+        0xe8 if !h.word_prefix => xd_relative(data, h, at, 4, "call", 16),
+        0xe9 if !h.word_prefix => xd_relative(data, h, at, 4, "jmp", 16),
+        0xeb => xd_relative(data, h, at, 1, "jmp", 16),
+        0xf6 | 0xf7 => xd_group3(data, h, at, width),
+        0xfe | 0xff => xd_group45(data, h, at, op),
+        _ => .None
+    }
+}
+
+priv fn xd_prefixed(data: [u8], pc: u64) -> Option<XIns> {
+    let pos: u64 = 0
+    let width: u64 = 4
+    let padding = false
+    let repeat: u64 = 0
+    while pos < data.len() {
+        let b = data[pos]
+        if b == 0x66 {
+            width = 2
+        } else if (b == 0xf2 || b == 0xf3) && repeat == 0 {
+            repeat = b.to_u64()
+        } else if b == 0x2e || b == 0x67 {
+            // Clang uses redundant prefixes to align basic blocks. Accept
+            // these only on no-op instructions, never on decoded accesses.
+            padding = true
+        } else {
+            break
+        }
+        pos += 1
+    }
+    if pos == data.len() { return .None }
+    let word_prefix = width == 2
+    let rex: u64 = 0
+    if data[pos] >= 0x40 && data[pos] <= 0x4f {
+        rex = data[pos].to_u64()
+        if (rex & 8) != 0 { width = 8 }
+        pos += 1
+    }
+    if pos == data.len() { return .None }
+    let h = XdHead { pc, rex, width, word_prefix }
+    let op = data[pos].to_u64()
+    pos += 1
+    if repeat != 0 {
+        if padding { return .None }
+        if repeat == 0xf3 && op != 0x0f && op != 0x90 && op != 0xc3 {
+            return xd_string(h, pos, op, true)
+        }
+        // F3 and 66 may be combined on word string operations. An
+        // ambiguous pair of mandatory prefixes on SSE is unsupported.
+        if word_prefix { return .None }
+    }
+    if repeat == 0xf3 && rex == 0 {
+        // PAUSE, REP RET and ENDBR64 have no extra guest-visible effect.
+        if op == 0x90 { return xd_zero(h, 2, "nop") }
+        if op == 0xc3 { return xd_zero(h, 2, "ret") }
+        if data.len() >= 4 && data[1] == 0x0f && data[2] == 0x1e && data[3] == 0xfa {
+            return xd_zero(h, 4, "nop")
+        }
+    }
+    if padding {
+        if op == 0x90 && (rex & 1) == 0 { return xd_zero(h, pos, "nop") }
+        if op != 0x0f || pos == data.len() || data[pos] != 0x1f { return .None }
+    }
+    if op == 0x0f && !padding {
+        let mandatory: u64 = if word_prefix { 0x66 } else { repeat }
+        if xd_simd(data, h, pos, mandatory) is .Some(ins) { return .Some(move ins) }
+    }
+    // REP/REPNE cannot silently drop through to an integer opcode.
+    if repeat != 0 { return .None }
+    xd_body(data, h, pos, op)
+}
+
+/// Decode one integer or SSE instruction at the start of the supplied
+/// slice. Truncated, overlong, unsupported or invalid forms return None.
+/// No address is dereferenced and no control-flow target is followed here.
+pub fn xdecode(data: [u8], pc: u64) -> Option<XIns> {
+    xd_prefixed(data[0..std.num.min(15, data.len())], pc)
+}

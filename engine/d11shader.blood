@@ -1,0 +1,95 @@
+namespace engine
+
+/// Signature elements are normalized to known semantic names. Register
+/// numbers refer to the shader register file, not the vertex data offsets.
+pub struct D11Semantic {
+    pub name: str
+    pub index: u64
+    pub reg: u64
+    pub mask: u64
+    pub system: u64
+    priv read_mask: u64
+}
+
+pub struct D11Shader {
+    pub vertex: bool
+    /// Only a pixel shader that executes sample requires both t0 and s0.
+    pub textured: bool = false
+    pub inputs: Vec<D11Semantic>
+    pub outputs: Vec<D11Semantic>
+    priv msl: str
+    priv dxbc: Vec<u8> = []
+}
+
+priv struct D11Reject {
+    why: str
+}
+
+priv const D11_PACKED_FIELDS: str = "    packed_float4 position;\n    packed_float4 color;\n    packed_float2 uv;\n"
+priv const D11_SAMPLE_ARGS: str = ", texture2d<float> t0 [[texture(0)]], sampler s0 [[sampler(0)]]"
+
+// The renderer receives only our linked source. Check its own bindings
+// against the same declarations used to emit that source, before a draw
+// could read the wrong stride or inherit another batch's texture.
+priv fn d11_layout_matches(msl: str, stride: u64, sampled: bool) -> bool {
+    (stride == 32 || stride == 40) && (stride == 40) == msl.contains(D11_PACKED_FIELDS) &&
+        sampled == msl.contains(D11_SAMPLE_ARGS)
+}
+
+/// Read one complete DXBC container. The stage is supplied by the D3D11
+/// creation call. Unsupported code and inconsistent metadata fail closed.
+pub fn d11_translate(bytes: [u8], vertex: bool) -> Result<D11Shader, str> {
+    let shader = d11_compile(bytes, vertex) catch {
+        D11Reject { why } => return .Err("DXBC: $why")
+    }
+    .Ok(move shader)
+}
+
+priv fn d11_compile(bytes: [u8], vertex: bool) -> D11Shader fails { D11Reject } {
+    let parts = d11_container(bytes)?
+    let inputs = d11_signature(bytes[parts.input.start..parts.input.end], vertex, true)?
+    let outputs = d11_signature(bytes[parts.output.start..parts.output.end], vertex, false)?
+    let shader = D11Shader { vertex, inputs: move inputs, outputs: move outputs, msl: "" }
+    d11_program(bytes[parts.code.start..parts.code.end], mut shader)?
+    move shader
+}
+
+/// The vertex input signature determines the host buffer stride. The pixel
+/// shader's instructions independently determine the required bindings.
+pub fn d11_link(vs: D11Shader, ps: D11Shader) -> Result<str, str> {
+    if !vs.vertex || ps.vertex { return .Err("Expected a vertex shader followed by a pixel shader") }
+    for input in ps.inputs {
+        let found = false
+        for output in vs.outputs {
+            if input.reg == output.reg && input.name == output.name && input.index == output.index &&
+                    input.system == output.system && (input.mask & output.mask) == input.mask {
+                found = true
+            }
+        }
+        if !found { return .Err("No compatible vertex output for pixel input register ${input.reg}") }
+    }
+    let source = r#"#include <metal_stdlib>
+using namespace metal;
+struct D11Vertex {
+"#
+    // Metal rounds an ordinary float4 struct to 16-byte alignment. Packed
+    // members keep every consecutive XYZW/RGBA/UV record at exactly 40 bytes.
+    if vs.inputs.len() == 3 {
+        source.push(D11_PACKED_FIELDS)
+    } else {
+        source.push("    float4 position;\n    float4 color;\n")
+    }
+    source.push(r#"};
+struct D11Varyings {
+    float4 position [[position]];
+    float4 color;
+"#)
+    if vs.outputs.len() == 3 { source.push("    float2 uv;\n") }
+    source.push("};\n")
+    if source.len() + vs.msl.len() + ps.msl.len() > 262144 {
+        return .Err("Linked Metal source exceeds 256 KiB")
+    }
+    source.push(vs.msl)
+    source.push(ps.msl)
+    .Ok(move source)
+}

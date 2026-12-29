@@ -1,0 +1,113 @@
+namespace library
+
+test "controller, mute and asset options remain attached to the original game" {
+    provide { std.sys.MemFs } {
+        let store = Store { path: "ArmArc/library.json" }
+        let state = catalogue("/bundle", ["/Games/Alpha.exe", "/Other/Alpha.exe"])
+        let chosen = GameOptions { controller: "1", muted: true, assets: "/Extra data/世界" }
+        select_game(mut state, 3)
+        assert save_options(mut store, mut state, chosen).is_none()
+        select_game(mut state, 0)
+        assert save_options(mut store, mut state, GameOptions { controller: "keyboard" }).is_none()
+        let loaded = restore(mut store, "/new-bundle")
+        assert loaded.games[0].options.controller == "keyboard" && !customized(loaded.games[1].options)
+        assert !customized(loaded.games[2].options)
+        assert loaded.games[3].options.controller == "1"
+        assert loaded.games[3].options.assets == chosen.assets && loaded.games[3].options.muted
+        let shifted = hydrate("/app", preferences(loaded, .Some(2)))
+        assert shifted.games[2].path == "/Other/Alpha.exe" && shifted.games[2].options.assets == chosen.assets
+        let removed = preferences(loaded, .Some(3))
+        assert removed.settings.len() == 1 && removed.settings[0].key == PRISM_KEY
+        select_game(mut state, 3)
+        assert save_options(mut store, mut state, GameOptions {}).is_none()
+        let cleared = restore(mut store, "/bundle")
+        assert !customized(cleared.games[3].options)
+        assert preferences(cleared, .None).settings.len() == 1
+    }
+}
+
+test "legacy paths and MetalFX metadata load without adding controller or folder access" {
+    let .Ok(saved) = parse_list("{\"version\":1,\"games\":[\"/Games/Alpha.exe\"],\"metalfx\":[\"/Games/Alpha.exe\"]}") else {
+        assert false
+        return
+    }
+    let state = hydrate("/app", saved)
+    assert saved.version == 2 && state.games[2].spatial
+    assert !customized(state.games[2].options)
+    assert parse_list("[\"/Games/Alpha.exe\"]").is_ok()
+    assert parse_list("{\"version\":3,\"games\":[],\"metalfx\":[]}").is_err()
+}
+
+test "invalid and stale settings cannot overwrite a good library" {
+    provide { std.sys.MemFs } {
+        let store = Store { path: "ArmArc/library.json" }
+        let state = catalogue("/app", [])
+        let defaults = GameOptions {}
+        assert save_options(mut store, mut state, defaults).is_none()
+        let stale = Store { path: store.path.clone() }
+        let earlier = restore(mut stale, "/app")
+        let options = GameOptions { controller: "keyboard", muted: true, assets: "/Games/Assets" }
+        assert save_options(mut store, mut state, options).is_none()
+        assert save_options(mut stale, mut earlier, GameOptions { muted: true }).is_some()
+        assert !customized(earlier.games[0].options)
+        assert save_options(mut store, mut state, GameOptions { controller: "2" }).is_some()
+        assert state.games[0].options.assets == options.assets
+        for path in ["/", "relative", "/data/..", "/data/../more", "/data//test", "/./data", "/data\nname", "/data\0name"] {
+            assert !valid_options(GameOptions { assets: path.clone() })
+        }
+        let changed = preferences(state, .None)
+        changed.settings.push(SavedOptions { key: PRISM_KEY.clone(), options: GameOptions {} })
+        assert validate_list(changed).is_some()
+        changed.settings[1].key = "/unknown.exe"
+        assert validate_list(changed).is_some()
+    }
+}
+
+test "only native play receives explicitly selected game settings" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("ARMARC_MUTE", "1")
+        std.sys.Env.Test.set("ARMARC_ASSETS", "/no/automatic/sharing")
+        std.sys.Env.Test.set("ARMARC_CONTROLLER", "keyboard")
+        let state = catalogue("/bundle", ["/Game.exe"])
+        select_game(mut state, 2)
+        checked(mut state, Check { ok: true }, Check { ok: true })
+        let off = play_env(state)
+        assert has_env(off, "ARMARC_CONTROLLER=0") && has_env(off, "ARMARC_MUTE=0")
+        assert !has_env(off, "ARMARC_ASSETS=/no/automatic/sharing")
+        state.games[2].options = GameOptions { controller: "1", muted: true, assets: "/Data source ; $$HOME" }
+        let enabled = play_env(state)
+        assert has_env(enabled, "ARMARC_CONTROLLER=1") && has_env(enabled, "ARMARC_MUTE=1")
+        assert has_env(enabled, "ARMARC_ASSETS=/Data source ; $$HOME")
+        state.games[2].options.controller = "keyboard"
+        assert has_env(play_env(state), "ARMARC_CONTROLLER=keyboard")
+        state.route = .Wine
+        let .Ok(export_cmd) = prepare_export(state, "/Exported.app") else {
+            assert false
+            return
+        }
+        let .Some(export_env) = export_cmd.env else {
+            assert false
+            return
+        }
+        for env in [play_env(state), child_env(.Native, false, false), child_env(.Wine, false, false), export_env.clone()] {
+            for item in env {
+                assert !item.starts_with("ARMARC_CONTROLLER=")
+                assert !item.starts_with("ARMARC_MUTE=")
+                assert !item.starts_with("ARMARC_ASSETS=")
+            }
+        }
+    }
+}
+
+test "folder picker resolves physical directories without accepting regular files or roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Demo/Game Assets")?
+        std.sys.Fs.write_atomic("/Demo/game.exe", "demo")?
+        std.sys.Fs.symlink("/Demo/Game Assets", "/Demo/Shortcut")?
+        assert physical_folder("/").is_none()
+        assert physical_folder("/Demo/game.exe").is_none()
+        assert physical_folder("/Missing").is_none()
+        assert physical_folder("/Demo/Game Assets") == .Some("/Demo/Game Assets")
+        assert physical_folder("/Demo/Shortcut") == .Some("/Demo/Game Assets")
+    }
+}

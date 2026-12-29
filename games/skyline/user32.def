@@ -1,0 +1,11 @@
+LIBRARY USER32.dll
+EXPORTS
+  CreateWindowExA
+  DispatchMessageA
+  GetAsyncKeyState
+  GetClientRect
+  GetDC
+  IsWindow
+  PeekMessageA
+  ReleaseDC
+  TranslateMessage

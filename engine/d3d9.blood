@@ -1,0 +1,391 @@
+namespace engine
+
+// COM object pointers are guest VAs, vtable entries are dispatcher tokens.
+// No pointers to host code or objects are stored in the guest's memory.
+pub const XD3D_GATE: u64 = 0x7fff01000000
+priv const D9_ROOT: u64 = XD3D_GATE + 0x100
+priv const D9_DEVICE: u64 = XD3D_GATE + 0x1000
+priv const D9_SURFACE: u64 = XD3D_GATE + 0x2000
+priv const D9_TEXTURE: u64 = XD3D_GATE + 0x3000
+priv const D9_HEAP: u64 = 65536
+priv const D9_MASK: u64 = 0xffffffff
+
+pub struct D3DState {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub clear: u32 = 0
+    pub vertices: Vec<u8>
+    pub batches: Vec<D9Batch> = []
+    pub textures: Vec<u8> = []
+    priv base: u64
+    priv heap: u64
+    priv root_refs: u64 = 0
+    priv device_refs: u64 = 0
+    priv immediate: bool = false
+    priv target_refs: u64 = 0
+    priv staging_refs: u64 = 0
+    priv capture_pending: bool = false
+    priv captured: bool = false
+    priv locked: bool = false
+    priv scene: bool = false
+    priv cleared: bool = false
+    priv fvf: u64 = 0
+    priv cull: u64 = 3
+    priv submitted: u64 = 0
+    priv texture: D9Texturing = D9Texturing {}
+    priv texture_heap: u64 = 0
+    priv texture_size: u64 = 0
+}
+
+// Require every page of the range, including unaligned endpoints. All
+// arithmetic uses relative offsets after the absolute lower-bound check.
+priv fn d9_pages(s: D3DState, memory: [u8], perms: [u8], va: u64, size: u64, access: u8) -> Option<u64> {
+    if va < s.base || va == 0 || size == 0 || size > memory.len() { return .None }
+    let at = va - s.base
+    if at > memory.len() - size { return .None }
+    if access & 2 != 0 && va < s.heap + D9_HEAP && va + size > s.heap { return .None }
+    let end = (at + size - 1) / 4096
+    if end >= perms.len() { return .None }
+    for page in at / 4096..end + 1 {
+        if (perms[page] & access) != access { return .None }
+    }
+    .Some(at)
+}
+
+priv fn d9_span(s: D3DState, memory: [u8], perms: [u8], va: u64, size: u64, access: u8) -> Option<u64> {
+    let .Some(at) = d9_pages(s, memory, perms, va, size, access) else { return .None }
+    if access & 2 != 0 && va < s.texture_heap + s.texture_size && va + size > s.texture_heap {
+        return .None
+    }
+    .Some(at)
+}
+
+priv fn d9_table(mut memory: [u8], at: u64, slots: u64, token: u64) {
+    for n in 0..slots {
+        std.bytes.store_u64_le_slice(mut memory, at + 8 * n, token + 8 * n)
+    }
+}
+
+// The host reserves one aligned 64 KiB region exclusively for this bridge.
+// It can mark the whole region read-only once initialization has completed.
+pub fn d3d_init(mut memory: [u8], base: u64, heap: u64) -> Result<D3DState, str> {
+    if base > XD3D_GATE || memory.len() > XD3D_GATE - base || memory.len() < D9_HEAP ||
+       heap < base || heap == 0 || heap % 8 != 0 || heap - base > memory.len() - D9_HEAP {
+        return .Err("D3D9 needs a reserved 64 KiB guest heap")
+    }
+    let offset = heap - base
+    std.bytes.store_u64_le_slice(mut memory, offset, heap + 0x100)
+    std.bytes.store_u64_le_slice(mut memory, offset + 16, heap + 0x200)
+    std.bytes.store_u64_le_slice(mut memory, offset + 32, heap + 0x600)
+    std.bytes.store_u64_le_slice(mut memory, offset + 48, heap + 0x600)
+    d9_table(mut memory, offset + 0x100, 17, D9_ROOT)
+    d9_table(mut memory, offset + 0x200, 119, D9_DEVICE)
+    d9_table(mut memory, offset + 0x600, 17, D9_SURFACE)
+    d9_table(mut memory, offset + 0x700, 22, D9_TEXTURE)
+    for n in 0..D9_TEXTURE_SLOTS {
+        std.bytes.store_u64_le_slice(mut memory, offset + (D9_TEXTURE_ID + n) * 16, heap + 0x700)
+    }
+    .Ok(D3DState { base, heap, vertices: [] })
+}
+
+priv fn d9_result(mut regs: [u64], value: u64) -> Result<u64, str> {
+    regs[0] = value
+    .Ok(0)
+}
+
+// Object IDs are 16-byte object indices in the guest heap.
+priv const D9_API_ID: u64 = 0
+priv const D9_DEVICE_ID: u64 = 1
+priv const D9_TARGET_ID: u64 = 2
+priv const D9_STAGING_ID: u64 = 3
+
+priv fn d9_refs(s: D3DState, id: u64) -> u64 {
+    match id {
+        0 => s.root_refs, 1 => s.device_refs, 2 => s.target_refs, 3 => s.staging_refs,
+        _ => s.texture.slots[id - D9_TEXTURE_ID].refs
+    }
+}
+
+// Count parent references independently from guest references. A released
+// guest pointer is stale even when a child can still reacquire its parent.
+priv fn d9_total(s: D3DState, id: u64) -> u64 {
+    let n = d9_refs(s, id)
+    if id == D9_DEVICE_ID {
+        if s.target_refs != 0 { n += 1 }
+        if s.staging_refs != 0 { n += 1 }
+        n += s.texture.external
+    } else if id == D9_API_ID && s.width != 0 {
+        n += 1
+    } else if id >= D9_TEXTURE_ID && id == s.texture.bound {
+        n += 1
+    }
+    n
+}
+
+priv fn d9_addref(mut s: D3DState, id: u64) -> bool {
+    if d9_refs(s, id) >= D9_MASK - 2 - D9_TEXTURE_SLOTS { return false }
+    match id {
+        0 => { s.root_refs += 1 },
+        1 => { s.device_refs += 1 },
+        2 => { s.target_refs += 1 },
+        3 => { s.staging_refs += 1 },
+        _ => {
+            let n = id - D9_TEXTURE_ID
+            if s.texture.slots[n].refs == 0 { s.texture.external += 1 }
+            s.texture.slots[n].refs += 1
+        }
+    }
+    true
+}
+
+priv fn d9_release(mut s: D3DState, id: u64) -> u64 {
+    match id {
+        0 => { s.root_refs -= 1 },
+        1 => { s.device_refs -= 1 },
+        2 => { s.target_refs -= 1 },
+        3 => {
+            s.staging_refs -= 1
+            if s.staging_refs == 0 { s.captured = false }
+        },
+        _ => d9_texture_release(mut s.texture, id)
+    }
+    let remaining = d9_total(s, id)
+    if d9_total(s, D9_DEVICE_ID) == 0 {
+        s.vertices.clear()
+        s.textures.clear()
+        s.batches.clear()
+        s.texture = D9Texturing {}
+        s.scene = false
+        s.cleared = false
+        s.fvf = 0
+        s.cull = 3
+        s.submitted = 0
+        s.width = 0
+        s.height = 0
+        if id >= D9_TEXTURE_ID { return 0 }
+    }
+    remaining
+}
+
+priv fn d9_acquire(mut s: D3DState, id: u64, mut regs: [u64], mut memory: [u8], perms: [u8], result: u64) -> Result<u64, str> {
+    let .Some(out) = d9_span(s, memory, perms, result, 8, 2) else {
+        return .Err("D3D9 needs a writable interface pointer")
+    }
+    if !d9_addref(mut s, id) { return .Err("D3D9 reference count exhausted") }
+    std.bytes.store_u64_le_slice(mut memory, out, s.heap + id * 16)
+    d9_result(mut regs, 0)
+}
+
+priv fn d9_query(mut s: D3DState, id: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    let .Some(guid) = d9_span(s, memory, perms, regs[2], 16, 1) else {
+        return .Err("D3D9 QueryInterface cannot read the interface ID")
+    }
+    let .Some(out) = d9_span(s, memory, perms, regs[8], 8, 2) else {
+        return .Err("D3D9 QueryInterface needs a writable result pointer")
+    }
+    let a = std.bytes.load_u64_le(memory, guid)
+    let b = std.bytes.load_u64_le(memory, guid + 8)
+    let unknown = a == 0 && b == 0x46000000000000c0
+    let matches = match id {
+        0 => a == 0x426d64d481bdcbca && b == 0x5c27f44701ad8dae,
+        1 => a == 0x43fdbf7ad0223b96 && b == 0xebb9820d3ba4bd92,
+        2 | 3 => (a == 0x429a9ff60cfbaf3a && b == 0x9bb8f86a79a2b399) ||
+                 (a == 0x43628f7d05eec05d && b == 0x04c757f3bad199b9),
+        _ => (a == 0x4f003de585c31227 && b == 0xb5188cc31af13a9b) ||
+             (a == 0x4d541d3c580ca87e && b == 0xce98c2e3d3b71d99) ||
+             (a == 0x43628f7d05eec05d && b == 0x04c757f3bad199b9)
+    }
+    if !unknown && !matches {
+        std.bytes.store_u64_le_slice(mut memory, out, 0)
+        return d9_result(mut regs, 0x80004002) // E_NOINTERFACE
+    }
+    if !d9_addref(mut s, id) { return .Err("D3D9 reference count exhausted") }
+    std.bytes.store_u64_le_slice(mut memory, out, regs[1])
+    d9_result(mut regs, 0)
+}
+
+priv fn d9_create_device(mut s: D3DState, mut regs: [u64], mut memory: [u8], perms: [u8], sp: u64) -> Result<u64, str> {
+    // RCX this, EDX adapter, R8D type, R9 focus HWND. Win64 stack slots
+    // hold behavior flags, in/out D3DPRESENT_PARAMETERS, and output pointer.
+    let kind = regs[8] & D9_MASK
+    if s.width != 0 || (regs[2] & D9_MASK) != 0 || (kind != 1 && kind != 2) {
+        return .Err("D3D9 supports one HAL or REF device on adapter zero")
+    }
+    let flags = std.bytes.load_u32_le(memory, sp + 40)
+    if flags != 32 && flags != 64 {
+        return .Err("D3D9 expects software or hardware vertex processing")
+    }
+    let pp = std.bytes.load_u64_le(memory, sp + 48)
+    let dest = std.bytes.load_u64_le(memory, sp + 56)
+    let .Some(at) = d9_span(s, memory, perms, pp, 64, 3) else {
+        return .Err("D3D9 needs readable and writable presentation parameters")
+    }
+    let .Some(out) = d9_span(s, memory, perms, dest, 8, 2) else {
+        return .Err("D3D9 needs a writable device pointer")
+    }
+    if at < out + 8 && out < at + 64 {
+        return .Err("D3D9 device output overlaps presentation parameters")
+    }
+    let width = std.bytes.load_u32_le(memory, at).to_u64()
+    let height = std.bytes.load_u32_le(memory, at + 4).to_u64()
+    let format = std.bytes.load_u32_le(memory, at + 8)
+    if width == 0 || width > 4096 || height == 0 || height > 4096 {
+        return .Err("D3D9 needs explicit back-buffer dimensions between 1 and 4096")
+    }
+    if (format != 0 && format != 22) || std.bytes.load_u32_le(memory, at + 12) > 1 ||
+       std.bytes.load_u64_le(memory, at + 16) != 0 || std.bytes.load_u32_le(memory, at + 24) != 1 {
+        return .Err("D3D9 needs one X8R8G8B8 or default discard buffer without multisampling")
+    }
+    // The Win64 HWND is aligned at byte 32. Ignore four padding bytes.
+    if regs[9] == 0 && std.bytes.load_u64_le(memory, at + 32) == 0 {
+        return .Err("D3D9 needs a focus or device window")
+    }
+    if std.bytes.load_u32_le(memory, at + 40) == 0 || std.bytes.load_u32_le(memory, at + 44) != 0 ||
+       std.bytes.load_u64_le(memory, at + 52) != 0 {
+        return .Err("D3D9 supports windowed presentation without depth, flags or a fullscreen refresh rate")
+    }
+    let interval = std.bytes.load_u32_le(memory, at + 60)
+    if interval != 0 && interval != 0x80000000 {
+        return .Err("D3D9 supports only the default or immediate interval")
+    }
+    s.width = width
+    s.height = height
+    s.immediate = interval == 0x80000000
+    s.device_refs = 1
+    std.bytes.store_u32_le_slice(mut memory, at + 8, 22)
+    std.bytes.store_u32_le_slice(mut memory, at + 12, 1)
+    std.bytes.store_u64_le_slice(mut memory, out, s.heap + 16)
+    d9_result(mut regs, 0)
+}
+
+// API calls arrive after x64 CALL has stored its return PC, with 32
+// bytes of home space below argument five. The outer dispatcher owns RET.
+priv fn d9_stack(s: D3DState, regs: [u64], memory: [u8], perms: [u8], extra: u64) -> Option<u64> {
+    let rsp = regs[4]
+    if rsp % 16 != 8 { return .None }
+    let .Some(sp) = d9_span(s, memory, perms, rsp, 40 + 8 * extra, 1) else { return .None }
+    if d9_span(s, memory, perms, rsp + 8, 32, 2).is_none() { return .None }
+    .Some(sp)
+}
+
+priv fn d9_device_call(mut s: D3DState, slot: u64, mut regs: [u64], mut memory: [u8], perms: [u8], sp: u64) -> Result<u64, str> {
+    match slot {
+        3 => {}, // TestCooperativeLevel. This subset has no lost-device events.
+        6 => return d9_acquire(mut s, D9_API_ID, mut regs, mut memory, perms, regs[2]),
+        17 => { // Present
+            if s.scene || !s.cleared { return .Err("D3D9 Present needs a cleared back buffer outside a scene") }
+            if regs[2] != 0 || regs[8] != 0 || regs[9] != 0 || std.bytes.load_u64_le(memory, sp + 40) != 0 {
+                return .Err("D3D9 Present requires the default window and a full-frame update")
+            }
+            // Keep the pixels' inputs alive until the next Clear. A discard
+            // back buffer has no defined contents following Present.
+            s.cleared = false
+            s.submitted = 0
+            regs[0] = 0
+            return .Ok(1)
+        },
+        18 | 32 | 36 | 38 => return d9_surface_op(mut s, slot, mut regs, mut memory, perms, sp),
+        23 => return d9_texture_create(mut s, mut regs, mut memory, perms, sp),
+        41 => { // BeginScene
+            if s.scene { return .Err("D3D9 BeginScene cannot nest") }
+            s.scene = true
+        },
+        42 => { // EndScene
+            if !s.scene { return .Err("D3D9 EndScene without BeginScene") }
+            s.scene = false
+        },
+        43 => { // Clear
+            if (regs[2] & D9_MASK) != 0 || regs[8] != 0 || (regs[9] & D9_MASK) != 1 {
+                return .Err("D3D9 Clear requires one full color target and no rectangles")
+            }
+            s.clear = std.bytes.load_u32_le(memory, sp + 40)
+            s.cleared = true
+            d9_clear_batches(mut s)
+        },
+        57 => { // SetRenderState
+            let kind = regs[2] & D9_MASK
+            let value = regs[8] & D9_MASK
+            if !d9_render_state(mut s, kind, value) {
+                return .Err("Unsupported D3D9 render state $kind value $value")
+            }
+        },
+        58 | 64 | 65 | 66 | 67 | 68 | 69 => return d9_device_states(mut s, slot, mut regs, mut memory, perms),
+        83 | 84 => return d9_draw(mut s, mut regs, memory, perms, sp, slot == 84),
+        89 => { // SetFVF
+            let fvf = regs[2] & D9_MASK
+            if fvf != 0x44 && fvf != 0x144 {
+                return .Err("D3D9 needs XYZRHW, diffuse color and optionally one UV pair")
+            }
+            s.fvf = fvf
+        },
+        90 => { // GetFVF
+            let .Some(out) = d9_span(s, memory, perms, regs[2], 4, 2) else {
+                return .Err("D3D9 GetFVF needs a writable result pointer")
+            }
+            std.bytes.store_u32_le_slice(mut memory, out, s.fvf.to_u32())
+        },
+        _ => return .Err("Unsupported IDirect3DDevice9 method slot $slot")
+    }
+    d9_result(mut regs, 0)
+}
+
+/// Event 1 requests presentation. Event 2 requests a synchronous GPU copy
+/// via d3d_readback. Event 0 needs no host work. Stop on errors before RET.
+pub fn d3d_call(mut state: D3DState, target: u64, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    if state.capture_pending { return .Err("D3D9 readback must finish before the next COM call") }
+    if regs.len() <= XBASE || regs[XBASE] != state.base || memory.len() > XD3D_GATE - state.base ||
+       memory.len() < state.heap - state.base + D9_HEAP {
+        return .Err("Invalid D3D9 guest address space")
+    }
+    if target == XD3D_GATE {
+        if d9_stack(state, regs, memory, perms, 0).is_none() { return .Err("Invalid Direct3DCreate9 stack") }
+        if (regs[1] & 0x7fffffff) != 32 { return d9_result(mut regs, 0) }
+        if d9_total(state, D9_API_ID) != 0 { return .Err("Only one Direct3D9 object is supported") }
+        state.root_refs = 1
+        return d9_result(mut regs, state.heap)
+    }
+    let texture = target >= D9_TEXTURE
+    let surface = target >= D9_SURFACE && !texture
+    let device = target >= D9_DEVICE && target < D9_SURFACE
+    let first = if texture { D9_TEXTURE } else if surface { D9_SURFACE } else if device { D9_DEVICE } else { D9_ROOT }
+    let count: u64 = if texture { 22 } else if device { 119 } else { 17 }
+    if target < first || target % 8 != 0 || target - first >= count * 8 {
+        return .Err("Unrecognized D3D9 method address")
+    }
+    let slot = (target - first) / 8
+    let id = if texture {
+        let .Some(id) = d9_texture_id(state, regs[1]) else { return .Err("Invalid D3D9 texture pointer") }
+        id
+    } else if surface {
+        if regs[1] == state.heap + 32 { D9_TARGET_ID } else { D9_STAGING_ID }
+    } else if device { D9_DEVICE_ID } else { D9_API_ID }
+    if regs[1] != state.heap + id * 16 || d9_refs(state, id) == 0 {
+        return .Err("Invalid or released D3D9 interface")
+    }
+    let extra: u64 = if device {
+        match slot { 17 | 18 | 83 => 1, 36 | 43 => 3, 23 | 84 => 5, _ => 0 }
+    } else if texture && slot == 19 { 1 } else if id == D9_API_ID && slot == 16 { 3 } else { 0 }
+    let .Some(sp) = d9_stack(state, regs, memory, perms, extra) else {
+        return .Err("Invalid D3D9 call stack for slot $slot")
+    }
+    if slot == 0 { return d9_query(mut state, id, mut regs, mut memory, perms) }
+    if slot == 1 {
+        if !d9_addref(mut state, id) { return .Err("D3D9 reference count exhausted") }
+        return d9_result(mut regs, d9_total(state, id))
+    }
+    if slot == 2 {
+        if id == D9_STAGING_ID && state.locked && state.staging_refs == 1 {
+            return .Err("D3D9 release requires unlocking the staging surface")
+        }
+        if texture && id == state.texture.locked && d9_refs(state, id) == 1 {
+            return .Err("D3D9 release requires unlocking the texture")
+        }
+        let value = d9_release(mut state, id)
+        return d9_result(mut regs, value)
+    }
+    if texture { return d9_texture_call(mut state, id, slot, mut regs, mut memory, perms, sp) }
+    if surface { return d9_surface_call(mut state, id, slot, mut regs, mut memory, perms) }
+    if device { return d9_device_call(mut state, slot, mut regs, mut memory, perms, sp) }
+    if slot == 16 { return d9_create_device(mut state, mut regs, mut memory, perms, sp) }
+    .Err("Unsupported IDirect3D9 method slot $slot")
+}

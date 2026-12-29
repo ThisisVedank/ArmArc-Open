@@ -1,0 +1,6 @@
+Package {
+    name: "perf"
+    version: "0.3.0"
+    entry: "perf.main"
+    caps: [.Stdio, .Env, .Fs, .Process]
+}

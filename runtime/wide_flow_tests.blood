@@ -1,0 +1,70 @@
+namespace runtime
+
+priv const FLOW_ENTRY: u64 = 0x140001000
+
+priv fn flow_image(move code: Vec<u8>) -> PeImage {
+    PeImage {
+        base: 0x140000000, entry: 0x1000, code: move code, sections: 1,
+        imports: [], subsystem: 3
+    }
+}
+
+priv fn wide_case(move code: Vec<u8>) -> WideGraph {
+    lift_wide(flow_image(move code), Layout { regions: [], imports: Map.new() })
+}
+
+test "wide branches use absolute guest VAs and skip unreachable bytes" {
+    let graph = wide_case([0xeb,2,0x0f,0x0b,0x48,0x85,0xc0,0x75,0xfb,0xc3])
+    assert graph.reason.is_empty() && graph.steps.len() == 4
+    assert graph.steps[0].target == FLOW_ENTRY + 4
+    assert graph.steps[1].op.kind == "test"
+    assert graph.steps[2].pc == FLOW_ENTRY + 7
+    assert graph.steps[2].target == FLOW_ENTRY + 4
+    assert graph.steps[3].pc == FLOW_ENTRY + 9
+}
+
+test "wide graph rejects invalid edges, truncated data and absent flags" {
+    assert wide_case([0xeb, 0xfd]).steps.is_empty()
+    assert wide_case([0x90]).steps.is_empty()
+    assert wide_case([0x48, 0xb8, 0]).steps.is_empty()
+    assert wide_case([0x74, 0, 0xc3]).steps.is_empty()
+    assert wide_case([0x39, 0xc0, 0x74, 0xfe, 0xc3]).steps.is_empty()
+    // A jump into the middle of MOV happens to land on a RET byte.
+    assert wide_case([0xb8, 0xc3, 0, 0, 0, 0xeb, 0xfa]).steps.is_empty()
+}
+
+test "wide graph resolves only known RIP-relative import slots and stops at ExitProcess" {
+    let image = flow_image([
+        0xff,0x15,0xfa,0xff,0xff,0xff,
+        0xff,0x15,4,0,0,0,
+        0xff,0x15,6,0,0,0
+    ])
+    let layout = Layout { regions: [], imports: Map.new() }
+    assert lift_wide(image, layout).steps.is_empty()
+    layout.imports.insert(FLOW_ENTRY, "GetStdHandle")
+    layout.imports.insert(FLOW_ENTRY + 16, "WriteFile")
+    layout.imports.insert(FLOW_ENTRY + 24, "UnknownCall")
+    assert lift_wide(image, layout).steps.is_empty()
+    layout.imports.insert(FLOW_ENTRY + 24, "ExitProcess")
+    let graph = lift_wide(image, layout)
+    assert graph.steps.len() == 3
+    assert graph.steps[0].op.kind == "GetStdHandle"
+    assert graph.steps[1].op.kind == "WriteFile"
+    assert graph.steps[2].op.kind == "ExitProcess"
+    assert graph.steps[2].target == FLOW_ENTRY + 24
+}
+
+test "wide graph bounds instruction count and VA arithmetic" {
+    let exact: Vec<u8> = Vec.filled(1023, 0x90)
+    exact.push(0xc3)
+    assert wide_case(move exact).steps.len() == 1024
+    let over: Vec<u8> = Vec.filled(1024, 0x90)
+    over.push(0xc3)
+    assert wide_case(move over).reason.contains("limit")
+    let image = flow_image([0xc3])
+    let layout = Layout { regions: [], imports: Map.new() }
+    image.base = std.u64.MAX - image.entry
+    assert lift_wide(image, layout).steps.is_empty()
+    image.base = std.u64.MAX
+    assert lift_wide(image, layout).steps.is_empty()
+}

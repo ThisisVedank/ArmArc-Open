@@ -1,0 +1,99 @@
+namespace hostcompare
+
+@derive(Copy)
+priv struct Options {
+    trials: u64 = 12
+    rosetta: bool = false
+}
+
+priv fn parse(args: [str]) -> Option<Options> {
+    let count: u64 = 0
+    let rosetta = false
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--trials" if count == 0 && i + 1 < args.len() => {
+                i += 1
+                count = std.num.parse_u64(args[i]) ?? 0
+                if count == 0 || count > 100 { return .None }
+            },
+            "--rosetta" if !rosetta => { rosetta = true },
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(Options { trials: if count == 0 { 12 } else { count }, rosetta })
+}
+
+// Use each permutation once per complete cycle to balance position and
+// predecessor effects. No route gets to finish all its trials first.
+priv fn routes(round: u64, rosetta: bool) -> Vec<str> {
+    if !rosetta {
+        if round % 2 == 0 { return ["arm64", "armarc"] }
+        return ["armarc", "arm64"]
+    }
+    match round % 6 {
+        0 => ["arm64", "x86_64", "armarc"],
+        1 => ["x86_64", "armarc", "arm64"],
+        2 => ["armarc", "arm64", "x86_64"],
+        3 => ["armarc", "x86_64", "arm64"],
+        4 => ["arm64", "armarc", "x86_64"],
+        _ => ["x86_64", "arm64", "armarc"]
+    }
+}
+
+priv struct Counters {
+    run: u64
+    cache: str = "-"
+    setup: u64 = 0
+    dispatch: u64 = 0
+    instructions: u64 = 0
+}
+
+priv fn counters(data: str, engine: bool, first: bool, wall: u64, bytes: u64) -> Option<Counters> {
+    let fields = Map.new<str,u64>()
+    let cache = ""
+    for item in std.text.split_whitespace(data) {
+        let pair = item.split("=")
+        if pair.len() != 2 || pair[0].is_empty() || pair[1].is_empty() { return .None }
+        if pair[0] == "cache" {
+            if !engine || !cache.is_empty() { return .None }
+            cache = pair[1].clone()
+        } else {
+            if fields.contains(pair[0]) { return .None }
+            let val: Option<u64> = try std.num.parse_u64(pair[1])
+            let .Some(n) = val else { return .None }
+            fields.insert(pair[0].clone(), n)
+        }
+    }
+    let run = fields.get("run_ns") ?? 0
+    if run == 0 || run > wall || fields.lookup("guest_status") != .Some(0) { return .None }
+    if !engine {
+        if fields.len() != 2 { return .None }
+        return .Some(Counters { run })
+    }
+    let want = if first { "miss" } else { "hit" }
+    if cache != want || fields.lookup("stdout_bytes") != .Some(bytes) { return .None }
+    for key in ["frames", "sleep_ns", "draw_ns", "present_ns"] {
+        if fields.lookup(key) != .Some(0) { return .None }
+    }
+    let setup = fields.get("setup_ns") ?? 0
+    let dispatch = fields.get("dispatch_ns") ?? 0
+    let instructions = fields.get("instructions") ?? 0
+    if setup == 0 || setup > wall - run || dispatch == 0 || dispatch > run || instructions == 0 { return .None }
+    .Some(Counters { run, cache: move cache, setup, dispatch, instructions })
+}
+
+priv fn quantiles(mut ns: Vec<u64>) -> (u64, u64) {
+    ns.sort()
+    let n = ns.len()
+    let lo = ns[(n - 1) / 2]
+    let median = lo + (ns[n / 2] - lo) / 2
+    (median, ns[(95 * n + 99) / 100 - 1])
+}
+
+// Times are bounded by the 60 s process deadline. Round to 0.001.
+priv fn ratio(value: u64, base: u64) -> str {
+    let scaled = (value * 1000 + base / 2) / base
+    "${scaled / 1000}.${scaled / 100 % 10}${scaled / 10 % 10}${scaled % 10}"
+}

@@ -1,0 +1,370 @@
+namespace engine
+
+// AppKit, layer configuration and GPU submission stay on the main thread.
+// The optional D3D9 worker can only acquire the layer's next drawable.
+// Guest HWNDs are synthetic and never stored in these objects.
+priv struct WSurface {
+    title: str
+    app: WObject
+    window: WObject
+    view: WObject
+    layer: WObject
+}
+
+pub struct ArcWindow {
+    priv width: u64
+    priv height: u64
+    priv queue: WObject
+    priv pipeline: WObject
+    priv device: WObject
+    priv uploads: WObject
+    priv pending: WObject
+    priv surface: Option<WSurface>
+    priv offscreen: Option<WObject>
+    priv spatial: bool = false
+    priv fx: Option<WSpatial> = .None
+}
+
+priv const W_BGRA8: u64 = 80
+
+@derive(Show)
+priv struct WFailure { step: str }
+
+priv fn wneed(obj: Option<WObject>, step: str) -> WObject fails { WFailure } {
+    let .Some(value) = obj else { fail WFailure { step: step.clone() } }
+    value
+}
+
+priv fn wclass(name: std.ffi.CStr) -> WObject needs { WindowKit } fails { WFailure } {
+    wneed(WindowKit.class_named(name), "Cocoa class")?
+}
+
+priv fn wnew(name: std.ffi.CStr) -> WObject needs { WindowKit } fails { WFailure } {
+    wneed(WindowKit.create(wclass(name)?), "Cocoa object")?
+}
+
+priv fn wstring(text: str) -> WObject needs { WindowKit } fails { WFailure } {
+    provide { std.mem.Arena } {
+        let chars = std.ffi.CStr.from_str(text) catch {
+            std.Malformed { .. } => fail WFailure { step: "embedded null" }
+        }
+        wneed(WindowKit.string(wclass(c"NSString")?, chars), "NSString")?
+    }
+}
+
+priv fn wattachment(desc: WObject) -> WObject needs { WindowKit } fails { WFailure } {
+    let array = wneed(WindowKit.attachments(desc), "color attachments")?
+    wneed(WindowKit.at(array, 0), "color attachment")?
+}
+
+priv fn wpipeline(device: WObject) -> WObject needs { WindowKit } fails { WFailure } {
+    // One full-screen triangle. The source is top down and its fourth byte
+    // can be uninitialized on Windows, so always force opaque output.
+    let shader = r#"#include <metal_stdlib>
+using namespace metal;
+struct Raster {
+    float4 position [[position]];
+    float2 uv;
+};
+vertex Raster window_vs(uint id [[vertex_id]]) {
+    constexpr float2 corners[] = {{0,0}, {2,0}, {0,2}};
+    float2 uv = corners[id];
+    return { float4(uv * float2(2,-2) + float2(-1,1), 0, 1), uv };
+}
+fragment float4 window_ps(Raster pixel [[stage_in]], texture2d<float> frame [[texture(0)]],
+                          constant uint4 &box [[buffer(0)]]) {
+    // At fractional scales an interpolated UV can round either way on a
+    // texel boundary. Use the exact pixel-center rule from the hit test.
+    if (box.z != 0) {
+        uint2 pixel2 = (uint2(pixel.position.xy) - box.xy) * 2u + 1u;
+        uint2 size(frame.get_width(), frame.get_height());
+        return float4(frame.read((pixel2 * size) / (box.zw * 2u)).rgb, 1.0);
+    }
+    constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
+    return float4(frame.sample(nearest, pixel.uv).rgb, 1.0);
+}
+"#
+    let error = [0u64]
+    let lib = wneed(WindowKit.library(device, wstring(shader)?, .None, mut error), "Metal shader library")?
+    defer WindowKit.release(lib)
+    let vs = wneed(WindowKit.function(lib, wstring("window_vs")?), "window vertex shader")?
+    defer WindowKit.release(vs)
+    let ps = wneed(WindowKit.function(lib, wstring("window_ps")?), "window fragment shader")?
+    defer WindowKit.release(ps)
+    let desc = wnew(c"MTLRenderPipelineDescriptor")?
+    defer WindowKit.release(desc)
+    WindowKit.vertex(desc, vs)
+    WindowKit.fragment(desc, ps)
+    WindowKit.format(wattachment(desc)?, W_BGRA8)
+    wneed(WindowKit.pipeline(device, desc, mut error), "window pipeline")?
+}
+
+priv fn wtexture(device: WObject, width: u64, height: u64, target: bool) -> WObject needs { WindowKit } fails { WFailure } {
+    let desc = wnew(c"MTLTextureDescriptor")?
+    defer WindowKit.release(desc)
+    WindowKit.format(desc, W_BGRA8)
+    WindowKit.width(desc, width)
+    WindowKit.height(desc, height)
+    WindowKit.storage(desc, 0)
+    WindowKit.usage(desc, if target { 4 } else { 1 })
+    wneed(WindowKit.texture(device, desc), "BGRA8 texture")?
+}
+
+// Prefer an integer number of physical pixels per guest pixel, shrink to
+// fit when the guest is larger than the usable part of the display.
+priv fn winitial(width: u64, height: u64, screen: WRect, scale: f64) -> WRect {
+    let ratio = std.num.max(scale, 1.0)
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let available = std.num.min(screen.w * 0.9 / w, screen.h * 0.85 / h) * ratio
+    let ideal = std.num.max(std.num.min(1200.0 / w, 720.0 / h) * ratio, 1.0)
+    let pixels = if available < 1.0 { available } else { std.num.min(available, ideal).to_u64().to_f64() }
+    WRect { x: 0.0, y: 0.0, w: std.num.max(w * pixels / ratio, 1.0), h: std.num.max(h * pixels / ratio, 1.0) }
+}
+
+priv fn wresize(surface: WSurface) -> WSize needs { WindowKit } {
+    let desired = wbacking(WindowKit.bounds(surface.view), WindowKit.scale(surface.window))
+    let current = WindowKit.drawable_size(surface.layer)
+    if current.w != desired.w || current.h != desired.h { WindowKit.resize(surface.layer, desired) }
+    desired
+}
+
+priv fn wsurface(device: WObject, title: str, width: u64, height: u64, vsync: bool, front: bool) -> WSurface needs { WindowKit } fails { WFailure } {
+    let text = wstring(title)?
+    let transaction = wclass(c"CATransaction")?
+    let app = wneed(WindowKit.app(wclass(c"NSApplication")?), "NSApplication")?
+    let _ = WindowKit.policy(app, if front { 0 } else { 1 })
+    WindowKit.launch(app)
+    let screen = wneed(WindowKit.screen(wclass(c"NSScreen")?), "main screen")?
+    let rect = winitial(width, height, WindowKit.visible_frame(screen), WindowKit.scale(screen))
+    let allocated = wneed(WindowKit.alloc(wclass(c"NSWindow")?), "NSWindow allocation")?
+    // Titled, closable, miniaturizable and resizable with buffered backing.
+    let window = wneed(WindowKit.init_window(allocated, move rect, 15, 2, false), "NSWindow")?
+    errdefer WindowKit.release(window)
+    WindowKit.auto_release(window, false)
+    WindowKit.moves(window, true)
+    WindowKit.title(window, text)
+    WindowKit.aspect(window, WSize { w: width.to_f64(), h: height.to_f64() })
+    let view = wneed(WindowKit.content(window), "content view")?
+    let layer = wnew(c"CAMetalLayer")?
+    defer WindowKit.release(layer)
+    WindowKit.set_device(layer, device)
+    WindowKit.format(layer, W_BGRA8)
+    WindowKit.display_sync(layer, vsync)
+    WindowKit.set_layer(view, layer)
+    WindowKit.use_layer(view, true)
+    WindowKit.center(window)
+    let surface = WSurface { title: title.clone(), app, window, view, layer }
+    let _ = wresize(surface)
+    if front {
+        WindowKit.show(window, .None)
+        WindowKit.activate(app)
+    } else {
+        WindowKit.show_back(window, .None)
+    }
+    WindowKit.update(app)
+    WindowKit.flush(transaction)
+    surface
+}
+
+priv fn wopen(title: str, width: u64, height: u64, visible: bool, vsync: bool, front: bool) -> ArcWindow needs { WindowKit } fails { WFailure } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192
+        || width * height > 16777216 || WindowKit.is_main_thread() == 0 {
+        fail WFailure { step: "invalid dimensions or thread" }
+    }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    let device = wneed(WindowKit.device(), "Metal device")?
+    errdefer WindowKit.release(device)
+    let queue = wneed(WindowKit.queue(device), "command queue")?
+    errdefer WindowKit.release(queue)
+    let pipeline = wpipeline(device)?
+    errdefer WindowKit.release(pipeline)
+    let uploads = wnew(c"NSMutableArray")?
+    errdefer WindowKit.release(uploads)
+    let pending = wnew(c"NSMutableArray")?
+    errdefer WindowKit.release(pending)
+    let surface: Option<WSurface> = if visible { .Some(wsurface(device, title, width, height, vsync, front)?) } else { .None }
+    let offscreen: Option<WObject> = if visible { .None } else { .Some(wtexture(device, width, height, true)?) }
+    ArcWindow { width, height, queue, pipeline, device, uploads, pending, surface, offscreen }
+}
+
+/// Create a Metal presenter. Hidden mode never touches NSApplication.
+priv fn window_open(title: str, width: u64, height: u64, visible: bool, vsync: bool) -> Option<ArcWindow> needs { WindowKit } {
+    (try wopen(title, width, height, visible, vsync, true)).ok()
+}
+
+priv fn warea(win: ArcWindow) -> WRegion {
+    WRegion { x: 0, y: 0, z: 0, w: win.width, h: win.height, depth: 1 }
+}
+
+// NSObjects in this short queue own the in-flight Metal command buffers.
+// Drain the oldest before submitting a fourth command. Even on a fault,
+// leave no outstanding references once shutdown has drained the queue.
+priv fn wretire(win: ArcWindow, keep: u64) -> bool needs { WindowKit } {
+    let unused = PresentTiming {}
+    wretire_timed(win, keep, mut unused)
+}
+
+priv fn wretire_timed(win: ArcWindow, keep: u64, mut stats: PresentTiming) -> bool needs { WindowKit } {
+    let ok = true
+    while WindowKit.count(win.pending) > keep {
+        let .Some(command) = WindowKit.at(win.pending, 0) else { return false }
+        let started = if stats.calls == 0 { 0 } else { std.perf.now_ns() }
+        WindowKit.wait(command)
+        if stats.calls != 0 { stats.wait_ns += std.perf.now_ns() - started }
+        if WindowKit.status(command) != 4 {
+            ok = false
+        } else if stats.calls != 0 {
+            stats.completed += 1
+            let begin = WindowKit.gpu_start(command)
+            let end = WindowKit.gpu_end(command)
+            if begin > 0.0 && end > begin {
+                stats.gpu_ns += ((end - begin) * 1000000000.0).to_u64()
+                stats.gpu_samples += 1
+            }
+        }
+        WindowKit.remove(win.pending, 0)
+    }
+    ok
+}
+
+pub fn window_drain(win: ArcWindow) -> bool needs { WindowKit } {
+    if WindowKit.is_main_thread() == 0 { return false }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    wretire(win, 0)
+}
+
+priv fn wdraw(win: ArcWindow, source: WObject, queue: WObject, asynchronous: bool) -> bool needs { WindowKit } fails { WFailure } {
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    if !wretire(win, if asynchronous { 2 } else { 0 }) { fail WFailure { step: "pending command fault" } }
+    let viewport: Option<WRect> = .None
+    if win.surface is .Some(surface) {
+        if WindowKit.minimized(surface.window) || WindowKit.hidden(surface.app) { return false }
+        viewport = wviewport(win.width, win.height, win.spatial, wresize(surface))
+    }
+    wpass(win, source, queue, asynchronous, viewport)?
+    true
+}
+
+// Integer magnification with no bars uses the hardware nearest sampler.
+// Fractional scales and borders need the exact source pixel at each hit.
+priv fn wviewport(width: u64, height: u64, spatial: bool, target: WSize) -> Option<WRect> {
+    let fit = wfit(width, height, target)
+    let factor: u64 = if spatial { 2 } else { 1 }
+    if target.w == fit.w && target.h == fit.h
+        && fit.w.to_u64() % (width * factor) == 0 && fit.h.to_u64() % (height * factor) == 0 {
+        return .None
+    }
+    .Some(fit)
+}
+
+priv fn wpass(win: ArcWindow, source: WObject, queue: WObject, asynchronous: bool, viewport: Option<WRect>) needs { WindowKit } fails { WFailure } {
+    let unused = PresentTiming {}
+    wpass_timed(win, source, queue, asynchronous, viewport, .None, mut unused)?
+}
+
+priv fn wpass_timed(win: ArcWindow, source: WObject, queue: WObject, asynchronous: bool, viewport: Option<WRect>, ready: Option<WObject>, mut stats: PresentTiming) needs { WindowKit } fails { WFailure } {
+    let desc = wnew(c"MTLRenderPassDescriptor")?
+    defer WindowKit.release(desc)
+    let color = wattachment(desc)?
+    let drawable: Option<WObject> = .None
+    let target = if win.surface is .Some(surface) {
+        let buffer = if ready is .Some(acquired) {
+            acquired
+        } else {
+            let start = if stats.calls == 0 { 0 } else { std.perf.now_ns() }
+            let next = WindowKit.drawable(surface.layer)
+            if stats.calls != 0 { stats.drawable_ns += std.perf.now_ns() - start }
+            wneed(next, "drawable")?
+        }
+        drawable = .Some(buffer)
+        wneed(WindowKit.destination(buffer), "drawable texture")?
+    } else { wneed(win.offscreen, "offscreen texture")? }
+    WindowKit.set_texture(color, target)
+    if viewport.is_some() {
+        WindowKit.clear(color, WColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+        WindowKit.load(color, 2)
+    } else { WindowKit.load(color, 0) }
+    WindowKit.store(color, 1)
+    let command = wneed(WindowKit.commands(queue), "command buffer")?
+    let image = wfx_source(win, source, queue, command)?
+    let encoder = wneed(WindowKit.encode(command, desc), "render encoder")?
+    let box = [0u32, 0, 0, 0]
+    if viewport is .Some(rect) {
+        WindowKit.viewport(encoder, WViewport { x: rect.x, y: rect.y, width: rect.w, height: rect.h, near: 0.0, far: 1.0 })
+        box = [rect.x.to_u32(), rect.y.to_u32(), rect.w.to_u32(), rect.h.to_u32()]
+    }
+    WindowKit.set_pipeline(encoder, win.pipeline)
+    WindowKit.bind_box(encoder, box, 16, 0)
+    WindowKit.sample_texture(encoder, image, 0)
+    WindowKit.draw(encoder, 3, 0, 3)
+    WindowKit.end_encoding(encoder)
+    let submitting = if stats.calls == 0 { 0 } else { std.perf.now_ns() }
+    if drawable is .Some(buffer) { WindowKit.present(command, buffer) }
+    WindowKit.commit(command)
+    if stats.calls != 0 {
+        stats.submit_ns += std.perf.now_ns() - submitting
+        stats.submitted += 1
+    }
+    if asynchronous {
+        WindowKit.append(win.pending, command)
+        if stats.calls != 0 { stats.peak = std.num.max(stats.peak, WindowKit.count(win.pending)) }
+    } else {
+        // The hidden path requires immediate CPU readback for validation.
+        WindowKit.wait(command)
+        if WindowKit.status(command) != 4 { fail WFailure { step: "command fault" } }
+    }
+}
+
+// Keep uploads lazy so GPU-only guests do not allocate a redundant CPU path.
+// At most two earlier commands may remain active at upload time. A source
+// is reused only after three successful CPU submissions have rotated it.
+priv fn wupload(win: ArcWindow, bgra: [u8], asynchronous: bool) needs { WindowKit } fails { WFailure } {
+    if bgra.len() != win.width * win.height * 4 || WindowKit.is_main_thread() == 0 {
+        fail WFailure { step: "invalid frame size or thread" }
+    }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    let depth: u64 = if asynchronous { 3 } else { 1 }
+    if !wretire(win, depth - 1) { fail WFailure { step: "pending upload fault" } }
+    while WindowKit.count(win.uploads) < depth {
+        let slot = wtexture(win.device, win.width, win.height, false)?
+        WindowKit.append(win.uploads, slot)
+        WindowKit.release(slot)
+    }
+    let source = wneed(WindowKit.at(win.uploads, 0), "upload texture")?
+    WindowKit.upload(source, warea(win), 0, bgra, win.width * 4)
+    let shown = wdraw(win, source, win.queue, asynchronous)?
+    if shown && asynchronous {
+        WindowKit.append(win.uploads, source)
+        WindowKit.remove(win.uploads, 0)
+    }
+}
+
+/// Supply exactly width * height * 4 bytes, top row first. Alpha is ignored.
+pub fn window_present(win: ArcWindow, bgra: [u8]) -> bool needs { WindowKit } {
+    (try wupload(win, bgra, win.surface.is_some())).is_ok()
+}
+
+/// Consume the presenter on the same main thread that created it.
+pub fn window_close(move win: ArcWindow) needs { WindowKit } {
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    let _ = wretire(win, 0)
+    WindowKit.release(win.pending)
+    if win.surface is .Some(surface) {
+        if WindowKit.visible(surface.window) || WindowKit.minimized(surface.window) {
+            WindowKit.close(surface.window)
+        }
+        WindowKit.release(surface.window)
+    }
+    if win.fx is .Some(fx) { wfx_release(fx) }
+    if win.offscreen is .Some(target) { WindowKit.release(target) }
+    WindowKit.release(win.uploads)
+    WindowKit.release(win.pipeline)
+    WindowKit.release(win.queue)
+    WindowKit.release(win.device)
+}

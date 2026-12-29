@@ -1,0 +1,84 @@
+namespace engine
+
+test "D3D9 COM strip survives Win64 calls and renders through Metal to BGRA" {
+    let t = d9_rig()
+    assert d9_small_device(mut t, 33, 21)
+    assert d9_clear_call(mut t, 0xff172932).is_ok()
+    t.regs[2] = 0x44
+    assert d9_method(mut t, true, 89).is_ok()
+    assert d9_method(mut t, true, 41).is_ok()
+    d9_quad(mut t, 24)
+    for i in 0..4 { t.bytes.put_u32_le(D9_INPUT + i * 24 + 16, 0xffbc9a78) }
+    d9_index_args(mut t, 101)
+    t.regs[2] = 5
+    t.bytes.put_u16_le(0x5ff8 + 6, 5)
+    assert d9_method(mut t, true, 84).is_ok()
+    assert d9_method(mut t, true, 42).is_ok()
+    assert d9_surfaces(mut t)
+    assert d9_copy(mut t).ok() == .Some(2)
+    provide { GpuKit } {
+        let .Ok(gpu) = gpu9_create(t.state.width, t.state.height) else {
+            assert false
+            return
+        }
+        let pixels: Vec<u8> = Vec.filled(t.state.width * t.state.height * 4, 0)
+        assert gpu9_draw(mut gpu, t.state.clear, t.state.vertices, mut pixels)
+        assert d3d_readback(mut t.state, mut t.bytes, pixels).is_ok()
+        assert d9_lock(mut t).is_ok()
+        let pitch = std.bytes.load_u32_le(t.bytes, D9_OUT + 16).to_u64()
+        let offset = std.bytes.load_u64_le(t.bytes, D9_OUT + 24) - D9_B
+        for y in 0..t.state.height {
+            for x in 0..t.state.width {
+                let color: u32 = if x < 3 && y < 3 { 0xffbc9a78 } else { 0xff172932 }
+                assert std.bytes.load_u32_le(t.bytes, offset + y * pitch + x * 4) == color
+            }
+        }
+        assert d9_surface(mut t, false, 14).is_ok()
+        assert d9_show(mut t).ok() == .Some(1)
+        gpu9_close(move gpu)
+    }
+}
+
+test "D3D9 COM texture changes after drawing never alter earlier Metal pixels" {
+    let t = d9_rig()
+    assert d9_tex_heap(mut t) && d9_small_device(mut t, 8, 4)
+    assert d9_clear_call(mut t, 0xff101010).is_ok()
+    let obj = d9_create_tex(mut t, 2, 2, 21, false)
+    assert obj != 0 && d9_use_texture(mut t, obj)
+    d9_tex_quad(mut t, 28)
+    let colors: Vec<u32> = [0xff7612a5, 0xff7efcc2]
+    let edges: Vec<u32> = [0, 0x40800000, 0x41000000]
+    for half in 0..2 {
+        assert d9_tex_upload(mut t, obj, colors[half])
+        for i in 0..4 {
+            let at = D9_INPUT + 28 * i
+            t.bytes.put_u32_le(at, edges[half + i % 2])
+            t.bytes.put_u32_le(at + 4, edges[i / 2])
+        }
+        assert d9_method(mut t, true, 41).is_ok()
+        assert d9_submit(mut t, 5, 2, 28).is_ok()
+        assert d9_method(mut t, true, 42).is_ok()
+    }
+    assert d9_bind(mut t, 0).is_ok()
+    assert d9_tex_call(mut t, obj, 2).is_ok()
+    assert d9_surfaces(mut t) && d9_copy(mut t).ok() == .Some(2)
+    provide { GpuKit } {
+        let .Ok(gpu) = gpu9_create(8, 4) else {
+            assert false
+            return
+        }
+        defer gpu9_close(move gpu)
+        let pixels: Vec<u8> = Vec.filled(8 * 4 * 4, 0)
+        assert gpu9_draw_batches(mut gpu, t.state.clear, t.state.vertices, t.state.batches, t.state.textures, mut pixels)
+        assert d3d_readback(mut t.state, mut t.bytes, pixels).is_ok()
+        assert d9_lock(mut t).is_ok()
+        let pitch = std.bytes.load_u32_le(t.bytes, D9_OUT + 16).to_u64()
+        let offset = std.bytes.load_u64_le(t.bytes, D9_OUT + 24) - D9_B
+        for y in 0..4 {
+            for x in 0..8 {
+                assert std.bytes.load_u32_le(t.bytes, offset + pitch * y + 4 * x) == colors[x / 4]
+            }
+        }
+        assert d9_surface(mut t, false, 14).is_ok()
+    }
+}

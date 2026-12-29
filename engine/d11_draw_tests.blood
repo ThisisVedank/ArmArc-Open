@@ -1,0 +1,234 @@
+namespace engine
+
+// Exercise the original HLSL binaries through the same bytecode arguments
+// the guest uses. A separate test changes the vertex stride and ordering.
+priv fn d11t_shaders(mut t: D11Rig, vertex: [u8], pixel: [u8], other: [u8]) -> bool {
+    d11t_program(mut t, vertex, pixel, other, false)
+}
+
+priv fn d11t_program(mut t: D11Rig, vertex: [u8], pixel: [u8], other: [u8], uv: bool) -> bool {
+    if vertex.len() > 4096 || pixel.len() > 4096 || other.len() > 4096 { return false }
+    t.m.copy_from_slice(0x4000, vertex, 0, vertex.len())
+    t.m.copy_from_slice(0x5000, pixel, 0, pixel.len())
+    t.m.copy_from_slice(0x6000, other, 0, other.len())
+    let vs = D11T_BASE + 0x4000
+    if d11t_method(mut t, 1, 12, [vs, vertex.len(), 0, d11t_out(7)]).is_err() { return false }
+    if d11t_method(mut t, 1, 15, [D11T_BASE + 0x5000, pixel.len(), 0, d11t_out(8)]).is_err() { return false }
+    if d11t_method(mut t, 1, 15, [D11T_BASE + 0x6000, other.len(), 0, d11t_out(9)]).is_err() { return false }
+    let position = "pOsITion"
+    let color = "COLOR"
+    for i in 0..position.len() { t.m[0x2100 + i] = position.byte(i) }
+    for i in 0..color.len() { t.m[0x2120 + i] = color.byte(i) }
+    t.m.put_u64_le(0x2000, D11T_BASE + 0x2100)
+    t.m.put_u32_le(0x200c, 2)
+    t.m.put_u64_le(0x2020, D11T_BASE + 0x2120)
+    t.m.put_u32_le(0x202c, 2)
+    t.m.put_u32_le(0x2034, 0xffffffff)
+    if uv {
+        let uv_name = "TexCoord"
+        for i in 0..uv_name.len() { t.m[0x2140 + i] = uv_name.byte(i) }
+        t.m.put_u64_le(0x2040, D11T_BASE + 0x2140)
+        t.m.put_u32_le(0x204c, 16)
+        t.m.put_u32_le(0x2054, 0xffffffff)
+    }
+    let count: u64 = if uv { 3 } else { 2 }
+    d11t_method(mut t, 1, 11, [D11T_BASE + 0x2000, count, vs, vertex.len(), d11t_out(10)]).is_ok()
+}
+
+priv fn d11t_bind(mut t: D11Rig, stride: u64, offset: u64) -> bool {
+    t.m.put_u32_le(0x3100, stride.to_u32())
+    t.m.put_u32_le(0x3104, offset.to_u32())
+    let args = [0u64, 1, d11t_out(11), D11T_BASE + 0x3100, D11T_BASE + 0x3104]
+    d11t_method(mut t, 3, 18, args).is_ok()
+}
+
+priv fn d11t_buffer(mut t: D11Rig, stride: u64, offset: u64, reversed: bool) -> bool {
+    t.m.put_u32_le(0x3000, (offset + 6 * stride).to_u32())
+    t.m.put_u32_le(0x3004, 1)
+    t.m.put_u32_le(0x3008, 1)
+    t.m.put_u64_le(0x3020, D11T_BASE + 0x7000)
+    for i in 0..6 {
+        let first = 0x7000 + offset + stride * i
+        let a = if reversed { first + 16 } else { first }
+        let b = if reversed { first } else { first + 16 }
+        t.m.put_u32_le(a, i.to_f32().to_bits())
+        t.m.put_u32_le(a + 12, 0x3f800000)
+        t.m.put_u32_le(b, 0x3f000000)
+        t.m.put_u32_le(b + 12, 0x3f800000)
+    }
+    let args = [D11T_BASE + 0x3000, D11T_BASE + 0x3020, d11t_out(11)]
+    d11t_method(mut t, 1, 3, args).is_ok() && d11t_bind(mut t, stride, offset)
+}
+
+priv fn d11t_scene(mut t: D11Rig) -> bool {
+    if d11t_method(mut t, 3, 33, [1, d11t_out(5), 0]).is_err() { return false }
+    t.m.put_u32_le(0x1c08, t.s.width.to_f32().to_bits())
+    t.m.put_u32_le(0x1c0c, t.s.height.to_f32().to_bits())
+    t.m.put_u32_le(0x1c14, 0x3f800000)
+    if d11t_method(mut t, 3, 44, [1, D11T_BASE + 0x1c00]).is_err() { return false }
+    let vs = d11t_obj(t, 7)
+    let ps = d11t_obj(t, 8)
+    let layout = d11t_obj(t, 10)
+    if d11t_method(mut t, 3, 17, [layout]).is_err() { return false }
+    if d11t_method(mut t, 3, 24, [4]).is_err() { return false }
+    if d11t_method(mut t, 3, 11, [vs, 0, 0]).is_err() { return false }
+    if d11t_method(mut t, 3, 9, [ps, 0, 0]).is_err() { return false }
+    d11t_clear(mut t).is_ok()
+}
+
+test "D11 DXBC stages snapshot ordered draw calls across shader and buffer changes" {
+    provide { std.sys.Host } {
+        let vertex = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let pixel = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let other = std.sys.Fs.read_regular_bounded("../validation/d11/swizzle.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t)
+        assert d11t_shaders(mut t, vertex.view_of(), pixel.view_of(), other.view_of())
+        assert d11t_buffer(mut t, 32, 0, false)
+        assert d11t_scene(mut t)
+        let ps = d11t_obj(t, 8)
+        let swizzle = d11t_obj(t, 9)
+        // Neither subsequent guest writes nor a release of the application's
+        // last reference to a bound buffer may change the stream.
+        t.m.put_u32_le(0x7000 + 96, 0x7fc00000)
+        assert d11t_method(mut t, 11, 2, []).is_ok() && t.r[0] == 1
+        assert d11t_method(mut t, 11, 2, []).is_err()
+        assert d11t_method(mut t, 3, 13, [3, 3]).is_ok()
+        assert d11t_method(mut t, 3, 9, [swizzle, 0, 0]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert d11t_method(mut t, 3, 9, [ps, 0, 0]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 3]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert t.s.vertices.len() == 384 && t.s.batches.len() == 3
+        assert d11_uint(t.s.vertices, 0) == 0x40400000 && d11_uint(t.s.vertices, 96) == 0
+        assert t.s.batches[0].first == 0 && t.s.batches[0].count == 3
+        assert t.s.batches[1].first == 3 && t.s.batches[1].count == 3
+        assert t.s.batches[2].first == 6 && t.s.batches[2].count == 6
+        assert t.s.batches[0].msl != t.s.batches[1].msl && t.s.batches[0].msl == t.s.batches[2].msl
+        assert t.s.batches[0].msl.contains("d11_vertex") && t.s.batches[1].msl.contains("d11_fragment")
+        assert d11t_method(mut t, 3, 110, []).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert d11t_method(mut t, 0, 8, [0, 0]).ok() == .Some(1)
+        assert t.s.vertices.len() == 384 && t.s.batches.len() == 3
+        assert d11t_clear(mut t).is_ok() && t.s.vertices.is_empty() && t.s.batches.is_empty()
+    }
+}
+
+test "D11 padded vertices reverse semantic order and honor start vertex and byte offset" {
+    provide { std.sys.Host } {
+        let vertex = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let pixel = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t)
+        assert d11t_shaders(mut t, vertex.view_of(), pixel.view_of(), pixel.view_of())
+        t.m.put_u32_le(0x2014, 16)
+        t.m.put_u32_le(0x2034, 0)
+        let args = [D11T_BASE + 0x2000, 2, D11T_BASE + 0x4000, vertex.len(), d11t_out(10)]
+        assert d11t_method(mut t, 1, 11, args).is_ok()
+        assert d11t_buffer(mut t, 44, 12, true)
+        assert d11t_scene(mut t)
+        assert d11t_method(mut t, 3, 13, [0xffff00000003, 0xffff00000002]).is_ok()
+        assert t.s.vertices.len() == 96 && d11_uint(t.s.vertices, 0) == 0x40000000
+        assert d11_uint(t.s.vertices, 16) == 0x3f000000 && d11_uint(t.s.vertices, 64) == 0x40800000
+        assert d11t_method(mut t, 3, 13, [3, 4]).is_err()
+        assert d11t_method(mut t, 3, 13, [3, 0xffffffff]).is_err()
+        assert d11t_method(mut t, 3, 13, [4, 0]).is_err()
+        assert d11t_method(mut t, 3, 13, [65538, 0]).is_err()
+        assert !d11t_bind(mut t, 28, 0) && !d11t_bind(mut t, 32, 1)
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert t.s.batches.len() == 1 && t.s.batches[0].count == 6
+        assert d11t_method(mut t, 3, 17, [0]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+    }
+}
+
+test "D11 validates full DXBC, semantic descriptors and exact shader stages" {
+    provide { std.sys.Host } {
+        let vertex = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let pixel = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t)
+        assert d11t_shaders(mut t, vertex.view_of(), pixel.view_of(), pixel.view_of())
+        let va = D11T_BASE + 0x4000
+        assert d11t_method(mut t, 1, 12, [va, vertex.len(), 0, 0]).is_ok() && t.r[0] == 1
+        assert d11t_method(mut t, 1, 15, [va, vertex.len(), 0, d11t_out(12)]).is_err()
+        assert d11t_method(mut t, 1, 12, [va, vertex.len() - 4, 0, d11t_out(12)]).is_err()
+        assert d11t_method(mut t, 1, 12, [va, vertex.len() + 0x100000000, 0, d11t_out(12)]).is_err()
+        assert d11t_method(mut t, 1, 12, [va, vertex.len(), 1, d11t_out(12)]).is_err()
+        let vs = d11t_obj(t, 7)
+        let ps = d11t_obj(t, 8)
+        assert d11t_method(mut t, 3, 9, [vs, 0, 0]).is_err()
+        assert d11t_method(mut t, 3, 11, [ps, 0, 0]).is_err()
+        assert d11t_method(mut t, 3, 11, [vs, 1, 1]).is_err()
+        let layout = [D11T_BASE + 0x2000, 2, va, vertex.len(), d11t_out(12)]
+        for field in [8u64, 12, 16, 24, 28] {
+            let old = std.bytes.load_u32_le(t.m, 0x2000 + field)
+            t.m.put_u32_le(0x2000 + field, 1)
+            assert d11t_method(mut t, 1, 11, layout).is_err()
+            t.m.put_u32_le(0x2000 + field, old)
+        }
+        t.m.put_u32_le(0x2034, 8)
+        assert d11t_method(mut t, 1, 11, layout).is_err()
+        t.m.put_u32_le(0x2034, 16)
+        t.m.put_u64_le(0x2020, D11T_BASE + 0x2100)
+        assert d11t_method(mut t, 1, 11, layout).is_err()
+        t.m.put_u64_le(0x2020, std.u64.MAX)
+        assert d11t_method(mut t, 1, 11, layout).is_err()
+        assert d11t_obj(t, 12) == 0
+    }
+}
+
+test "D11 rejects malformed streams before changing any submitted geometry" {
+    provide { std.sys.Host } {
+        let vertex = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let pixel = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t)
+        assert d11t_shaders(mut t, vertex.view_of(), pixel.view_of(), pixel.view_of())
+        assert d11t_buffer(mut t, 32, 0, false)
+        assert d11t_scene(mut t)
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        // An independent immutable allocation contains an infinite component
+        // in its sixth vertex. The first triangle is still drawable.
+        t.m.put_u32_le(0x7000 + 5 * 32 + 20, 0x7f800000)
+        let args = [D11T_BASE + 0x3000, D11T_BASE + 0x3020, d11t_out(11)]
+        assert d11t_method(mut t, 1, 3, args).is_ok()
+        assert d11t_bind(mut t, 32, 0)
+        assert d11t_method(mut t, 3, 13, [6, 0]).is_err()
+        assert t.s.vertices.len() == 96 && t.s.batches[0].count == 3
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        t.m.put_u64_le(0x3020, std.u64.MAX)
+        assert d11t_method(mut t, 1, 3, args).is_err()
+        t.m.put_u64_le(0x3020, D11T_BASE + 0x7000)
+        t.m.put_u32_le(0x3000, 4194305)
+        assert d11t_method(mut t, 1, 3, args).is_err()
+        t.m.put_u32_le(0x3000, 192)
+        t.m.put_u32_le(0x3004, 2)
+        assert d11t_method(mut t, 1, 3, args).is_err()
+        assert t.s.vertices.len() == 192 && t.s.batches.len() == 1
+    }
+}
+
+test "D11 limits shader transitions between clears and preserves draw order" {
+    provide { std.sys.Host } {
+        let vertex = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let pixel = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let other = std.sys.Fs.read_regular_bounded("../validation/d11/swizzle.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t)
+        assert d11t_shaders(mut t, vertex.view_of(), pixel.view_of(), other.view_of())
+        assert d11t_buffer(mut t, 32, 0, false) && d11t_scene(mut t)
+        for i in 0..64 {
+            let shader = d11t_obj(t, 8 + i % 2)
+            assert d11t_method(mut t, 3, 9, [shader, 0, 0]).is_ok()
+            assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+            assert t.s.batches[i].first == 3 * i
+        }
+        let ps = d11t_obj(t, 8)
+        assert d11t_method(mut t, 3, 9, [ps, 0, 0]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert t.s.batches.len() == 64 && t.s.vertices.len() == 64 * 96
+        assert d11t_clear(mut t).is_ok() && d11t_method(mut t, 3, 13, [3, 3]).is_ok()
+        assert t.s.batches.len() == 1 && t.s.vertices.len() == 96
+    }
+}

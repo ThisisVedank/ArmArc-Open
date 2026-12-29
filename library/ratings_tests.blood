@@ -1,0 +1,37 @@
+namespace library
+
+test "personal feedback influences the next launch only for the same build" {
+    provide { std.sys.MemFs } {
+        let store = Store { path: "/home/library.json" }
+        let model = catalogue("/app", ["/game.exe"])
+        select_game(mut model, 2)
+        model.inspected = std.enc.hex_32(std.crypto.sha256("game"))
+        model.engine = std.enc.hex_32(std.crypto.sha256("native"))
+        model.helper = std.enc.hex_32(std.crypto.sha256("helper"))
+        model.loader = std.enc.hex_32(std.crypto.sha256("loader"))
+        checked(mut model, Check { ok: true }, Check { ok: true })
+        assert model.route == .Native
+        model.route = .Wine
+        assert save_verdict(mut store, mut model, "Playable").is_none()
+        assert verdict(model, .Wine) == "Playable"
+        let reopened = restore(mut store, "/app")
+        assert reopened.ratings.len() == 1
+        checked(mut model, Check { ok: true }, Check { ok: true })
+        assert model.route == .Wine
+        assert save_verdict(mut store, mut model, "Good").is_some()
+        assert verdict(model, .Wine) == "Playable"
+        checked(mut model, Check { ok: true }, Check {})
+        assert model.route == .Native
+        model.loader = std.enc.hex_32(std.crypto.sha256("updated"))
+        checked(mut model, Check { ok: true }, Check { ok: true })
+        assert model.route == .Native && verdict(model, .Wine).is_empty()
+        assert save_verdict(mut store, mut model, "Broken").is_none()
+        checked(mut model, Check { ok: true }, Check { ok: true })
+        assert model.route == .Wine
+        model.inspected = std.enc.hex_32(std.crypto.sha256("different"))
+        checked(mut model, Check { ok: true }, Check { ok: true })
+        assert model.route == .Native && verdict(model, .Native).is_empty()
+        assert preferences(model, .Some(2)).ratings.is_empty()
+        assert save_verdict(mut store, mut model, "").is_none()
+    }
+}

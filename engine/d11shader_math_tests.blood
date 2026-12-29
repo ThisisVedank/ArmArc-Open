@@ -1,0 +1,137 @@
+namespace engine
+
+test "DXBC rejects invalid model instruction boundaries and missing return" {
+    let good = d11_case_passthrough(false)
+    let code = d11_u32(good, 40) + 8
+    for version in [0u32,0x30,0x42,0x51,0x60,0x10050,0x20050,0xffff0050] {
+        let bad = good.clone()
+        bad.put_u32_le(code, version)
+        assert d11_translate(bad, false).is_err()
+    }
+    let instruction = code + 32
+    for header in [0x00000036u32,0x04000036,0x06000036,0x85000036,0x05000836,0x05000037,0x7f000036] {
+        let bad = good.clone()
+        bad.put_u32_le(instruction, header)
+        assert d11_translate(bad, false).is_err()
+    }
+    let missing = good.clone()
+    missing.put_u32_le(good.len() - 4, 0x0100003a)
+    assert d11_translate(missing, false).is_err()
+    let extra = good.clone()
+    extra.put_u32_le(instruction, 0x0100003e)
+    assert d11_translate(extra, false).is_err()
+    let size = good.clone()
+    size.put_u32_le(code+4, 0xffffffff)
+    assert d11_translate(size, false).is_err()
+}
+
+test "DXBC enforces register banks addressing declaration order and allocation limits" {
+    let good = d11_case_passthrough(false)
+    let at = d11_u32(good, 40) + 8 + 32
+    // Source v1 is the only declared input. v0 remains in the signature.
+    for reg in [0u32,2,32,0xffffffff] {
+        let invalid = good.clone()
+        invalid.put_u32_le(at+16, reg)
+        assert d11_translate(invalid, false).is_err()
+    }
+    for token in [0x00100002u32,0x001010f2,0x00102002,0x001024f2,0x005020f2,0x801020f2] {
+        let invalid = good.clone()
+        invalid.put_u32_le(at+4, token)
+        assert d11_translate(invalid, false).is_err()
+    }
+    for token in [0x00100006u32,0x00101e4e,0x00101f0a,0x00103e46,0x00501e46,0x00901e46,0x00201e46] {
+        let invalid = good.clone()
+        invalid.put_u32_le(at+12, token)
+        assert d11_translate(invalid, false).is_err()
+    }
+    for size in [0u64,33,0xffffffff] {
+        let bad = d11_case_shader(false, [0x02000068,size,0x05000036,0x001020f2,0,0x00101e46,1])
+        assert d11_translate(bad, false).is_err()
+    }
+    let late = d11_case_shader(false, [0x05000036,0x001020f2,0,0x00101e46,1,0x02000068,1])
+    assert d11_translate(late, false).is_err()
+    let dup = d11_case_shader(false, [0x03001062,0x001010f2,1,0x05000036,0x001020f2,0,0x00101e46,1])
+    assert d11_translate(dup, false).is_err()
+    let bad_mode = good.clone()
+    bad_mode.put_u32_le(at - 12, 0x03000862)
+    assert d11_translate(bad_mode, false).is_err()
+}
+
+test "DXBC tracks individual initialized lanes across masked moves and dot products" {
+    let pixels = d11_case_shader(false, [
+        0x02000068,1,                                 // dcl_temps 1
+        0x05000036,0x00100032,0,0x00101e46,1,         // mov r0.xy, v1.xyzw
+        0x0700000f,0x001020f2,0,0x00100e46,0,0x00101e46,1
+    ])
+    let .Ok(ps) = d11_translate(pixels, false) else { assert false
+        return }
+    assert ps.msl.contains("float4(dot((r0.xyzw).xy, (v1.xyzw).xy))")
+    let dot = pixels.len() - 32
+    // DP3 needs r0.z. Switching the first source's z selector to x makes it valid again.
+    pixels.put_u32_le(dot, 0x07000010)
+    assert d11_translate(pixels, false).is_err()
+    pixels.put_u32_le(dot + 12, 0x00100006)
+    assert d11_translate(pixels, false).is_ok()
+    let incomplete = d11_case_shader(false, [0x05000036,0x00102072,0,0x00101e46,1])
+    assert d11_translate(incomplete, false).is_err()
+}
+
+test "DXBC emits scalar selection vector literals swizzles source modifiers and saturation" {
+    let pixels = d11_case_shader(false, [
+        0x02000068,1,
+        0x0a000038,0x00100072,0,0x00101866,1,0x4002,0x3f000000,0x3f000000,0x3f000000,0,
+        0x05000036,0x00100082,0,0x0010103a,1,
+        0x0a002032,0x001020f2,0,0x80100e46,193,0,0x4001,0x3f800000,0x00101e46,1
+    ])
+    let .Ok(ps) = d11_translate(pixels, false) else { assert false
+        return }
+    assert ps.msl.contains("v1.zyxz * as_type<float4>(uint4(1056964608u,")
+    assert ps.msl.contains("r0.w = (v1.wwww).w;")
+    assert ps.msl.contains("fmin(fmax(fma(-abs(r0.xyzw), float4(as_type<float>(1065353216u)), v1.xyzw)")
+    let mod_at = pixels.len() - 28
+    for extension in [0u32,2,257,0x4001,0x80000001] {
+        let bad = pixels.clone()
+        bad.put_u32_le(mod_at, extension)
+        assert d11_translate(bad, false).is_err()
+    }
+}
+
+test "DXBC applies instruction count and code size ceilings before unbounded expansion" {
+    let words: Vec<u64> = []
+    for _ in 0..508 { words.push(0x0100003a) }
+    for word in [0x05000036u64,0x001020f2,0,0x00101e46,1] { words.push(word) }
+    assert d11_translate(d11_case_shader(false, words), false).is_ok()
+    words.push(0x0100003a)
+    assert d11_translate(d11_case_shader(false, words), false).is_err()
+    let oversized: Vec<u64> = Vec.filled(8192,0x0100003a)
+    assert d11_translate(d11_case_shader(false, oversized),false).is_err()
+}
+
+test "DXBC bounds both input size and linked Metal source" {
+    let oversized: Vec<u8> = Vec.filled(1048577, 0)
+    assert d11_translate(oversized, false).is_err()
+
+    // Two independently legal programs can exceed the bound together.
+    // Use full vector constants so the variable-sized decimal strings grow.
+    let tail: Vec<u64> = []
+    for i in 0..453 {
+        tail.push(0x12002032)
+        tail.push(if i == 0 { 0x001020f2 } else { 0x00102072 })
+        tail.push(1)
+        for _ in 0..3 {
+            tail.push(0x4002)
+            for _ in 0..4 { tail.push(0x3f000000) }
+        }
+    }
+    let .Ok(vs) = d11_translate(d11_case_shader(true, tail), true) else {
+        assert false
+        return
+    }
+    for i in 0..453 { tail[i*18 + 2] = 0 }
+    let .Ok(ps) = d11_translate(d11_case_shader(false, tail), false) else {
+        assert false
+        return
+    }
+    assert vs.msl.len() < 262144 && ps.msl.len() < 262144
+    assert d11_link(vs, ps).is_err()
+}

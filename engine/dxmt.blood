@@ -1,0 +1,121 @@
+namespace engine
+
+// This adapter consumes validated guest frames, never pointers into the VM.
+// One snapshot per distinct shader pair survives guest Release or slot reuse.
+// At most eight pairs of two 1 MiB containers are retained per cleared frame.
+priv const DXMT_PROGRAMS: u64 = 8
+
+priv struct DxmtProgram {
+    vertex: Vec<u8>
+    pixel: Vec<u8>
+}
+
+priv fn dxmt_find(programs: [DxmtProgram], vertex: Vec<u8>, pixel: Vec<u8>) -> u64 {
+    for i in 0..programs.len() {
+        if programs[i].vertex == vertex && programs[i].pixel == pixel { return i }
+    }
+    programs.len()
+}
+
+priv fn dxmt_validate(frame: D11State, size: u64) fails { Gpu9Error } {
+    if !frame.dxmt || frame.width == 0 || frame.height == 0 || frame.width > 4096 || frame.height > 4096 ||
+       size != 4 * frame.width * frame.height || (frame.format != 28 && frame.format != 87) {
+        fail Gpu9Error { step: "Invalid DXMT target or readback size" }
+    }
+    let _ = d11_validate_frame(frame)?
+    if frame.programs.len() > DXMT_PROGRAMS || frame.programs.len() > frame.batches.len() {
+        fail Gpu9Error { step: "Invalid DXMT shader pair count" }
+    }
+    // Validate and link each immutable pair once at the host ABI boundary.
+    // Every batch must still agree with both stages, layout and sampler.
+    let sources: Vec<str> = []
+    for program in frame.programs {
+        let .Ok(vs) = move d11_translate(program.vertex, true) else { fail Gpu9Error { step: "Invalid vertex DXBC" } }
+        let .Ok(ps) = move d11_translate(program.pixel, false) else { fail Gpu9Error { step: "Invalid pixel DXBC" } }
+        let .Ok(source) = move d11_link(vs, ps) else { fail Gpu9Error { step: "Mismatched DXMT stages" } }
+        sources.push(move source)
+    }
+    for batch in frame.batches {
+        if batch.program >= sources.len() || sources[batch.program] != batch.msl ||
+           !d11_layout_matches(batch.msl, frame.stride, batch.sample != 0) {
+            fail Gpu9Error { step: "DXMT batch does not match its checked shader bindings" }
+        }
+    }
+}
+
+priv fn dxmt_load(path: str) -> u64 needs { Dxmt } fails { Gpu9Error } {
+    if !path.starts_with("/") || !path.ends_with("/d3d11.dylib") || path.contains("\0") {
+        fail Gpu9Error { step: "ARMARC_DXMT must name an absolute path to a trusted d3d11.dylib" }
+    }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch {
+            _ => fail Gpu9Error { step: "Invalid native library path" }
+        }
+        // NOW | LOCAL | FIRST | NODELETE. Balance every open, but don't
+        // unmap the code of registered Objective-C classes between frames.
+        let library = Dxmt.open(name, 0x186)
+        if library == 0 { fail Gpu9Error { step: "Cannot load $path and its dependencies" } }
+        library
+    }
+}
+
+// The presenter owns one device and surface per launch. Frame-local
+// resources cannot outlive the synchronous staging copy. No guest handle
+// ever contains one of these native pointers.
+priv struct DxmtSession {
+    library: u64 = 0
+    objects: DxmtObjects = DxmtObjects {}
+    surface: Option<DxmtSurface> = .None
+    frames: u64 = 0
+}
+
+priv fn dxmt_close(mut session: DxmtSession) -> bool needs { Dxmt, std.sys.Stdio } {
+    if session.library == 0 { return true }
+    let pool = Dxmt.pool()
+    let released = dxmt_release(mut session.objects)
+    Dxmt.drain(pool)
+    let closed = Dxmt.close(session.library) == 0
+    let complete = session.surface.is_some()
+    let frames = session.frames
+    session = DxmtSession {}
+    if !released || !closed {
+        std.sys.Stdio.eprintln("DXMT device cleanup failed after $frames events")
+        return false
+    }
+    if complete { std.sys.Stdio.eprintln("ArmArc DXMT device frames=$frames released=ok") }
+    true
+}
+
+priv fn dxmt_render(mut session: DxmtSession, path: str, frame: D11State, mut bgra: [u8]) needs { Dxmt } fails { Gpu9Error } {
+    dxmt_validate(frame, bgra.len())?
+    let pool = Dxmt.pool()
+    defer Dxmt.drain(pool)
+    if session.library == 0 {
+        session.library = dxmt_load(path)?
+        let pc = Dxmt.sym(session.library, c"D3D11CreateDevice")
+        if pc == 0 { fail Gpu9Error { step: "Missing D3D11CreateDevice" } }
+        session.surface = .Some(dxmt_create(mut session.objects, pc, frame)?)
+    }
+    let .Some(surface) = session.surface else { fail Gpu9Error { step: "Missing DXMT surface" } }
+    if surface.width != frame.width || surface.height != frame.height ||
+       surface.format != frame.format || surface.flags != frame.flags {
+        fail Gpu9Error { step: "DXMT device configuration changed without a drain" }
+    }
+    // Borrow the context solely for ClearState. The session owns its ref.
+    let objects = DxmtObjects { context: surface.ctx }
+    let result = try dxmt_execute(mut objects, surface, frame, mut bgra)
+    let released = dxmt_release(mut objects)
+    if !released { fail Gpu9Error { step: "Native COM objects still referenced after ClearState and Release" } }
+    if result is .Err(error) { fail Gpu9Error { step: error.step.clone() } }
+    session.frames += 1
+}
+
+priv fn dxmt_draw(mut session: DxmtSession, path: str, frame: D11State, mut bgra: [u8]) -> Result<bool,str> needs { Dxmt, std.sys.Stdio } {
+    dxmt_render(mut session, path, frame, mut bgra) catch {
+        Gpu9Error { step } => {
+            let _ = dxmt_close(mut session)
+            return .Err("DXMT: $step")
+        }
+    }
+    .Ok(true)
+}

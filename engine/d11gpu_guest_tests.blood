@@ -1,0 +1,53 @@
+namespace engine
+
+// Drive Draw, CopyResource and Map through the guest's COM vtables.
+// The Metal target is BGRA. Mapped bytes must use the swap chain's format.
+test "D3D11 Metal maps the same shader results as guest RGBA and BGRA" {
+    provide { std.sys.Host, GpuKit } {
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let swap = std.sys.Fs.read_regular_bounded("../validation/d11/swizzle.dxbc", 4096)?
+        for format in [28u32, 87] {
+            let t = d11t_rig()
+            t.m.put_u32_le(D11T_DESC + 16, format)
+            assert d11t_views(mut t) && d11t_stage(mut t)
+            assert d11t_shaders(mut t, vs.view_of(), ps.view_of(), swap.view_of())
+            let vertices = dg11_quad_vertices()
+            t.m.put_u32_le(0x3000, vertices.len().to_u32())
+            t.m.put_u32_le(0x3004, 1)
+            t.m.put_u32_le(0x3008, 1)
+            t.m.put_u64_le(0x3020, D11T_BASE + 0x7000)
+            t.m.copy_from_slice(0x7000, vertices, 0, vertices.len())
+            let args = [D11T_BASE + 0x3000, D11T_BASE + 0x3020, d11t_out(11)]
+            assert d11t_method(mut t, 1, 3, args).is_ok()
+            assert d11t_bind(mut t, 32, 0) && d11t_scene(mut t)
+            assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+            let second = d11t_obj(t, 9)
+            assert d11t_method(mut t, 3, 9, [second, 0, 0]).is_ok()
+            assert d11t_method(mut t, 3, 13, [3, 3]).is_ok()
+            let stage = d11t_obj(t, 6)
+            let back = d11t_obj(t, 4)
+            assert d11t_method(mut t, 3, 47, [stage, back]).ok() == .Some(2)
+
+            let .Ok(gpu) = d11gpu_create(t.s.width, t.s.height) else {
+                assert false
+                return
+            }
+            defer d11gpu_close(move gpu)
+            let pixels: Vec<u8> = Vec.filled(t.s.width * t.s.height * 4, 0)
+            assert d11gpu_draw(mut gpu, t.s, mut pixels)
+            assert d11_readback(mut t.s, mut t.m, pixels).is_ok()
+            assert d11t_method(mut t, 3, 14, [stage, 0, 1, 0, D11T_BASE + 0x1a00]).is_ok()
+            let first = d11_u64(t.m, 0x1a00) - D11T_BASE
+            let pitch = d11_uint(t.m, 0x1a08)
+            let top = d11_uint(t.m, first + 4 * (t.s.width - 1))
+            let bottom = d11_uint(t.m, first + pitch * (t.s.height - 1))
+            if format == 28 {
+                assert top == 0x7f3264c8 && bottom == 0x80643219
+            } else {
+                assert top == 0x7fc86432 && bottom == 0x80193264
+            }
+            assert d11t_method(mut t, 3, 15, [stage, 0]).is_ok()
+        }
+    }
+}

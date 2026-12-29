@@ -1,0 +1,6 @@
+Package {
+    name: "hostcompare"
+    version: "0.3.0"
+    entry: "hostcompare.main"
+    caps: [.Stdio, .Fs, .Env, .Process, .Clock]
+}

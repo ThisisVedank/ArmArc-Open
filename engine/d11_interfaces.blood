@@ -1,0 +1,147 @@
+namespace engine
+
+priv fn d11_pointer(s: D11State, id: u64) -> u64 {
+    s.heap + 16 * id
+}
+
+// Keep the application's AddRefs separate from the references held by
+// immediate-context bindings. Releasing a bound vertex buffer is legal,
+// while the released guest pointer can no longer call methods on it.
+priv fn d11_id(s: D11State, pointer: u64) -> Option<u64> {
+    if pointer < s.heap || (pointer - s.heap) % 16 != 0 { return .None }
+    let id = (pointer - s.heap) / 16
+    if id >= D11_END || s.refs[id] == 0 { return .None }
+    .Some(id)
+}
+
+priv fn d11_is(s: D11State, pointer: u64, id: u64) -> bool {
+    pointer == d11_pointer(s, id) && s.refs[id] != 0
+}
+
+priv fn d11_bound(s: D11State, id: u64) -> bool {
+    if id == D11_RTV { return s.target }
+    if id == D11_SRV { return s.srv }
+    if id >= D11_SAMPLER { return s.sampler == id }
+    id >= D11_VB && (s.vb == id || s.vs == id || s.ps == id || s.layout == id)
+}
+
+priv fn d11_total(s: D11State, id: u64) -> u64 {
+    let n = s.refs[id]
+    if d11_bound(s, id) { n += 1 }
+    if id == D11_TEX && (s.refs[D11_SRV] != 0 || s.srv) { n += 1 }
+    if id == D11_TARGET {
+        if s.refs[D11_CHAIN] != 0 { n += 1 }
+        if s.refs[D11_RTV] != 0 || s.target { n += 1 }
+    }
+    if id == D11_DEVICE {
+        for child in 1..D11_END {
+            if s.refs[child] != 0 || d11_bound(s, child) { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn d11_available(s: D11State, first: u64, end: u64) -> Option<u64> {
+    for i in first..end {
+        if s.refs[i] == 0 && !d11_bound(s, i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn d11_acquire(mut s: D11State, id: u64, mut regs: [u64], mut m: [u8], p: [u8], dest: u64) -> Result<u64, str> {
+    let .Some(out) = d11_span(s, m, p, dest, 8, 2) else {
+        return .Err("D3D11 needs a writable interface pointer")
+    }
+    if s.refs[id] >= D11_MASK - D11_END { return .Err("D3D11 reference count exhausted") }
+    s.refs[id] += 1
+    std.bytes.store_u64_le_slice(mut m, out, d11_pointer(s, id))
+    d11_result(mut regs, 0)
+}
+
+// IID fields as two little-endian 64-bit words, following d3d11.h and dxgi.h.
+// Derived interfaces share the same pointer as their base interfaces.
+priv fn d11_iid(kind: u64, a: u64, b: u64) -> bool {
+    if a == 0 && b == 0x46000000000000c0 { return true } // IUnknown
+    if kind != D11_DEVICE && kind != D11_CHAIN &&
+       a == 0x489b16b01841e5c8 && b == 0xaeded5b0cf44c8bc { return true } // ID3D11DeviceChild
+    if (kind == D11_TARGET || kind == D11_VB) &&
+       a == 0x4952d12bdc8e63f3 && b == 0x2d866a02455e7bb4 { return true } // ID3D11Resource
+    if (kind == D11_RTV || kind == D11_SRV) &&
+       a == 0x412bbb2e839d1216 && b == 0xd18ee0ebdba9f4b7 { return true } // ID3D11View
+    match kind {
+        D11_DEVICE => a == 0x4e88ac77db6f6ddb && b == 0x40f1bbf99d815382,
+        D11_CONTEXT => a == 0x44fbe089c0bfa96c && b == 0xda906179f826af8e,
+        D11_CHAIN => (a == 0x4c0ad2e7310d36a0 && b == 0x6a88b8239d6a04aa) ||
+                     (a == 0x463976f3aec22fb8 && b == 0x2e7aa643eb28e09b) ||
+                     (a == 0x4d58f9de3d3e0379 && b == 0xa6f19229d6186cbb),
+        D11_TARGET => a == 0x4e89d2086f15aaf2 && b == 0x9c4fd3359548b49a,
+        D11_RTV => a == 0x48650b8ddfdba067 && b == 0x64c16c51b4d75b87,
+        D11_SRV => a == 0x4e1a8192b0e06fe0 && b == 0xb2104741d736cab1,
+        D11_SAMPLER => a == 0x4487564cda6fea51 && b == 0xa5e3b4f9d0f01098,
+        D11_VB => a == 0x4fcdd1ee48570b85 && b == 0x37b0220735eb50a2,
+        D11_LAYOUT => a == 0x40254cf0e4819ddc && b == 0xb7073e2ae85d26bd,
+        D11_VS => a == 0x4289d6783b301d64 && b == 0xf3728b92f8229788,
+        D11_PS => a == 0x4f3351dcea82e40d && b == 0x8cae25917cdbd493,
+        _ => false
+    }
+}
+
+priv fn d11_query(mut s: D11State, id: u64, mut regs: [u64], mut m: [u8], p: [u8], iid: u64, dest: u64) -> Result<u64, str> {
+    let .Some(guid) = d11_span(s, m, p, iid, 16, 1) else { return .Err("D3D11 cannot read the interface ID") }
+    if !d11_iid(d11_kind(id), d11_u64(m, guid), d11_u64(m, guid + 8)) {
+        let .Some(out) = d11_span(s, m, p, dest, 8, 2) else {
+            return .Err("D3D11 needs a writable query result")
+        }
+        std.bytes.store_u64_le_slice(mut m, out, 0)
+        return d11_result(mut regs, 0x80004002) // E_NOINTERFACE
+    }
+    d11_acquire(mut s, id, mut regs, mut m, p, dest)
+}
+
+priv fn d11_unknown(mut s: D11State, id: u64, slot: u64, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    if slot == 0 { return d11_query(mut s, id, mut regs, mut m, p, regs[2], regs[8]) }
+    if slot == 1 {
+        if s.refs[id] >= D11_MASK - D11_END { return .Err("D3D11 reference count exhausted") }
+        s.refs[id] += 1
+    } else {
+        if s.mapped && s.refs[id] == 1 && (id == D11_READ || id == D11_CONTEXT) {
+            return .Err("D3D11 Unmap must precede the final staging texture or context release")
+        }
+        s.refs[id] -= 1
+        if id == D11_READ && s.refs[id] == 0 { s.captured = false }
+        // A bound resource survives its last external Release. Any unbound
+        // storage can be reused on the next creation of that object type.
+        if s.refs[id] == 0 && !d11_bound(s, id) {
+            if id >= D11_VS && id < D11_SRV { s.shaders[id - D11_VS] = .None }
+            if d11_kind(id) == D11_VB { s.buffers[id - D11_VB] = D11Buffer {} }
+        }
+    }
+    d11_result(mut regs, d11_total(s, id))
+}
+
+priv fn d11_swap(mut s: D11State, slot: u64, mut regs: [u64], mut m: [u8], p: [u8]) -> Result<u64, str> {
+    match slot {
+        7 => d11_query(mut s, D11_DEVICE, mut regs, mut m, p, regs[2], regs[8]),
+        8 => { // Present
+            if regs[2] & D11_MASK > 1 || regs[8] & D11_MASK != 0 {
+                return .Err("DXGI Present expects interval zero or one, without flags")
+            }
+            if !s.cleared { return .Err("DXGI Present needs a defined back buffer, clear it first") }
+            s.cleared = false
+            regs[0] = 0
+            .Ok(1)
+        },
+        9 => { // GetBuffer
+            if regs[2] & D11_MASK != 0 { return .Err("DXGI exposes only back buffer zero") }
+            d11_query(mut s, D11_TARGET, mut regs, mut m, p, regs[8], regs[9])
+        },
+        12 => { // GetDesc
+            let .Some(out) = d11_span(s, m, p, regs[2], 72, 2) else {
+                return .Err("DXGI GetDesc needs a writable swap-chain descriptor")
+            }
+            for i in 0..72 { m[out + i] = s.desc[i] }
+            d11_result(mut regs, 0)
+        },
+        _ => .Err("Unsupported IDXGISwapChain method slot $slot")
+    }
+}

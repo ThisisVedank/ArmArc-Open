@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "games": [
+    {
+      "store": "steam",
+      "id": "550",
+      "title": "Left 4 Dead 2",
+      "status": "works",
+      "revision": 1,
+      "notes": "32-bit DirectX 9. Runs natively (no Steam client) with WineD3D.",
+      "testedWith": "MacNative 0.1.0, Wine Staging 11.18, M2 Pro, macOS 27",
+      "config": {
+        "graphics": "wined3d"
+      }
+    },
+    {
+      "store": "steam",
+      "id": "288470",
+      "title": "Fable Anniversary",
+      "status": "works",
+      "revision": 2,
+      "notes": "Works with the CrossOver Wine 24.0.7 engine (downloaded automatically). On Wine 11 it hangs before the window opens: the executable is mixed-mode .NET, which CrossOver's Wine handles.",
+      "testedWith": "MacNative 0.1.0, CrossOver Wine 24.0.7, M2 Pro, macOS 27",
+      "config": {
+        "engine": "ws-winecx24.0.7",
+        "graphics": "dxvk"
+      }
+    },
+    {
+      "store": "gog",
+      "id": "1207658924",
+      "title": "The Witcher: Enhanced Edition",
+      "status": "unknown",
+      "revision": 1,
+      "notes": "The GOG installer crashes under Wine 11; MacNative retries automatically with the compatibility engine, which installs it. Gameplay not reported yet.",
+      "testedWith": "MacNative 0.1.0, M2 Pro, macOS 27",
+      "config": {
+        "graphics": "wined3d"
+      }
+    },
+    {
+      "store": "gog",
+      "id": "1458058109",
+      "title": "The Elder Scrolls IV: Oblivion - Game of the Year Edition Deluxe",
+      "status": "works",
+      "revision": 1,
+      "notes": "Runs with DXVK. The installer can't run silently because it has a license page: MacNative retries with the compatibility engine and shows the installer window, so accept the license and click through. Tested installed on and running from an external exFAT drive.",
+      "testedWith": "MacNative 0.1.3, Wine Staging 11.21, Apple M6 Mac mini, macOS 27.2",
+      "config": {
+        "graphics": "dxvk"
+      }
+    },
+    {
+      "store": "gog",
+      "id": "2038522517",
+      "title": "The Elder Scrolls IV: Oblivion Game of the Year Edition",
+      "status": "works",
+      "revision": 1,
+      "notes": "Runs with DXVK. Result carried over from the Game of the Year Edition Deluxe; this edition hasn't been installed separately. If the installer has a license page, MacNative retries with the compatibility engine and shows the installer window, so accept the license and click through.",
+      "testedWith": "Deluxe edition: MacNative 0.1.3, Wine Staging 11.21, Apple M6 Mac mini, macOS 27.2",
+      "config": {
+        "graphics": "dxvk"
+      }
+    }
+  ]
+}

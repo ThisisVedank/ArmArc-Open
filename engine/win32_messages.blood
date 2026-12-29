@@ -1,0 +1,223 @@
+namespace engine
+
+@derive(Copy)
+priv struct WinMessage {
+    hwnd: u64
+    msg: u64
+    wparam: u64
+    lparam: u64
+    time: u64
+    x: i64
+    y: i64
+}
+
+@derive(Copy)
+priv struct WinFilter {
+    ptr: u64 = 0
+    hwnd: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+}
+
+priv fn win_signed_short(value: u64) -> i64 {
+    let part = (value & 65535).to_i64()
+    if part >= 32768 { part - 65536 } else { part }
+}
+
+priv fn win_point(mut bytes: [u8], at: u64, x: i64, y: i64) {
+    // The sum or difference of any two Win32 LONGs fits in 33 bits.
+    win_put32(mut bytes, at, (x + 4294967296).to_u64())
+    win_put32(mut bytes, at + 4, (y + 4294967296).to_u64())
+}
+
+priv fn win_message(win: WinState, hwnd: u64, msg: u64, wparam: u64, lparam: u64) -> WinMessage {
+    WinMessage {
+        hwnd, msg, wparam, lparam, time: win.millis & WIN_MASK,
+        x: win.user.cursor_x, y: win.user.cursor_y
+    }
+}
+
+priv fn win_enqueue(mut win: WinState, hwnd: u64, msg: u64, wparam: u64, lparam: u64) -> bool {
+    if msg == 0x12 {
+        win.user.quit_pending = true
+        win.user.quit_code = wparam & WIN_MASK
+        return true
+    }
+    if msg > 65535 || (hwnd != 0 && (!win.open || hwnd != WIN_HWND)) { return false }
+    let item = win_message(win, hwnd, msg, wparam, lparam)
+    let n = win.user.queue.len()
+    if msg == 0x200 && n != 0 {
+        let prior = win.user.queue[n - 1]
+        if prior.msg == msg && prior.hwnd == hwnd && prior.wparam == wparam {
+            win.user.queue[n - 1] = item
+            return true
+        }
+    }
+    if n >= 1024 { return false }
+    win.user.queue.push(item)
+    true
+}
+
+// The host posts client coordinates in the signed low and high words of
+// lParam. GetCursorPos and the point field of MSG use screen coordinates.
+pub fn win_post(mut win: WinState, msg: u64, wparam: u64, lparam: u64) -> bool {
+    if msg != 0x12 && !win.open { return false }
+    if msg >= 0x200 && msg <= 0x209 {
+        win.user.cursor_x = win.user.x + win_signed_short(lparam)
+        win.user.cursor_y = win.user.y + win_signed_short(lparam >> 16u64)
+    }
+    win_enqueue(mut win, WIN_HWND, msg, wparam, lparam)
+}
+
+priv fn win_matches(filter: WinFilter, hwnd: u64, msg: u64) -> bool {
+    if filter.hwnd == std.u64.MAX {
+        if hwnd != 0 { return false }
+    } else if filter.hwnd != 0 && filter.hwnd != hwnd { return false }
+    (filter.first == 0 && filter.last == 0) || (msg >= filter.first && msg <= filter.last)
+}
+
+// WM_QUIT ignores the message range. A dirty window produces a low-priority
+// WM_PAINT until BeginPaint or the default window procedure validates it.
+priv fn win_next_message(mut win: WinState, filter: WinFilter, remove: bool) -> Option<WinMessage> {
+    for i in 0..win.user.queue.len() {
+        let item = win.user.queue[i]
+        if !win_matches(filter, item.hwnd, item.msg) { continue }
+        if remove { let _ = win.user.queue.try_remove(i) }
+        return .Some(item)
+    }
+    if win.user.quit_pending {
+        if remove { win.user.quit_pending = false }
+        return .Some(win_message(win, 0, 0x12, win.user.quit_code, 0))
+    }
+    if win.open && win_rect_valid(win.paint.dirty) && win_matches(filter, WIN_HWND, 15) {
+        return .Some(win_message(win, WIN_HWND, 15, 0, 0))
+    }
+    .None
+}
+
+priv fn win_read_message(mut win: WinState, filter: WinFilter, blocking: bool, remove: bool, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let .Some(at) = win_span(regs[XBASE], memory.len(), perms, filter.ptr, 48, 2) else { return .Err("Invalid writable MSG") }
+    if filter.hwnd != 0 && filter.hwnd != std.u64.MAX && (!win.open || filter.hwnd != WIN_HWND) {
+        regs[0] = if blocking { WIN_MASK } else { 0 }
+        win.last_error = 1400
+        return .Ok(0)
+    }
+    let .Some(item) = win_next_message(mut win, filter, remove) else {
+        if blocking {
+            win.user.waiting = filter
+            return .Ok(9)
+        }
+        regs[0] = 0
+        return .Ok(0)
+    }
+    win.user.waiting = WinFilter {}
+    win_put64(mut memory, at, item.hwnd)
+    win_put64(mut memory, at + 8, item.msg)
+    win_put64(mut memory, at + 16, item.wparam)
+    win_put64(mut memory, at + 24, item.lparam)
+    win_put32(mut memory, at + 32, item.time)
+    win_point(mut memory, at + 36, item.x, item.y)
+    win_put32(mut memory, at + 44, 0)
+    regs[0] = if blocking && item.msg == 0x12 { 0 } else { 1 }
+    .Ok(0)
+}
+
+pub fn win_message_resume(mut win: WinState, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let filter = win.user.waiting
+    if regs.len() < XSTATE || filter.ptr == 0 { return .Err("No pending GetMessage request") }
+    win_read_message(mut win, filter, true, true, mut regs, mut memory, perms)
+}
+
+priv fn win_ready(win: WinState, mask: u64) -> bool {
+    if win.user.quit_pending && (mask & 0x108) != 0 { return true }
+    if win_rect_valid(win.paint.dirty) && (mask & 0x20) != 0 { return true }
+    for item in win.user.queue {
+        let group: u64 = match item.msg {
+            0x100 | 0x101 | 0x104 | 0x105 => 1,
+            0x200 => 2,
+            0x201 | 0x202 | 0x203 | 0x204 | 0x205 | 0x206 | 0x207 | 0x208 | 0x209 | 0x20a => 4,
+            15 => 0x20,
+            _ => 0x108,
+        }
+        if (mask & group) != 0 { return true }
+    }
+    false
+}
+
+priv fn win_translate(mut win: WinState, hwnd: u64, msg: u64, key: u64, detail: u64) -> u64 {
+    if msg == 0x101 || msg == 0x105 { return 1 }
+    if msg != 0x100 && msg != 0x104 { return 0 }
+    let shifted = win.keys.len() > 16 && win.keys[16] != 0
+    let code = if key >= 65 && key <= 90 {
+        if shifted { key } else { key + 32 }
+    } else if (key >= 48 && key <= 57) || key == 32 || key == 13 || key == 8 || key == 9 || key == 27 {
+        key
+    } else { 0 }
+    if code != 0 { let _ = win_enqueue(mut win, hwnd, msg + 2, code, detail) }
+    1
+}
+
+priv fn win_dispatch(mut win: WinState, mut regs: [u64], hwnd: u64, msg: u64, wp: u64, lp: u64, default_proc: bool) -> Result<u64,str> {
+    regs[0] = 0
+    if hwnd == 0 || msg == 0x12 { return .Ok(0) }
+    if hwnd != WIN_HWND || !win.open { return win_user_fail(mut win, mut regs, 1400) }
+    if !default_proc && win.user.pc != 0 { return win_callback(mut win, .Dispatch, msg, wp, lp, 0) }
+    match msg {
+        0x81 => { regs[0] = 1 },
+        0x10 => return win_destroy(mut win, mut regs, hwnd, 0),
+        15 => {
+            win.paint.dirty = WinRect {}
+            win.paint.erase = false
+        },
+        _ => {}
+    }
+    .Ok(0)
+}
+
+priv fn win_messages(mut win: WinState, name: str, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let hwnd = regs[1]
+    let msg = regs[2] & WIN_MASK
+    let wp = regs[8]
+    let lp = regs[9]
+    match name {
+        "PostQuitMessage" => { let _ = win_enqueue(mut win, 0, 0x12, hwnd, 0) },
+        "PostMessageA" | "PostMessageW" => {
+            if hwnd != 0 && (!win.open || hwnd != WIN_HWND) { return win_user_fail(mut win, mut regs, 1400) }
+            if !win_enqueue(mut win, hwnd, msg, wp, lp) { return win_user_fail(mut win, mut regs, 1816) }
+            regs[0] = 1
+        },
+        "PeekMessageA" | "PeekMessageW" | "GetMessageA" | "GetMessageW" => {
+            let filter = WinFilter { ptr: regs[1], hwnd: regs[2], first: wp & WIN_MASK, last: lp & WIN_MASK }
+            let blocking = name.starts_with("Get")
+            let remove = blocking || (win_arg(regs, memory, 4) & 1) != 0
+            return win_read_message(mut win, filter, blocking, remove, mut regs, mut memory, perms)
+        },
+        "TranslateMessage" | "DispatchMessageA" | "DispatchMessageW" => {
+            let .Some(at) = win_span(regs[XBASE], memory.len(), perms, regs[1], 48, 1) else { return .Err("Invalid $name MSG") }
+            let target = std.bytes.load_u64_le(memory, at)
+            let code = std.bytes.load_u32_le(memory, at + 8).to_u64()
+            let key = std.bytes.load_u64_le(memory, at + 16)
+            let detail = std.bytes.load_u64_le(memory, at + 24)
+            if name == "TranslateMessage" {
+                regs[0] = win_translate(mut win, target, code, key, detail)
+            } else { return win_dispatch(mut win, mut regs, target, code, key, detail, false) }
+        },
+        "DefWindowProcA" | "DefWindowProcW" | "SendMessageA" | "SendMessageW" => {
+            return win_dispatch(mut win, mut regs, hwnd, msg, wp, lp, name.starts_with("Def"))
+        },
+        "MsgWaitForMultipleObjects" => {
+            if (regs[1] & WIN_MASK) != 0 { return .Err("$name supports message-only waits") }
+            if win_ready(win, win_arg(regs, memory, 4) & WIN_MASK) {
+                regs[0] = 0
+                return .Ok(0)
+            }
+            let timeout = regs[9] & WIN_MASK
+            if timeout > 10000 { return .Err("$name exceeds the 10 second per-call limit") }
+            regs[0] = 0x102
+            win.sleep_ms = timeout
+            if timeout > 0 { return .Ok(3) }
+        },
+        _ => return .Err("Unsupported USER32 service $name")
+    }
+    .Ok(0)
+}

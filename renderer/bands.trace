@@ -1,0 +1,8 @@
+# Full height and width, plus a small draw on the lower-right edge.
+ClearRenderTargetView 0 0 0
+UpdateSubresource 0 12 64 20 128 192 32
+Draw 6 0
+UpdateSubresource 24 0 40 32 24 128 255
+Draw 6 0
+UpdateSubresource 63 31 64 32 255 255 255
+Draw 6 0

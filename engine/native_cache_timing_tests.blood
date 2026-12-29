@@ -1,0 +1,66 @@
+namespace engine
+
+@target(os: "macos")
+@timeout(ms: 120000)
+test "native cache timing for cold, warm and changed inputs" {
+    provide { std.sys.Host } {
+        let report = (std.sys.Env.var("ARMARC_NATIVE_BENCH") ?? "") == "1"
+        let tmp = std.r#test.TempDir.with_prefix("armarc-nc-bench")?
+        let base = tmp.path()
+        defer std.r#test.TempDir.close(move tmp)?
+        let input: Vec<u8> = Vec.filled(1024, 0)
+        input[0] = 77
+        input[1] = 90
+        let other = input.clone()
+        other[1023] = 1
+        let cold: Vec<u64> = []
+        let warm: Vec<u64> = []
+        let updated: Vec<u64> = []
+        let pairs: u64 = if report { 9 } else { 1 }
+        if report {
+            let .Ok(seed) = native_cache(input, NC_STUB, "$base/seed")? else {
+                assert false
+                return
+            }
+            assert !seed.hit
+            std.sys.Stdio.write_out("trial,cold_us,warm_us,modified_us\n")?
+        }
+        for i in 0..pairs {
+            let root = "$base/game $i"
+            let start = std.perf.now_ns()
+            let first = native_cache(input, NC_STUB, root)?
+            let ca = std.perf.now_ns()
+            let second = native_cache(input, NC_STUB, root)?
+            let cb = std.perf.now_ns()
+            let third = native_cache(other, NC_STUB, root)?
+            let cc = std.perf.now_ns()
+            let .Ok(a) = first else {
+                assert false
+                return
+            }
+            let .Ok(b) = second else {
+                assert false
+                return
+            }
+            let .Ok(c) = third else {
+                assert false
+                return
+            }
+            assert !a.hit && b.hit && !c.hit
+            assert a.path == b.path && a.key == b.key && a.key != c.key && a.path != c.path
+            if report {
+                cold.push((ca - start) / 1000)
+                warm.push((cb - ca) / 1000)
+                updated.push((cc - cb) / 1000)
+                std.sys.Stdio.write_out("${i + 1},${cold[i]},${warm[i]},${updated[i]}\n")?
+            }
+        }
+        if report {
+            cold.sort()
+            warm.sort()
+            updated.sort()
+            let mid = pairs / 2
+            std.sys.Stdio.write_out("median,${cold[mid]},${warm[mid]},${updated[mid]}\n")?
+        }
+    }
+}

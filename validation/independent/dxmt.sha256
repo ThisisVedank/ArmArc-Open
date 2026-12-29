@@ -1,0 +1,4 @@
+f7a88e0c970063bc5919966e6831ae24a000242c0e4591a2770a07c69ae72dbe  lib/wine/x86_64-windows/d3d11.dll
+92ed6ac27f7c8de575aae0f947df63c7b006b8530ea6cec325f31711af5c21a2  lib/wine/x86_64-windows/dxgi.dll
+41b5e68aaed2b8625e096faefa6e10aa8a9461b31747232be9cfe968442dbb77  lib/wine/x86_64-windows/winemetal.dll
+e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0  lib/wine/x86_64-unix/winemetal.so

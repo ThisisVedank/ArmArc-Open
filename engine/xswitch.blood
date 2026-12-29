@@ -1,0 +1,223 @@
+namespace engine
+
+priv const XSWITCH_TABLE_LIMIT: u64 = 1024
+priv const XSWITCH_SITE_LIMIT: u64 = 64
+priv const XSWITCH_ENTRY_LIMIT: u64 = 4096
+priv const XSWITCH_ROUNDS: u64 = 8
+
+/// Test a nonempty guest span against the validated PE headers kept by xload.
+/// Page permissions alone include headers, padding and virtual zero-fill.
+pub fn xfile_span(m: XModule, pc: u64, length: u64) -> bool {
+    if length == 0 || pc < m.base || m.bytes.len() < 64 { return false }
+    if m.bytes.len() > std.u64.MAX - m.base || xpe16(m.bytes, 0) != 0x5a4d { return false }
+    let at = pc - m.base
+    if at >= m.bytes.len() || length > m.bytes.len() - at { return false }
+    let nt = xpe32(m.bytes, 60)
+    if nt + 24 > m.bytes.len() || xpe32(m.bytes, nt) != 0x4550 { return false }
+    let count = xpe16(m.bytes, nt + 6)
+    let table = nt + 24 + xpe16(m.bytes, nt + 20)
+    if count > 96 || table + count * 40 > m.bytes.len() { return false }
+    for i in 0..count {
+        let pos = table + i * 40
+        let rva = xpe32(m.bytes, pos + 12)
+        if at < rva { continue }
+        let size = xpe32(m.bytes, pos + 8)
+        let raw = xpe32(m.bytes, pos + 16)
+        let bound = if size == 0 { raw } else { std.num.min(size, raw) }
+        if at + length <= rva + bound { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct XSwitch {
+    guard: u64
+    setup: u64
+    jump: u64
+    end: u64
+    table: u64
+    limit: u64
+    inclusive: bool
+}
+
+// Count known edges into each instruction. A second path into the dispatch
+// block could bypass the unsigned guard. There are no inferred JMP edges.
+priv fn xs_incoming(g: XGraph) -> Vec<u64> {
+    let edges: Vec<u64> = Vec.filled(g.ops.len(), 0)
+    for op in g.ops {
+        if op.dst.tag == 2 && (op.kind == "jmp" || op.kind == "jcc" ||
+                op.kind == "loop" || op.kind == "call") {
+            if g.pcmap.lookup(op.dst.value) is .Some(i) { edges[i] += 1 }
+        }
+        if op.kind == "jmp" || op.kind == "ret" || op.kind == "int3" { continue }
+        if g.pcmap.lookup(op.pc + op.size) is .Some(i) { edges[i] += 1 }
+    }
+    edges
+}
+
+priv fn xs_reg(a: XArg, r: u64, width: u64) -> bool {
+    a.tag == 1 && a.reg == r && r < 16 && a.width == width
+}
+
+priv fn xs_preceded(g: XGraph, i: u64) -> bool {
+    i > 0 && !g.blocks.contains(g.ops[i].pc) && g.ops[i - 1].pc + g.ops[i - 1].size == g.ops[i].pc
+}
+
+// A comparison of the low half cannot constrain the full SIB index unless
+// the writer also cleared the high bits on every path to the dispatch.
+priv fn xs_cleared(g: XGraph, cmp: u64, reg: u64) -> bool {
+    if !xs_preceded(g, cmp) { return false }
+    let op = g.ops[cmp - 1]
+    xs_reg(op.dst, reg, 4) && (op.kind == "lea" || op.kind == "mov" ||
+        op.kind == "movzx" || op.kind == "movsx")
+}
+
+priv fn xs_match(g: XGraph, i: u64, incoming: [u64], entry: u64) -> Option<XSwitch> {
+    let br = g.ops[i]
+    if br.kind != "jcc" || !xs_preceded(g, i) { return .None }
+    let taken = br.cc == 2 || br.cc == 6
+    if !taken && br.cc != 3 && br.cc != 7 { return .None }
+    let cmp = g.ops[i - 1]
+    if cmp.kind != "cmp" || cmp.dst.tag != 1 || cmp.src.tag != 2 ||
+            (cmp.dst.width != 4 && cmp.dst.width != 8) || cmp.dst.width != cmp.src.width {
+        return .None
+    }
+    // JB/JBE take the in-range edge. JAE/JA fall through to it.
+    let setup = if taken { br.dst.value } else { br.pc + br.size }
+    let .Some(at) = g.pcmap.lookup(setup) else { return .None }
+    if incoming[at] != 1 || setup == entry { return .None }
+    let index = cmp.dst.reg
+    let guard = cmp.pc
+    let start = at
+    let first = g.ops[start]
+    if first.kind == "mov" && xs_reg(first.src, index, 4) && first.dst.tag == 1 && first.dst.width == 4 {
+        index = first.dst.reg
+        start += 1
+    } else if cmp.dst.width == 4 {
+        if !xs_cleared(g, i - 1, index) { return .None }
+        guard = g.ops[i - 2].pc
+    }
+    if start + 4 > g.ops.len() { return .None }
+    for j in (at + 1)..(start + 4) {
+        if !xs_preceded(g, j) { return .None }
+    }
+    let addr = g.ops[start]
+    let load = g.ops[start + 1]
+    let sum = g.ops[start + 2]
+    let jump = g.ops[start + 3]
+    let base = addr.dst.reg
+    let dst = load.dst.reg
+    if addr.kind != "lea" || !xs_reg(addr.dst, base, 8) || addr.src.tag != 3 ||
+            addr.src.reg != 17 || addr.src.index != 16 || base == index || base == dst {
+        return .None
+    }
+    if load.kind != "movsx" || !xs_reg(load.dst, dst, 8) || load.src.tag != 3 ||
+            load.src.width != 4 || load.src.reg != base || load.src.index != index ||
+            load.src.scale != 4 || load.src.value != 0 { return .None }
+    if sum.kind != "add" || !xs_reg(sum.dst, dst, 8) || !xs_reg(sum.src, base, 8) ||
+            jump.kind != "jmp" || !xs_reg(jump.dst, dst, 8) { return .None }
+    .Some(XSwitch {
+        guard, setup, jump: jump.pc, end: jump.pc + jump.size,
+        table: (addr.pc + addr.size).wrapping_add(addr.src.value),
+        limit: cmp.src.value, inclusive: br.cc == 6 || br.cc == 7
+    })
+}
+
+priv fn xs_readonly(m: XModule, table: u64, size: u64) -> bool {
+    if table % 4 != 0 || !xfile_span(m, table, size) { return false }
+    let first = (table - m.base) / 4096
+    let last = (table - m.base + size - 1) / 4096
+    if last >= m.permissions.len() { return false }
+    for page in first..(last + 1) {
+        if m.permissions[page] != 1 { return false }
+    }
+    // Loader-owned IAT slots can change even on a guest read-only page.
+    for f in m.imports {
+        if f.slot < table + size && (f.slot >= table || table - f.slot < 8) { return false }
+    }
+    true
+}
+
+priv fn xs_target(m: XModule, table: u64, i: u64) -> Option<u64> {
+    let raw = xpe32(m.bytes, table - m.base + i * 4)
+    let offset = if raw >= 0x80000000 { 0xffffffff00000000 + raw } else { raw }
+    let target = table.wrapping_add(offset)
+    if !xfile_span(m, target, 1) { return .None }
+    let page = (target - m.base) / 4096
+    if page >= m.permissions.len() || (m.permissions[page] & 6) != 4 { return .None }
+    .Some(target)
+}
+
+/// Discover guarded LLVM relative-offset switch tables, retaining the
+/// original loads, arithmetic and indirect JMP for normal guest dispatch.
+pub fn xswitch_graph(m: XModule, terminal: Set<u64>, move initial: XGraph) -> Result<XGraph, str> {
+    let g = move initial
+    let indirect = for op in g.ops {
+        if op.kind == "jmp" && op.dst.tag == 1 { break true }
+    } else { false }
+    if !indirect { return .Ok(move g) }
+    let roots: Vec<u64> = []
+    for op in g.ops {
+        if g.blocks.contains(op.pc) { roots.push(op.pc) }
+    }
+    let sites: Set<u64> = Set.new()
+    let cases: Set<u64> = Set.new()
+    let budget = XSWITCH_ENTRY_LIMIT
+    let rounds: u64 = 0
+    loop {
+        let incoming = xs_incoming(g)
+        let starts: Vec<u64> = []
+        let changed = false
+        for i in 0..g.ops.len() {
+            let .Some(site) = xs_match(g, i, incoming, m.entry) else { continue }
+            starts.push(site.setup)
+            if !sites.insert(site.jump) { continue }
+            if sites.len() > XSWITCH_SITE_LIMIT { return .Err("Too many switch tables") }
+            let br = g.ops[i]
+            if !xfile_span(m, site.guard, br.pc + br.size - site.guard) ||
+                    !xfile_span(m, site.setup, site.end - site.setup) {
+                return .Err("Switch dispatch outside file-backed code at ${xlift_address(site.jump)}")
+            }
+            if site.limit > XSWITCH_TABLE_LIMIT { return .Err("Excessive switch bound") }
+            let count = if site.inclusive { site.limit + 1 } else { site.limit }
+            if count == 0 || count > XSWITCH_TABLE_LIMIT || count > budget {
+                return .Err("Invalid or excessive switch entry count")
+            }
+            budget -= count
+            if !xs_readonly(m, site.table, count * 4) {
+                return .Err("Invalid or mutable switch table at ${xlift_address(site.table)}")
+            }
+            for k in 0..count {
+                let .Some(pc) = xs_target(m, site.table, k) else {
+                    return .Err("Invalid switch target $k at ${xlift_address(site.table)}")
+                }
+                if !cases.insert(pc) { continue }
+                if g.pcmap.lookup(pc) is .Some(index) && !xfile_span(m, pc, g.ops[index].size) {
+                    return .Err("Switch target outside file-backed code at ${xlift_address(pc)}")
+                }
+                if g.blocks.contains(pc) { continue }
+                roots.push(pc)
+                changed = true
+            }
+        }
+        // Recheck earlier guards after each expansion. A new case or edge
+        // must not split a sequence or enter a setup without its range test.
+        if starts.len() != sites.len() { return .Err("Ambiguous switch guard after lifting cases") }
+        for pc in starts {
+            if cases.contains(pc) { return .Err("Switch target bypasses range check") }
+        }
+        if !changed { return .Ok(move g) }
+        if rounds >= XSWITCH_ROUNDS { return .Err("Too many nested switches") }
+        rounds += 1
+        let next = match move xlift_bound(m.bytes, m.permissions, m.base, roots, terminal) {
+            .Ok(graph) => move graph,
+            .Err(reason) => return .Err("Switch lift failed: $reason")
+        }
+        for op in next.ops {
+            if !g.pcmap.contains(op.pc) && !xfile_span(m, op.pc, op.size) {
+                return .Err("Switch code outside file-backed section at ${xlift_address(op.pc)}")
+            }
+        }
+        g = move next
+    }
+}

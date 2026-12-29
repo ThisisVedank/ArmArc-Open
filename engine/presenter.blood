@@ -1,0 +1,180 @@
+namespace engine
+
+// Vectors allow mutation of an optional owned resource without a clone.
+// The presenter supports one window and one D3D device for a guest.
+priv struct Presenter {
+    windows: Vec<ArcWindow> = []
+    pointer: ArcPointer = ArcPointer {}
+    posted: Vec<u8> = []
+    terminals: Vec<ConsoleUI> = []
+    devices: Vec<Gpu9> = []
+    shaders: Vec<D11Gpu> = []
+    pixels: Vec<u8> = []
+    frames: u64 = 0
+    first_ns: u64 = 0
+    display_ns: u64 = 0
+    draw_ns: u64 = 0
+    queued: bool = false
+    trace_present: bool = false
+    presentation: PresentQueue = PresentQueue {}
+    dxmt: str = ""
+    dxmt_device: DxmtSession = DxmtSession {}
+    spatial: bool = false
+    width: u64 = 0
+    height: u64 = 0
+}
+
+priv fn presenter_close(mut view: Presenter) needs { WindowKit, GpuKit, Dxmt, std.sys.Stdio } {
+    // Also reached on an I/O failure before the normal checked drain.
+    let _ = dxmt_close(mut view.dxmt_device)
+    present_close(mut view.presentation)
+    if (try view.terminals.pop()) is .Ok(ui) { console_close(move ui) }
+    if (try view.windows.pop()) is .Ok(window) { window_close(move window) }
+    if (try view.shaders.pop()) is .Ok(gpu) { d11gpu_close(move gpu) }
+    if (try view.devices.pop()) is .Ok(gpu) { gpu9_close(move gpu) }
+}
+
+priv fn presenter_drain(mut view: Presenter) -> bool needs { WindowKit, GpuKit, Dxmt, std.sys.Stdio } {
+    if !dxmt_close(mut view.dxmt_device) { return false }
+    if !view.windows.is_empty() && !present_drain(view.windows[0], mut view.presentation) { return false }
+    if !view.shaders.is_empty() && !gpu9_drain(mut view.shaders[0].surface) { return false }
+    if !view.devices.is_empty() && !gpu9_drain(mut view.devices[0]) { return false }
+    true
+}
+
+priv fn presenter_ready(mut view: Presenter, win: WinState, w: u64, h: u64, visible: bool, vsync: bool) -> Result<bool,str> needs { WindowKit, GpuKit, Dxmt, std.sys.Stdio } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 16777216 { return .Err("Invalid frame dimensions") }
+    if view.width != w || view.height != h {
+        if !presenter_drain(mut view) { return .Err("GPU error resizing window") }
+        presenter_close(mut view)
+        view.width = w
+        view.height = h
+    }
+    if visible && view.windows.is_empty() {
+        let title = if win.title.is_empty() { "ArmArc" } else { "ArmArc | ${win.title}" }
+        let .Some(window) = window_open(title, w, h, true, vsync) else { return .Err("AppKit window creation failed") }
+        view.windows.push(move window)
+        if view.spatial { presenter_scale(mut view, true) }
+    }
+    .Ok(true)
+}
+
+priv fn presenter_frame(mut view: Presenter, g: Guest, event: u64, visible: bool, vsync: bool, readback: bool, present: bool) -> Result<bool, str> needs { WindowKit, GpuKit, Dxmt, std.sys.Stdio } {
+    let d3d = event == HOST_PRESENT || event == HOST_READBACK
+    let d11 = event == HOST_D11_PRESENT || event == HOST_D11_COPY
+    let w = if d11 { g.d11.width } else if d3d { g.d3d.width } else { g.win.width }
+    let h = if d11 { g.d11.height } else if d3d { g.d3d.height } else { g.win.height }
+    let ready = presenter_ready(mut view, g.win, w, h, visible && present, vsync)
+    if ready is .Err(reason) { return .Err(reason.clone()) }
+    let start = std.perf.now_ns()
+    if d11 && !view.dxmt.is_empty() {
+        view.pixels.resize_u8(w * h * 4, 0)
+        let rendered = dxmt_draw(mut view.dxmt_device, view.dxmt, g.d11, mut view.pixels)
+        if rendered is .Err(reason) { return .Err(reason.clone()) }
+        if view.trace_present {
+            std.sys.Stdio.eprintln("ArmArc DXMT readback width=$w height=$h draws=${g.d11.batches.len()} released=ok")
+        }
+    } else if d11 {
+        if view.shaders.is_empty() {
+            let made = d11gpu_create(w, h)
+            if made is .Err(reason) { return .Err(reason.clone()) }
+            let .Ok(gpu) = move made else { return .Err("Cannot create D3D11 Metal device") }
+            view.shaders.push(move gpu)
+        }
+        let ok = if readback {
+            view.pixels.resize_u8(w * h * 4, 0)
+            d11gpu_draw(mut view.shaders[0], g.d11, mut view.pixels)
+        } else { d11gpu_submit(mut view.shaders[0], g.d11) }
+        if !ok { return .Err("Metal D3D11 failed: ${view.shaders[0].surface.last_error}") }
+    } else if d3d {
+        if view.devices.is_empty() {
+            let made = gpu9_create(w, h)
+            if made is .Err(reason) { return .Err(reason.clone()) }
+            let .Ok(gpu) = move made else { return .Err("Cannot create Metal device") }
+            view.devices.push(move gpu)
+        }
+        let ok = if readback {
+            view.pixels.resize_u8(w * h * 4, 0)
+            gpu9_draw_batches(mut view.devices[0], g.d3d.clear, g.d3d.vertices, g.d3d.batches, g.d3d.textures, mut view.pixels)
+        } else {
+            gpu9_submit_batches(mut view.devices[0], g.d3d.clear, g.d3d.vertices, g.d3d.batches, g.d3d.textures)
+        }
+        if !ok { return .Err("Metal failed: ${view.devices[0].last_error}") }
+    }
+    let before = std.perf.now_ns()
+    view.draw_ns += before - start
+    if !present { return .Ok(true) }
+    if visible {
+        let prefetch = present_prefetch_enabled(view.queued, g.d3d.immediate, vsync)
+        let tracked = d3d && (prefetch || view.trace_present)
+        if !tracked && view.presentation.active && !present_drain(view.windows[0], mut view.presentation) {
+            return .Err("Metal presentation failed switching renderers")
+        }
+        let ok = if d11 && !view.dxmt.is_empty() { window_present(view.windows[0], view.pixels) }
+            else if d11 { window_present_gpu(view.windows[0], view.shaders[0].surface) }
+            else if tracked {
+                let shown = try present_d9(view.windows[0], view.devices[0], prefetch, mut view.presentation)
+                if shown is .Err(fault) { return .Err("D3D9 presentation failed: ${fault.step}") }
+                true
+            }
+            else if d3d { window_present_gpu(view.windows[0], view.devices[0]) }
+            else { window_present(view.windows[0], g.win.pixels) }
+        if !ok { return .Err("Cannot present the guest framebuffer") }
+    }
+    let after = std.perf.now_ns()
+    view.display_ns += after - before
+    view.frames += 1
+    if view.frames == 1 { view.first_ns = after }
+    .Ok(true)
+}
+
+priv fn presenter_scale(mut view: Presenter, scale: bool) needs { WindowKit, std.sys.Stdio } {
+    if view.presentation.active && !present_drain(view.windows[0], mut view.presentation) {
+        std.sys.Stdio.eprintln("Metal presentation failed before scaling change")
+        return
+    }
+    match window_set_spatial(mut view.windows[0], scale) {
+        .Ok(active) => view.spatial = active,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("ArmArc could not switch the display filter: $reason")
+            view.spatial = view.windows[0].spatial
+        }
+    }
+}
+
+priv fn presenter_input(mut view: Presenter, mut win: WinState) -> bool needs { WindowKit, std.sys.Stdio } {
+    if view.windows.is_empty() { return true }
+    let scale = view.spatial
+    if !window_pump_input(view.windows[0], mut win.keys, mut scale, mut view.pointer) { return false }
+    for item in view.pointer.events {
+        let _ = win_post(mut win, item.message, item.buttons, pointer_word(item.x, item.y))
+    }
+    post_keys(mut view, mut win)
+    if scale != view.spatial { presenter_scale(mut view, scale) }
+    true
+}
+
+priv fn presenter_terminal(mut view: Presenter) -> bool needs { WindowKit, ConsoleKit } {
+    if view.terminals.is_empty() {
+        let .Some(ui) = console_open() else { return false }
+        view.terminals.push(move ui)
+    }
+    true
+}
+
+priv fn guest_reads_console(g: Guest) -> bool {
+    for f in g.image.imports {
+        if f.dll == "kernel32.dll" && (f.name == "ReadFile" || f.name == "ReadConsoleInputW") { return true }
+    }
+    false
+}
+
+priv fn presenter_console_input(mut view: Presenter, mut g: Guest) -> Result<bool,str> needs { WindowKit, ConsoleKit } {
+    if !presenter_terminal(mut view) { return .Err("AppKit could not open a console") }
+    loop {
+        let .Some(text) = console_read(mut view.terminals[0], g.win.console_kind) else { return .Ok(false) }
+        let input = win_console_resume(mut g.win, mut g.regs, mut g.image.bytes, g.image.permissions, text, false)
+        if input is .Err(reason) { return .Err(reason.clone()) }
+        if g.win.console_kind == 0 { return .Ok(true) }
+    }
+}

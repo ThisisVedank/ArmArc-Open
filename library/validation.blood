@@ -1,0 +1,237 @@
+namespace library
+
+// Exercise the installed AppKit classes, event dispatch and child pipes without
+// presenting a window, touching the user's catalogue, or executing a game.
+priv fn clicked(screen: Screen, target: Action) -> bool needs { Kit } {
+    for entry in screen.buttons {
+        if entry.action == target {
+            Kit.click(entry.obj, .None)
+            return pressed(screen) == target && pressed(screen) == .None
+        }
+    }
+    false
+}
+
+priv fn hit_action(screen: Screen, target: Action, x: f64, top: f64) -> bool needs { Kit } {
+    let .Some(view) = Kit.hit(screen.root, point(x, WINDOW_H - top)) else { return false }
+    for entry in screen.buttons {
+        if entry.action == target { return entry.obj.raw == view.raw }
+    }
+    false
+}
+
+priv fn test_switch(mut model: Library) -> bool {
+    provide { std.sys.MemFs } {
+        let temp = Store { path: "ArmArc/library.json" }
+        if toggle_spatial(mut temp, mut model).is_some() { return false }
+        let restored = restore(mut temp, model.root)
+        restored.games[model.index].spatial && model.games[model.index].spatial
+    }
+}
+
+priv fn test_settings_panel() -> bool needs { Kit } {
+    let picker = asset_panel()
+    if !Kit.allows_dirs(picker) || Kit.allows_files(picker) { return false }
+    let panel = settings_dialog("Prism Run", GameOptions {})
+    defer Kit.release(panel.box)
+    Kit.layout_alert(panel.box)
+    if Kit.bounds(panel.root).width < 545.0 { return false }
+    if Kit.count(Kit.buttons(panel.box)) != 3 { return false }
+    if Kit.selected_choice(panel.controller) != 0 || Kit.state(panel.mute) != 0 { return false }
+    Kit.select_choice(panel.controller, 2)
+    Kit.click(panel.mute, .None)
+    let draft = read_draft(panel, "/example/Game data")
+    if draft.controller != "keyboard" || !draft.muted || draft.assets != "/example/Game data" { return false }
+    let selected = settings_dialog("Prism Run", draft)
+    defer Kit.release(selected.box)
+    Kit.layout_alert(selected.box)
+    if Kit.count(Kit.buttons(selected.box)) != 4 || Kit.selected_choice(selected.controller) != 2 { return false }
+    Kit.select_choice(selected.controller, 1)
+    let cleared = read_draft(selected, "")
+    cleared.controller == "1" && cleared.muted && cleared.assets.is_empty()
+}
+
+// Navigate from a Wine-only import without touching the guest. Test actual
+// cancellation against a sleeping system utility instead of starting a game.
+priv fn validate_benchmark(session: Session, mut store: Store, mut model: Library, mut screen: Screen) -> bool
+    needs { Kit, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    let previous = model.index
+    if !hit_action(screen, .Benchmark, 116.0, 594.0) || !clicked(screen, .Benchmark) { return false }
+    if !interact(session, mut store, mut model, mut screen, .Benchmark) { return false }
+    if !model.benchmark.open || model.benchmark.phase != .Ready || clicked(screen, .Play) { return false }
+    if !hit_action(screen, .RunBenchmark, 918.0, 59.0) || !clicked(screen, .RunBenchmark) { return false }
+    if !clicked(screen, .Back) || !interact(session, mut store, mut model, mut screen, .Back) { return false }
+    if model.benchmark.open || model.index != previous || model.route != .Wine { return false }
+    model.benchmark = Benchmark { open: true, phase: .Running, completed: 9 }
+    redraw(session, mut screen, model)
+    if screen.buttons.len() != 1 || !hit_action(screen, .Back, 917.0, 61.0) { return false }
+    let slow = std.sys.command("/bin/sleep")
+    slow.args = ["2"]
+    slow.timeout_ns = 1000000000
+    Kit.click(screen.buttons[0].obj, .None)
+    let .Err(.Cancel) = try bench_capture(session, screen, slow) else { return false }
+    slow.timeout_ns = 30000000
+    let .Err(.Failed(reason)) = try bench_capture(session, screen, slow) else { return false }
+    if !reason.contains("too long") { return false }
+    let big = std.sys.command("/usr/bin/printf")
+    big.args = ["%05000d", "2"]
+    big.timeout_ns = 1000000000
+    let .Err(.Failed(too_long)) = try bench_capture(session, screen, big) else { return false }
+    if !too_long.contains("long benchmark output") { return false }
+    model.benchmark = Benchmark { open: true, phase: .Failed, error: "Fixture stopped." }
+    redraw(session, mut screen, model)
+    if !clicked(screen, .Details) || !clicked(screen, .RunBenchmark) { return false }
+    if !interact(session, mut store, mut model, mut screen, .Back) { return false }
+    !model.benchmark.open && model.index == previous && ready(model)
+}
+
+priv fn validate_ui(session: Session, root: str) -> bool needs { Kit, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    let unusual = "/example/Game's $(whoami) ; ¡demo!.exe"
+    let model = catalogue(root, [unusual.clone()])
+    let store = Store { path: "" }
+    if !test_settings_panel() { return false }
+    let screen = draw_window(session.window, model)
+    if Kit.visible(session.window) || screen.buttons.len() != 0 { return false }
+    checked(mut model, Check { ok: true }, Check { ok: true })
+    redraw(session, mut screen, model)
+    if !hit_action(screen, .Play, 938.0, 502.0) || !hit_action(screen, .Spatial, 984.0, 633.0) { return false }
+    if !clicked(screen, .Spatial) || !clicked(screen, .Pick(1)) { return false }
+    if !clicked(screen, .Steam) || !hit_action(screen, .Steam, 60.0, 648.0) { return false }
+    model.steam.open = true
+    model.steam.imported_list = "ARMARC-STEAM-1\n123\t456\tExample\n"
+    model.steam.client = "/Applications/Steam.app"
+    steam_merge(mut model.steam, [], [])
+    redraw(session, mut screen, model)
+    if !hit_action(screen, .WindowsOptions, 705.0, 370.0) || !windows_options(session, mut model.steam) { return false }
+    let _ = model.steam.windows_only.insert("123")
+    redraw(session, mut screen, model)
+    if !hit_action(screen, .WindowsOptions, 350.0, 369.0) || !clicked(screen, .RemotePlay) || clicked(screen, .MacInstall) { return false }
+    model.steam.windows_only = Set.new()
+    redraw(session, mut screen, model)
+    if !clicked(screen, .SteamPick(0)) || !clicked(screen, .ImportSteam) || !clicked(screen, .SteamApp)
+        || !clicked(screen, .Play) || clicked(screen, .Select(.Native)) || !clicked(screen, .SteamStore) || !clicked(screen, .RemotePlay) { return false }
+    if !clicked(screen, .SteamConnect) || !clicked(screen, .SteamOwned) || !clicked(screen, .Add)
+        || !clicked(screen, .SteamFavorite) || !clicked(screen, .SteamFilter(1)) || !clicked(screen, .SteamFilter(2))
+        || !hit_action(screen, .Play, 350.0, 369.0) || !hit_action(screen, .SteamPick(0), 327.0, 500.0) { return false }
+    let .Some(field) = screen.search else { return false }
+    Kit.set_value(field, ns("absent"))
+    model.steam.query = native_text(Kit.value(field))
+    filter_library(mut model.steam)
+    draw_library_shelf(mut screen, model)
+    if clicked(screen, .Play) || !clicked(screen, .SteamFilter(0)) { return false }
+    if !interact(session, mut store, mut model, mut screen, .SteamFilter(0)) || !clicked(screen, .Play) { return false }
+    if !interact(session, mut store, mut model, mut screen, .Benchmark) || !model.benchmark.open { return false }
+    if !interact(session, mut store, mut model, mut screen, .Back) || !model.steam.open { return false }
+    if !interact(session, mut store, mut model, mut screen, .Back) || model.steam.open { return false }
+    checked(mut model, Check { ok: true }, Check { ok: true })
+    model.steam = SteamPane {}
+    if !test_switch(mut model) { return false }
+    if !interact(session, mut store, mut model, mut screen, .Pick(1)) || model.index != 1 { return false }
+    checked(mut model, Check { ok: true }, Check { ok: false })
+    redraw(session, mut screen, model)
+    if !clicked(screen, .Play) || !clicked(screen, .Select(.Wine)) { return false }
+    if !interact(session, mut store, mut model, mut screen, .Select(.Wine)) || ready(model) { return false }
+    if clicked(screen, .Play) || clicked(screen, .Spatial) || !clicked(screen, .Pick(2)) { return false }
+    select_game(mut model, 2)
+    checked(mut model, Check { ok: false }, Check { ok: true })
+    redraw(session, mut screen, model)
+    if !clicked(screen, .Remove) || !clicked(screen, .Details) || !clicked(screen, .Add) { return false }
+    if !clicked(screen, .LinkApp) || clicked(screen, .OpenApp) || clicked(screen, .OpenOneClick) { return false }
+    let url = Kit.url(Kit.named(c"NSURL"), ns("/Games/My Game #1.exe"))
+    if native_text(Kit.absolute_url_string(url)) != "file:///Games/My%20Game%20%231.exe" { return false }
+    model.heroic = .Some(HeroicTarget { app: "/Applications/Heroic.app", id: "example", revision: "abc" })
+    model.manual = .Some(ManualTarget { app: "/Applications/OneClick.app", id: "10303000-0000-4000-ABCD-00112233AABB", revision: "abc" })
+    redraw(session, mut screen, model)
+    if !clicked(screen, .OpenOneClick) || !clicked(screen, .LinkApp) { return false }
+    model.games[2].linked = "/Applications/Example.app"
+    redraw(session, mut screen, model)
+    if !clicked(screen, .OpenApp) || !clicked(screen, .LinkApp) || !clicked(screen, .OpenOneClick) { return false }
+    if !clicked(screen, .OpenHeroic) { return false }
+    model.heroic = .None
+    model.manual = .None
+    model.games[2].linked = ""
+    if !validate_benchmark(session, mut store, mut model, mut screen) { return false }
+    let details = report_dialog(model.games[2].title, report(model, "Windows executable"), false)
+    if Kit.count(Kit.buttons(details)) != 2 { return false }
+    Kit.release(details)
+    let enabled = report_dialog("Prism Run", "Windows executable", true)
+    if Kit.count(Kit.buttons(enabled)) != 4 { return false }
+    Kit.release(enabled)
+    let panel = save_panel("Prism Run")
+    if native_text(Kit.proposed_name(panel)) != "Prism Run.app" { return false }
+    let .Some(command) = launch_command(model) else { return false }
+    if command.args.len() != 2 || command.args[0] != "run" || command.args[1] != unusual { return false }
+    let printf = std.sys.command("/usr/bin/printf")
+    printf.args = ["%s", unusual.clone()]
+    printf.timeout_ns = 5000000000
+    let result = run_job(session, printf, .Export)
+    if !result.check.ok || result.check.detail != unusual { return false }
+    let fail = run_job(session, std.sys.command("/usr/bin/false"), .Inspect)
+    if fail.check.ok || !fail.check.detail.contains("status 1") { return false }
+    let slow = std.sys.command("/bin/sleep")
+    slow.args = ["2"]
+    slow.timeout_ns = 30000000
+    let timeout = run_job(session, slow, .Inspect)
+    !timeout.check.ok && timeout.check.detail.contains("timed out") && !Kit.visible(session.window)
+}
+
+// Opt-in end-to-end check. Only accepts the built-in samples. Require a
+// frame cap and an explicit cache path even when invoked outside the test script.
+priv fn test_play(session: Session, root: str, index: u64, spatial: bool) -> bool
+    needs { Kit, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (std.sys.Env.var("ARMARC_FRAME_LIMIT") ?? "") != "3"
+        || (std.sys.Env.var("ARMARC_STATS") ?? "") != "1"
+        || (std.sys.Env.var("ARMARC_NATIVE_CACHE") ?? "").is_empty() {
+        std.sys.Stdio.eprintln("Set ARMARC_FRAME_LIMIT=3, ARMARC_STATS=1 and ARMARC_NATIVE_CACHE for this launch test.")
+        return false
+    }
+    let state = catalogue(root, [])
+    let store = Store { path: "" }
+    select_game(mut state, index)
+    if !check_game(session, mut state) || !ready(state) || state.route != .Native {
+        std.sys.Stdio.eprintln(state.native.detail)
+        return false
+    }
+    let screen = draw_window(session.window, state)
+    if spatial {
+        if !clicked(screen, .Spatial) || !test_switch(mut state) { return false }
+        redraw(session, mut screen, state)
+    }
+    for item in screen.buttons {
+        if item.action == .Play { Kit.click(item.obj, .None) }
+    }
+    let action = pressed(screen)
+    if action != .Play { return false }
+    let finished = interact(session, mut store, mut state, mut screen, action)
+    std.sys.Stdio.write_out("${state.games[index].title}\n${state.last}\n")?
+    finished && ready(state) && state.last.contains("frames=3 ") && state.last.contains("spatial=$spatial")
+        && state.last.contains("guest_status=0") && !state.last.starts_with("Process ")
+}
+
+priv fn bench_report(name: str, series: BenchSeries) -> str {
+    let .Some(data) = bench_summary(series) else { return "" }
+    let a = data.eager
+    let b = data.optimized
+    "$name pairs=$BENCH_PAIRS eager_run_ns=${a.median} eager_min_ns=${a.low} eager_max_ns=${a.high} optimized_run_ns=${b.median} optimized_min_ns=${b.low} optimized_max_ns=${b.high} wins=${data.wins} losses=${data.losses} ties=${data.ties}\n"
+}
+
+// A preview cannot execute a game. Only the explicit benchmark snapshot
+// requests measurement. Neither route reads or writes the user's library.
+priv fn render_benchmark(session: Session, root: str, path: str, measure: bool) -> bool
+    needs { Kit, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let model = catalogue(root, [])
+    let store = Store { path: "" }
+    model.phase = .Ready
+    let screen = draw_window(session.window, model)
+    if !clicked(screen, .Benchmark) || !interact(session, mut store, mut model, mut screen, .Benchmark) { return false }
+    if measure {
+        if !clicked(screen, .RunBenchmark) || !interact(session, mut store, mut model, mut screen, .RunBenchmark) { return false }
+        if model.benchmark.phase != .Done {
+            std.sys.Stdio.eprintln(model.benchmark.error)
+            return false
+        }
+        std.sys.Stdio.write_out(bench_report("prism", model.benchmark.prism))?
+        std.sys.Stdio.write_out(bench_report("aster", model.benchmark.aster))?
+    }
+    !Kit.visible(session.window) && snapshot(screen.root, path)
+}

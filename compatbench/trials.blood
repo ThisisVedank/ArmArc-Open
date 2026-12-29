@@ -1,0 +1,96 @@
+namespace compatbench
+
+priv struct Config {
+    flag: str
+    trials: u64
+    wine_only: bool
+}
+
+priv fn parse(args: [str]) -> Option<Config> {
+    let flag = ""
+    let count: u64 = 0
+    let wine_only = false
+    let qpc = false
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--quick" | "--verify" | "--replay" if flag.is_empty() => { flag = args[i].clone() },
+            "--trials" if count == 0 && i + 1 < args.len() => {
+                i += 1
+                count = std.num.parse_u64(args[i]) ?? 0
+                if count == 0 || count > 100 { return .None }
+            },
+            "--wine-only" if !wine_only => { wine_only = true },
+            "--qpc" if !qpc => { qpc = true },
+            _ => { return .None }
+        }
+        i += 1
+    }
+    if flag.is_empty() || (qpc && flag != "--replay") { return .None }
+    if qpc { flag = "--replay-qpc" }
+    .Some(Config { flag: move flag, trials: if count == 0 { 12 } else { count }, wine_only })
+}
+
+priv fn replay(flag: str) -> bool {
+    flag == "--replay" || flag == "--replay-qpc"
+}
+
+priv fn lower_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+priv fn expected_for(table: [u8], flag: str) -> Option<str> {
+    if table.len() != 36 { return .None }
+    for i in 0..36 {
+        let b = table[i]
+        if i % 9 == 8 {
+            if b != 10 { return .None }
+        } else if !lower_hex(b) { return .None }
+    }
+    if flag == "--quick" { return .Some(std.text.from_utf8_lossy(table[0..9])) }
+    if flag == "--verify" { return .Some(std.text.from_utf8_lossy(table)) }
+    if replay(flag) { return .Some(std.text.repeat(std.text.from_utf8_lossy(table), 12)) }
+    .None
+}
+
+@derive(Copy)
+priv struct Counter {
+    hz: u64
+    ticks: u64
+    ns: u64
+}
+
+// The measured payload must still be exact. The optional trailing record
+// carries QueryPerformanceFrequency and the tick delta as two 64-bit fields.
+priv fn read_counter(actual: [u8], want: str, elapsed: u64) -> Option<Counter> {
+    let n = want.len()
+    if actual.len() != n + 38 || !std.bytes.eq(actual[0..n], want) { return .None }
+    let line = actual[n..actual.len()]
+    if !std.bytes.eq(line[0..4], "QPC ") || line[20] != 32 || line[37] != 10 { return .None }
+    for i in 4..37 {
+        if i != 20 && !lower_hex(line[i]) { return .None }
+    }
+    let hz = std.num.parse_u64_radix(std.text.from_utf8_lossy(line[4..20]), 16) ?? 0
+    let ticks = std.num.parse_u64_radix(std.text.from_utf8_lossy(line[21..37]), 16) ?? 0
+    // Split the division before scaling. Cap the remainder to keep its
+    // product with 1e9 representable even for a malformed counter record.
+    if hz == 0 || hz > 18446744073 || ticks / hz > 180 { return .None }
+    let ns = ticks / hz * 1000000000 + ticks % hz * 1000000000 / hz
+    if ns == 0 || ns > elapsed { return .None }
+    .Some(Counter { hz, ticks, ns })
+}
+
+priv fn routes(trial: u64, wine_only: bool) -> Vec<str> {
+    if wine_only { return ["wine"] }
+    if trial % 2 == 0 { return ["native", "wine"] }
+    ["wine", "native"]
+}
+
+priv fn summary(route: str, mut ns: Vec<u64>) -> str {
+    ns.sort()
+    let n = ns.len()
+    let lower = ns[(n - 1) / 2]
+    let median = lower + (ns[n / 2] - lower) / 2
+    let p95 = ns[(95 * n + 99) / 100 - 1]
+    "# repeat $route n=$n median_ns=$median p95_ns=$p95 min_ns=${ns[0]} max_ns=${ns[n - 1]}\n"
+}

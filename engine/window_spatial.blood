@@ -1,0 +1,100 @@
+namespace engine
+
+// Keep the scaler and its intermediate texture for the lifetime of the
+// presenter. Toggling off should not compile MetalFX again on the next use.
+@derive(Copy)
+priv struct WSpatial {
+    scaler: WObject
+    output: WObject
+}
+
+priv fn wfx_texture(device: WObject, scaler: WObject, width: u64, height: u64) -> WObject needs { WindowKit } fails { WFailure } {
+    let desc = wnew(c"MTLTextureDescriptor")?
+    defer WindowKit.release(desc)
+    WindowKit.format(desc, W_BGRA8)
+    WindowKit.width(desc, width * 2)
+    WindowKit.height(desc, height * 2)
+    // MetalFX requires a private output. The final opaque pass samples it.
+    WindowKit.storage(desc, 2)
+    WindowKit.usage(desc, WindowKit.spatial_output_usage(scaler) | 1)
+    wneed(WindowKit.texture(device, desc), "MetalFX could not allocate the 2x texture")?
+}
+
+priv fn wfx_create(win: ArcWindow, descriptor: Option<WObject>) -> WSpatial needs { WindowKit } fails { WFailure } {
+    let cls = wneed(descriptor, "MetalFX spatial scaling is unavailable")?
+    if !WindowKit.spatial_supported(cls, win.device) {
+        fail WFailure { step: "This GPU does not support MetalFX spatial scaling" }
+    }
+    let desc = wneed(WindowKit.create(cls), "MetalFX could not create a descriptor")?
+    defer WindowKit.release(desc)
+    WindowKit.spatial_color_format(desc, W_BGRA8)
+    WindowKit.spatial_output_format(desc, W_BGRA8)
+    WindowKit.spatial_source_width(desc, win.width)
+    WindowKit.spatial_source_height(desc, win.height)
+    WindowKit.spatial_dest_width(desc, win.width * 2)
+    WindowKit.spatial_dest_height(desc, win.height * 2)
+    // The descriptor's default perceptual mode takes the guest's display RGB.
+    let scaler = wneed(WindowKit.spatial_create(desc, win.device), "MetalFX rejected the framebuffer dimensions or format")?
+    errdefer WindowKit.release(scaler)
+    let usage = WindowKit.spatial_color_usage(scaler)
+    if (usage & 1) != usage {
+        fail WFailure { step: "MetalFX requires an incompatible input texture" }
+    }
+    let output = wfx_texture(win.device, scaler, win.width, win.height)?
+    WindowKit.spatial_content_width(scaler, win.width)
+    WindowKit.spatial_content_height(scaler, win.height)
+    WindowKit.spatial_target(scaler, output)
+    WSpatial { scaler, output }
+}
+
+priv fn wfx_release(fx: WSpatial) needs { WindowKit } {
+    WindowKit.release(fx.scaler)
+    WindowKit.release(fx.output)
+}
+
+priv fn wfx_prepare(mut win: ArcWindow, descriptor: Option<WObject>) needs { WindowKit } fails { WFailure } {
+    let fx = wfx_create(win, descriptor)?
+    errdefer wfx_release(fx)
+    if win.offscreen is .Some(previous) {
+        // Hidden comparisons keep both modes at the same 2x output size.
+        let doubled = wtexture(win.device, win.width * 2, win.height * 2, true)?
+        win.offscreen = .Some(doubled)
+        WindowKit.release(previous)
+    }
+    win.fx = .Some(fx)
+}
+
+/// Select 2x spatial scaling. A failed initial setup leaves nearest sampling
+/// active. Disabling reuses the scaler on the next successful switch.
+priv fn window_set_spatial(mut win: ArcWindow, enabled: bool) -> Result<bool, str> needs { WindowKit } {
+    if WindowKit.is_main_thread() == 0 { return .Err("Window scaling requires the main thread") }
+    if enabled == win.spatial { return .Ok(enabled) }
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    if !wretire(win, 0) { return .Err("Presentation command failed before the scaling change") }
+    if enabled && win.fx.is_none() {
+        let descriptor = WindowKit.class_named(c"MTLFXSpatialScalerDescriptor")
+        wfx_prepare(mut win, descriptor) catch { WFailure { step } => return .Err(step.clone()) }
+    }
+    win.spatial = enabled
+    if win.surface is .Some(surface) {
+        let title = if enabled { "${surface.title} · MetalFX 2×" } else { surface.title.clone() }
+        if (try wstring(title)) is .Ok(label) { WindowKit.title(surface.window, label) }
+    }
+    .Ok(enabled)
+}
+
+priv fn wfx_source(win: ArcWindow, source: WObject, queue: WObject, command: WObject) -> WObject needs { WindowKit } fails { WFailure } {
+    if !win.spatial { return source }
+    let .Some(fx) = win.fx else { fail WFailure { step: "MetalFX state" } }
+    // A guest may switch between the GDI and D3D queues. Finish work on
+    // the prior queue before writing this window's shared output again.
+    if WindowKit.count(win.pending) > 0 {
+        let previous = wneed(WindowKit.at(win.pending, 0), "pending command")?
+        let producer = wneed(WindowKit.command_queue(previous), "pending queue")?
+        if producer.raw != queue.raw && !wretire(win, 0) { fail WFailure { step: "MetalFX queue transition" } }
+    }
+    WindowKit.spatial_source(fx.scaler, source)
+    WindowKit.spatial_encode(fx.scaler, command)
+    fx.output
+}

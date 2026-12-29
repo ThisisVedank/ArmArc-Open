@@ -1,0 +1,83 @@
+namespace runtime
+
+// Check every truncation as well as the complete encoding. Exercise nonzero
+// offsets to catch accidental reads of the first instruction's bytes.
+priv fn check_instruction(code: Vec<u8>, kind: str, dst: u64, src: u64, imm: u32) {
+    let stream: Vec<u8> = [0xc3]
+    for byte in code {
+        assert decode(stream, 1).is_none()
+        stream.push(byte)
+    }
+    stream.push(0x90)
+    let .Some(op) = decode(stream, 1) else {
+        assert false
+        return
+    }
+    assert op.kind == kind && op.size == code.len()
+    assert op.dst == dst && op.src == src && op.imm == imm
+}
+
+test "register directions, group opcodes and signed immediates" {
+    check_instruction([0x89, 0xd1], "mov", 1, 2, 0)
+    check_instruction([0x8b, 0xd1], "mov", 2, 1, 0)
+    check_instruction([0xbb, 0xde, 0xad, 0xbe, 0xef], "mov", 3, 8, 0xefbeadde)
+    check_instruction([0xc7, 0xc5, 1, 2, 3, 4], "mov", 5, 8, 0x04030201)
+    check_instruction([0x01, 0xfe], "add", 6, 7, 0)
+    check_instruction([0x03, 0xfe], "add", 7, 6, 0)
+    check_instruction([0x0d, 1, 0, 0, 0], "or", 0, 8, 1)
+    check_instruction([0x83, 0xe0, 0x80], "and", 0, 8, 0xffffff80)
+    check_instruction([0x83, 0xea, 0x7f], "sub", 2, 8, 127)
+    check_instruction([0x81, 0xf2, 0xff, 0xff, 0xff, 0xff], "xor", 2, 8, 0xffffffff)
+    check_instruction([0x39, 0xdf], "cmp", 7, 3, 0)
+    check_instruction([0x85, 0xdf], "test", 7, 3, 0)
+    check_instruction([0xa9, 1, 0, 0, 0], "test", 0, 8, 1)
+    check_instruction([0xf7, 0xc6, 2, 0, 0, 0], "test", 6, 8, 2)
+    check_instruction([0x0f, 0xaf, 0xc1], "imul", 0, 1, 0)
+    check_instruction([0xff, 0xc1], "inc", 1, 8, 0)
+    check_instruction([0xff, 0xca], "dec", 2, 8, 0)
+}
+
+test "short and near branches use the same condition and signed displacement" {
+    let names: Vec<str> = ["", "", "jb", "jae", "je", "jne", "jbe", "ja", "", "", "", "", "jl", "jge", "jle", "jg"]
+    for i in 0..names.len() {
+        let short: Vec<u8> = [0x70 + i.to_u8(), 0xfe]
+        let near: Vec<u8> = [0x0f, 0x80 + i.to_u8(), 0xfe, 0xff, 0xff, 0xff]
+        if names[i].is_empty() {
+            assert decode(short, 0).is_none() && decode(near, 0).is_none()
+        } else {
+            check_instruction(short, names[i], 0, 8, 0xfffffffe)
+            check_instruction(near, names[i], 0, 8, 0xfffffffe)
+        }
+    }
+    check_instruction([0xeb, 0x80], "jmp", 0, 8, 0xffffff80)
+    check_instruction([0xe9, 0, 0, 0, 0x80], "jmp", 0, 8, 0x80000000)
+    check_instruction([0xc3], "ret", 0, 8, 0)
+    check_instruction([0x90], "nop", 0, 8, 0)
+}
+
+test "direct relative call and register stack operations" {
+    check_instruction([0xe8, 0x23, 0x01, 0, 0], "call", 0, 8, 0x123)
+    check_instruction([0xe8, 0xfb, 0xff, 0xff, 0xff], "call", 0, 8, 0xfffffffb)
+    for r in 0..8 {
+        if r != 4 {
+            check_instruction([0x50 + r.to_u8()], "push", r, 8, 0)
+            check_instruction([0x58 + r.to_u8()], "pop", r, 8, 0)
+        }
+    }
+}
+
+test "decoder excludes unsupported encodings and out-of-range offsets" {
+    let bad: Vec<Vec<u8>> = [
+        [0x54], [0x5c], [0x41, 0x50], [0x66, 0x58], [0x6a, 1],
+        [0xff, 0x10], [0xff, 0x30], [0x8f, 0x00],
+        [0x40, 0x90], [0x66, 0x90], [0x48, 0x89, 0xc1], [0x8b, 0x01],
+        [0x83, 0xd0, 1], [0x19, 0xc0], [0x69, 0xc0, 1, 0, 0, 0],
+        [0x0f, 0xaf, 0x01], [0xff, 0xd0], [0xf7, 0xd0, 0, 0, 0, 0],
+        [0xc7, 0xc8, 1, 0, 0, 0], [0x89, 0xc4], [0x89, 0xe0],
+        [0xbc, 1, 0, 0, 0], [0x83, 0xc4, 1], [0x0f, 0xaf, 0xe0],
+    ]
+    for bytes in bad {
+        assert decode(bytes, 0).is_none()
+        assert decode(bytes, std.u64.MAX).is_none()
+    }
+}

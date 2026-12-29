@@ -1,0 +1,147 @@
+namespace engine
+
+test "console preserves UTF-8 and control sequences across WriteFile calls" {
+    let term = term_new()
+    let stream = "\x1b[1;38;2;88;19;235mλ猫\x1b[0m\r\nB"
+    for b in std.bytes.of_str(stream) { term.feed([b]) }
+    assert term.row_text(0) == "λ猫"
+    assert term.row_text(1) == "B"
+    assert term.cursor().row == 1 && term.cursor().col == 1
+    let s = term.style_at(0, 0)
+    assert s.has_attr(vt.ATTR_BOLD)
+    assert term_rgb(term, s.fg(), .Foreground) == vt.Rgb.new(88, 19, 235)
+    assert term.style_at(1, 0).is_default()
+    assert term_glyph(term, 0, 1) == "猫"
+    assert term_glyph(term, 0, 2) == ""
+}
+
+test "console honors palette, erasure, cursor visibility, movement and bounded scroll" {
+    let term = term_new()
+    term.feed_str("discard\x1b[2J\x1b[2;3H\x1b[92mGREEN\x1b[?25l")
+    assert term.row_text(0) == "" && term.row_text(1) == "  GREEN"
+    assert !term.modes.cursor_visible
+    let fg = term.style_at(1, 2).fg()
+    assert term_rgb(term, fg, .Foreground) == term.palette_color(.Palette(10))
+    term.feed_str("\x1b[?25h\x1b[1;1H")
+    assert term.modes.cursor_visible && term.cursor().row == 0 && term.cursor().col == 0
+    for _ in 0..256 { term.feed_str("line\r\n") }
+    assert term.scrollback_len() == 0
+    assert term.row_text(TERM_ROWS - 2) == "line"
+}
+
+test "console maps native key codes and filters special text" {
+    assert term_key(123, "") == "\x1b[D"
+    assert term_key(124, "") == "\x1b[C"
+    assert term_key(125, "") == "\x1b[B"
+    assert term_key(126, "") == "\x1b[A"
+    assert term_key(0x4c, "") == "\n"
+    assert term_key(0x33, "") == "\x08"
+    assert term_key(0, "Á") == "Á"
+    assert term_key(0, "\x1b[H").is_empty()
+}
+
+priv fn term_sample(bitmap: WObject, x: u64, y: u64) -> u64 needs { ConsoleKit } {
+    let rgba: Vec<u64> = Vec.filled(4, 0)
+    ConsoleKit.pixel(bitmap, mut rgba, x.to_i64(), y.to_i64())
+    (rgba[3] << 24) | (rgba[0] << 16) | (rgba[1] << 8) | rgba[2]
+}
+
+test "console renders SGR backgrounds, glyphs and a toggleable cursor offscreen" {
+    provide { WindowKit, ConsoleKit } {
+        let pool = WindowKit.push()
+        defer WindowKit.pop(pool)
+        let _ = wneed(WindowKit.app(wclass(c"NSApplication")?), "console test")?
+        let term = term_new()
+        term.feed_str("\x1b[48;2;255;0;0m  \x1b[0mW")
+        let bitmap = term_bitmap(term)?
+        defer WindowKit.release(bitmap)
+        let base = term_sample(bitmap, 4, 4)
+        assert term_sample(bitmap, TERM_PAD + 3, TERM_PAD + 4) == 0xffff0000
+        assert term_sample(bitmap, TERM_PAD + 3 * TERM_DX + 3, TERM_PAD + TERM_DY - 1) != base
+        let painted: u64 = 0
+        for row in TERM_PAD..TERM_PAD + TERM_DY {
+            for x in 0..TERM_DX {
+                if term_sample(bitmap, TERM_PAD + 2 * TERM_DX + x, row) != base { painted += 1 }
+            }
+        }
+        assert painted > 15
+        term.feed_str("\x1b[?25l")
+        let hidden = term_bitmap(term)?
+        defer WindowKit.release(hidden)
+        assert term_sample(hidden, TERM_PAD + 3 * TERM_DX + 3, TERM_PAD + TERM_DY - 1) == base
+    }
+}
+
+test "console echoes line editing and delivers arrows without echo in a hidden AppKit window" {
+    provide { WindowKit, ConsoleKit } {
+        let ui = term_open(false)?
+        defer console_close(move ui)
+        assert !WindowKit.visible(ui.window)
+        term_feed(mut ui, "Name: ")
+        assert term_push(mut ui, 0, 0, "A")
+        assert term_push(mut ui, 1, 0, "s")
+        assert term_push(mut ui, 0x33, 0, "")
+        assert term_push(mut ui, 0, 0, "猫")
+        assert term_push(mut ui, 0x33, 0, "")
+        assert term_push(mut ui, 0, 0, "λ")
+        assert term_push(mut ui, 0x24, 0, "")
+        assert term_push(mut ui, 0x7b, 0, "")
+        let .Some(line) = console_read(mut ui, 1) else { assert false
+            return }
+        assert std.text.from_utf8_lossy(line) == "Aλ\n"
+        assert ui.term.row_text(0) == "Name: Aλ"
+        let .Some(key) = console_read(mut ui, 2) else { assert false
+            return }
+        assert std.text.from_utf8_lossy(key) == "\x1b[D"
+        assert ui.term.row_text(1) == ""
+        assert ui.first == 0 && ui.queue.is_empty()
+        assert !term_push(mut ui, 0x0c, 0x100000, "")
+        assert !term_push(mut ui, 0x0d, 0x100000, "")
+        assert !term_push(mut ui, 0x35, 0, "")
+        assert !term_push(mut ui, 0x08, 0x40000, "")
+        assert !WindowKit.visible(ui.window)
+    }
+}
+
+test "console line deletion crosses the wrap boundary and clears both cells" {
+    provide { WindowKit, ConsoleKit } {
+        let ui = term_open(false)?
+        defer console_close(move ui)
+        term_feed(mut ui, "\x1b[1;89H猫Z")
+        assert ui.term.cursor().row == 1 && ui.term.cursor().col == 1
+        term_backspace(mut ui)
+        assert ui.term.cursor().row == 1 && ui.term.cursor().col == 0
+        term_backspace(mut ui)
+        assert ui.term.cursor().row == 0 && ui.term.cursor().col == 88
+        assert ui.term.row_text(0) == "" && ui.term.row_text(1) == ""
+        for _ in 0..1000 { assert term_push(mut ui, 0, 0, "q") }
+        assert ui.queue.len() == 512
+    }
+}
+
+test "console input reaches the guest as CRLF and Win64 key records" {
+    provide { WindowKit, ConsoleKit } {
+        let ui = term_open(false)?
+        defer console_close(move ui)
+        let win = win_fixture()?
+        assert term_push(mut ui, 0, 0, "4")
+        assert term_push(mut ui, 1, 0, "2")
+        assert term_push(mut ui, 0x24, 0, "")
+        assert term_push(mut ui, 0x7e, 0, "")
+        assert wt_read(mut win, "ReadFile", 16) == .Ok(7)
+        let .Some(line) = console_read(mut ui, win.state.console_kind) else { assert false
+            return }
+        assert wt_input(mut win, line, false) == .Ok(0)
+        assert std.bytes.load_u32_le(win.bytes, 0x2000) == 0x0a0d3234
+        assert std.bytes.load_u32_le(win.bytes, 0x2ff0) == 4
+        assert wt_read(mut win, "ReadConsoleInputW", 8) == .Ok(7)
+        let .Some(arrow) = console_read(mut ui, win.state.console_kind) else { assert false
+            return }
+        assert wt_input(mut win, arrow, false) == .Ok(0)
+        assert std.bytes.load_u32_le(win.bytes, 0x2ff0) == 2
+        assert std.bytes.load_u32_le(win.bytes, 0x2004) == 1
+        assert std.bytes.load_u32_le(win.bytes, 0x2004 + 20) == 0
+        assert std.bytes.load_u16_le(win.bytes, 0x200a) == 38
+        assert std.bytes.load_u16_le(win.bytes, 0x200a + 20) == 38
+    }
+}

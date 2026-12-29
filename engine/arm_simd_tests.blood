@@ -1,0 +1,94 @@
+namespace engine
+
+priv fn simd_refuses(op: XIns) {
+    let s = "untouched"
+    for afp in [false, true] {
+        assert !arm_simd_target(mut s, op, 0x8c5, afp)
+        assert s == "untouched"
+    }
+}
+
+test "ARM SIMD rejects unsupported and malformed operands before emission" {
+    let x = XArg { tag: 5, reg: 3, width: 16 }
+    let y = XArg { tag: 5, reg: 12, width: 16 }
+    let m = XArg { tag: 3, reg: 2, width: 16 }
+    simd_refuses(XIns { pc: 0, size: 1, kind: "add", dst: x, src: y })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "addss", dst: x, src: y })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "movdqa", dst: m, src: m })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "mulps", dst: m, src: x })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "shufps", dst: x, src: y })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "pshufd", dst: x, src: y,
+        aux: XArg { tag: 2, width: 1, value: 256 } })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "pcmpeqd", dst: x, src: y,
+        aux: XArg { tag: 2, width: 1, value: 0 } })
+    let gp = XArg { tag: 1, reg: 0, width: 4 }
+    let imm = XArg { tag: 2, width: 1, value: 3 }
+    simd_refuses(XIns { pc: 0, size: 1, kind: "pextrw", dst: x, src: y, aux: imm })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "pextrw", dst: gp, src: x })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "psrad", dst: x, src: gp })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "psrad", dst: x,
+        src: XArg { tag: 2, width: 1, value: 256 } })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "pshufhw", dst: x, src: y })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "pshuflw", dst: x, src: gp, aux: imm })
+    simd_refuses(XIns { pc: 0, size: 1, kind: "packssdw", dst: m, src: y })
+    let invalid = y
+    invalid.reg = 16
+    simd_refuses(XIns { pc: 0, size: 1, kind: "movdqu", dst: x, src: invalid })
+    invalid = x
+    invalid.width = 8
+    simd_refuses(XIns { pc: 0, size: 1, kind: "movq", dst: invalid, src: x })
+    invalid.tag = 4
+    simd_refuses(XIns { pc: 0, size: 1, kind: "cvttsd2si", dst: invalid, src: m })
+}
+
+test "ARM SIMD uses resident register numbers and honors dead comparisons" {
+    let x = XArg { tag: 5, reg: 0, width: 16 }
+    let y = XArg { tag: 5, reg: 15, width: 16 }
+    let sum = XIns { pc: 0, size: 4, kind: "paddd", dst: x, src: y }
+    assert arm_simd_mask(sum) == 0x8001
+    let s = ""
+    assert arm_simd_target(mut s, sum, 0, false)
+    assert s == "    add v16.4s, v16.4s, v31.4s\n"
+    s = ""
+    let clear = XIns { pc: 0, size: 3, kind: "xorps", dst: y, src: y }
+    assert arm_simd_target(mut s, clear, 0, false)
+    assert s == "    movi v31.16b, #0\n"
+    s = ""
+    x.width = 8
+    y.width = 8
+    let cmp = XIns { pc: 0, size: 4, kind: "ucomisd", dst: x, src: y }
+    assert arm_simd_target(mut s, cmp, 0, false) && s.is_empty()
+    assert arm_simd_target(mut s, cmp, 4, false) && s.contains("fcmp d16, d31")
+    s = ""
+    let fast = XIns { pc: 0, size: 4, kind: "mulsd", dst: x, src: y }
+    assert arm_simd_target(mut s, fast, 0, true)
+    assert s == "    fmul d16, d16, d31\n"
+}
+
+test "ARM SIMD state loads and stores only the guest XMM mask" {
+    let s = ""
+    arm_simd_state(mut s, 0, false)
+    arm_simd_state(mut s, 0, true)
+    assert s.is_empty()
+    arm_simd_state(mut s, 0x8006, false)
+    assert s == "    ldp q17, q18, [x19, #208]\n    ldr q31, [x19, #432]\n"
+    s = ""
+    arm_simd_state(mut s, 0x8006, true)
+    assert s == "    stp q17, q18, [x19, #208]\n    str q31, [x19, #432]\n"
+}
+
+
+test "ARM SIMD avoids the source copy for a one-direction word shuffle" {
+    let x = XArg { tag: 5, reg: 1, width: 16 }
+    let s = ""
+    let op = XIns { pc: 0, size: 5, kind: "pshuflw", dst: x, src: x,
+        aux: XArg { tag: 2, width: 1, value: 0x60 } }
+    assert arm_simd_live(mut s, op, 0)
+    // Copy lane 1 before overwriting it with lane 0.
+    assert s == "    mov v17.h[3], v17.h[1]\n    mov v17.h[1], v17.h[0]\n"
+    s = ""
+    op.kind = "pshufhw"
+    op.aux.value = 0x1b
+    assert arm_simd_live(mut s, op, 0)
+    assert s == "    rev64 v2.8h, v17.8h\n    mov v17.d[1], v2.d[1]\n"
+}

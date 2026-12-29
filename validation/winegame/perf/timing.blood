@@ -1,0 +1,122 @@
+namespace world
+
+priv const SHORT_HASH: str = "e3d48c09fc20f0a19f4543246d2977a1871fea6319bea0831ff450045bb147fe"
+priv const LONG_HASH: str = "2a81d2bf50455fb8790ba251d25187400a723258ebe1c71829cab453375669de"
+
+priv fn verified(s: State, ticks: u64) -> bool {
+    if ticks == 8000 {
+        return s.tick == 9280 && s.date == 0xade8b && s.fraction == 8 &&
+            s.tiles == SHORT_HASH
+    }
+    ticks == 480000 && s.tick == 481280 && s.date == 0xaf775 && s.fraction == 36 &&
+        s.tiles == LONG_HASH
+}
+
+priv fn wine_environment(prefix: str) -> Vec<str> needs { std.sys.Env } {
+    let home = std.path.parent(prefix) ?? "/"
+    let env = ["HOME=$home/home", "WINEPREFIX=$prefix", "WINEDLLOVERRIDES=winemenubuilder.exe=d",
+        "WINEDEBUG=-all,err+all", "MVK_CONFIG_LOG_LEVEL=2", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    for key in ["USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    env
+}
+
+priv fn run_one(a: [str], route: str, ticks: u64, round: u64, label: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let base = a[0]
+    let mac = route == "mac"
+    let dir = if mac { "$base/game-mac" } else { "$base/openttd-16.0-windows-win64" }
+    let path = "$base/logs/$label-$round-$route-$ticks"
+    let saved = "$dir/save/autosave/exit.sav"
+    if std.sys.Fs.exists(saved)? || std.sys.Fs.exists("$path.sav")? { fail std.sys.io(.Invalid, saved) }
+    let cmd = std.sys.command(if mac { "/usr/bin/arch" } else if route == "direct" { a[2] } else { a[1] })
+    cmd.cwd = dir.clone()
+    if mac {
+        cmd.args = ["-arm64", "$base/mac/OpenTTD.app/Contents/MacOS/openttd", "-c", "$dir/openttd.cfg"]
+        cmd.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "HOME=$base/home"])
+    } else {
+        if route == "direct" { cmd.env = .Some(wine_environment(a[3])) }
+        else { cmd.args.push("run") }
+        cmd.args.push("$dir/openttd.exe")
+        cmd.args.push("-c")
+        cmd.args.push("openttd.cfg")
+    }
+    for arg in ["-X", "-x", "-m", "null", "-s", "null", "-v", "null:ticks=$ticks",
+                "-t", "1950", "-G", "1201234", "-g"] { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 150000000000
+    cmd.stdout = .File { path: "$path.out" }
+    cmd.stderr = .File { path: "$path.err" }
+    let begin = std.perf.now_ns()
+    let run = std.sys.Process.run_status(cmd)?
+    let elapsed = std.perf.now_ns() - begin
+    if run.status != .Code(0) { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.rename(saved, "$path.sav")?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$path.sav", 2097152)?
+    let .Some(s) = parse_world(raw.view_of()) else { fail std.sys.io(.Invalid, "unknown save: $path") }
+    if !verified(s, ticks) { fail std.sys.io(.Invalid, "world mismatch: $path") }
+    let row = "$label\t$round\t$route\t$ticks\t$elapsed\t${s.tiles}\n"
+    std.sys.Stdio.write_out(row)?
+    if !mac {
+        let drain = std.sys.command(std.path.join(std.path.parent(a[2]) ?? "/", "wineserver"))
+        drain.env = .Some(wine_environment(a[3]))
+        drain.args = ["-w"]
+        drain.timeout_ns = 30000000000
+        let done = std.sys.Process.run_status(drain)?
+        if done.status != .Code(0) { fail std.sys.io(.Invalid, "Wine server still active") }
+    }
+    row
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let a = std.os.args()
+    if a.len() == 2 && a[1] == "--verify-saves" {
+        for series in ["main", "helper"] {
+            let main_set = series == "main"
+            let first: u64 = if main_set { 0 } else { 1 }
+            let last: u64 = if main_set { 6 } else { 4 }
+            for round in first..=last {
+                for route in ["helper", if main_set { "mac" } else { "direct" }] {
+                    let counts: Vec<u64> = [8000, 480000]
+                    for ticks in counts {
+                        if !main_set && ticks != 8000 { continue }
+                        let path = "${a[0]}/logs/$series-$round-$route-$ticks"
+                        let raw = std.sys.Fs.read_regular_bounded_nofollow("$path.sav", 2097152)?
+                        let .Some(s) = parse_world(raw.view_of()) else { return 1 }
+                        if !verified(s, ticks) { fail std.sys.io(.Invalid, "world mismatch: $path") }
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.write_out("36 matching saves\n")?
+        return 0
+    }
+    if a.len() == 2 && a[1] == "--summary" {
+        std.sys.Stdio.write_out("baseline\tbaseline_ns\thelper_ns\tratio_x1000\tdelta_ns\tmin_delta_ns\tmax_delta_ns\n")?
+        for series in ["main", "helper"] {
+            let raw = std.sys.Fs.read_text("${a[0]}/$series.tsv")?
+            let .Some(report) = summarize(raw, series == "helper") else { return 1 }
+            std.sys.Stdio.write_out(report)?
+        }
+        return 0
+    }
+    if a.len() != 5 || (a[4] != "main" && a[4] != "helper") { return 2 }
+    let main_test = a[4] == "main"
+    let result = "series\tround\troute\tticks\twall_ns\tmap_sha256\n"
+    let rounds: u64 = if main_test { 6 } else { 4 }
+    let lengths: u64 = if main_test { 2 } else { 1 }
+    for r in 0..=rounds {
+        if !main_test && r == 0 { continue }
+        for j in 0..lengths {
+            let short = !main_test || (j + (r + 3) / 2) % 2 == 0
+            let ticks: u64 = if short { 8000 } else { 480000 }
+            for pos in 0..2 {
+                let route = if (r + pos) % 2 == 0 { "helper" } else if main_test { "mac" } else { "direct" }
+                let row = run_one(a, route, ticks, r, a[4])?
+                result.push(row)
+                std.sys.Fs.write_atomic("${a[0]}/${a[4]}.tsv", result)?
+            }
+        }
+    }
+    0
+}

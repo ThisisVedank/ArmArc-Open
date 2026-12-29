@@ -1,0 +1,167 @@
+namespace engine
+
+test "window maps Retina points and flipped views to top-down guest pixels" {
+    let bounds = WRect { x: 5.0, y: 10.0, w: 1200.0, h: 675.0 }
+    let first = wmap(400, 225, bounds, 2.0, false, WPoint { x: 5.0, y: 684.99 })
+    assert first.inside && first.x == 0 && first.y == 0
+    let last = wmap(400, 225, bounds, 2.0, false, WPoint { x: 1204.9, y: 10.0 })
+    assert last.inside && last.x == 399 && last.y == 224
+    let middle = wmap(400, 225, bounds, 2.0, true, WPoint { x: 605.0, y: 347.5 })
+    assert middle.inside && middle.x == 200 && middle.y == 112
+    let outside = wmap(400, 225, bounds, 2.0, true, WPoint { x: -900000.0, y: 900000.0 })
+    assert !outside.inside && outside.x == -32768 && outside.y == 32767
+    let zero = WRect { x: 0.0, y: 0.0, w: 0.0, h: 1.0 }
+    assert !wmap(400, 225, zero, 1.0, true, WPoint { x: 0.0, y: 0.0 }).inside
+}
+
+test "window keeps clicks between polls and sends drag releases outside the play area" {
+    let pointer = ArcPointer {}
+    let keys: Vec<u8> = Vec.filled(256, 0)
+    let at = WSpot { x: 11, y: 20, inside: true }
+    let next = WSpot { x: 19, y: 22, inside: true }
+    let outside = WSpot { x: -6, y: 40, inside: false }
+    wmouse(mut pointer, mut keys, outside, 1, 0, 0)
+    assert pointer.events.is_empty() && pointer.buttons == 0
+    wmouse(mut pointer, mut keys, at, 5, 0, 0)
+    wmouse(mut pointer, mut keys, next, 5, 0, 0)
+    assert pointer.events.len() == 1 && pointer.events[0].x == 19
+    wmouse(mut pointer, mut keys, next, 1, 0, 0x20000)
+    assert keys[1] == 1 && pointer.buttons == 1
+    wmouse(mut pointer, mut keys, outside, 6, 0, 0)
+    wmouse(mut pointer, mut keys, outside, 2, 0, 0)
+    assert pointer.events.len() == 4
+    assert pointer.events[1].message == 0x201 && pointer.events[1].buttons == 5
+    assert pointer.events[2].message == 0x200 && pointer.events[2].buttons == 1
+    assert pointer.events[3].message == 0x202 && pointer.events[3].buttons == 0
+    assert pointer.events[3].x == -6 && pointer.events[3].y == 40
+    assert !pointer.inside && pointer.buttons == 0 && keys[1] == 0
+    wmouse(mut pointer, mut keys, at, 5, 0, 0)
+    wmouse(mut pointer, mut keys, next, 5, 0, 0x40000)
+    assert pointer.events.len() == 6 && pointer.events[5].buttons == 8
+}
+
+test "window remembers Control-click, independent right and middle buttons and focus loss" {
+    let pointer = ArcPointer {}
+    let keys: Vec<u8> = Vec.filled(256, 0)
+    let at = WSpot { x: 1, y: 2, inside: true }
+    wmouse(mut pointer, mut keys, at, 1, 0, 0x40000)
+    assert keys[2] == 1 && keys[1] == 0
+    assert pointer.events[0].message == 0x204 && pointer.events[0].buttons == 10
+    wmouse(mut pointer, mut keys, at, 2, 0, 0)
+    assert keys[2] == 0 && pointer.events[1].message == 0x205
+    wmouse(mut pointer, mut keys, at, 3, 1, 0)
+    wmouse(mut pointer, mut keys, at, 1, 0, 0x40000)
+    wmouse(mut pointer, mut keys, at, 4, 1, 0)
+    assert keys[2] == 1 && pointer.events.len() == 3
+    wmouse(mut pointer, mut keys, at, 25, 3, 0)
+    assert keys[4] == 0
+    wmouse(mut pointer, mut keys, at, 25, 2, 0)
+    assert keys[4] == 1 && pointer.buttons == 18
+    assert pointer.events[3].message == 0x207
+    wmouse_release(mut pointer, mut keys)
+    assert pointer.events.len() == 6
+    assert pointer.events[4].message == 0x205 && pointer.events[5].message == 0x208
+    assert keys[1] == 0 && keys[2] == 0 && keys[4] == 0
+    assert !pointer.inside && pointer.buttons == 0
+}
+
+priv fn whits(tw: u64, th: u64, width: u64, height: u64, visible_pixels: u64) needs { WindowKit } fails { WFailure } {
+    let win = wopen("hidden", tw, th, false, false, false)?
+    defer window_close(move win)
+    let pool = WindowKit.push()
+    defer WindowKit.pop(pool)
+    let target = wneed(win.offscreen, "letterbox target")?
+    let pixels: Vec<u8> = Vec.filled(tw * th * 4, 0)
+    let bounds = WRect { x: 0.0, y: 0.0, w: tw.to_f64() / 2.0, h: th.to_f64() / 2.0 }
+    let texture = wtexture(win.device, width, height, false)?
+    defer WindowKit.release(texture)
+    let source: Vec<u8> = Vec.filled(width * height * 4, 0)
+    for n in 0..width * height { source.put_u32_le(n * 4, 0xff113300 + n.to_u32()) }
+    let texels = WRegion { x: 0, y: 0, z: 0, w: width, h: height, depth: 1 }
+    WindowKit.upload(texture, texels, 0, source, width * 4)
+    let viewport = wviewport(width, height, false, wbacking(bounds, 2.0))
+    wpass(win, texture, win.queue, false, viewport)?
+    WindowKit.read(target, mut pixels, tw * 4, warea(win), 0)
+    let shown: u64 = 0
+    for y in 0..th {
+        for x in 0..tw {
+            let point = WPoint { x: x.to_f64() / 2.0 + 0.25, y: bounds.h - 0.25 - y.to_f64() / 2.0 }
+            let hit = wmap(width, height, bounds, 2.0, false, point)
+            let actual = std.bytes.load_u32_le(pixels, (y * tw + x) * 4)
+            if hit.inside {
+                let offset = (hit.y.to_u64() * width + hit.x.to_u64()) * 4
+                assert actual == std.bytes.load_u32_le(source, offset)
+                shown += 1
+            } else { assert actual == 0xff000000 }
+        }
+    }
+    assert shown == visible_pixels
+}
+
+test "window pointer hit testing agrees with Metal pixels at exact nearest ties and both sets of bars" {
+    provide { WindowKit, std.sys.Host } {
+        whits(8, 8, 4, 2, 32)?
+        whits(8, 8, 2, 4, 32)?
+        whits(7, 9, 7, 12, 45)?
+        whits(7, 9, 14, 18, 63)?
+        whits(7, 9, 7, 9, 63)?
+        let target = WSize { w: 1200.0, h: 675.0 }
+        assert wviewport(400, 225, false, target).is_none()
+        assert wviewport(400, 225, true, target).is_some()
+        if (std.sys.Env.var("ARMARC_WINDOW_POINTER_SWEEP") ?? "") == "1" {
+            let compared: u64 = 0
+            for tw in [7u64, 8, 9, 19, 23, 65, 123, 311] {
+                let th = tw + 2
+                for width in 1..18 {
+                    let height = 19 - width
+                    let fit = wfit(width, height, WSize { w: tw.to_f64(), h: th.to_f64() })
+                    whits(tw, th, width, height, fit.w.to_u64() * fit.h.to_u64())?
+                    compared += tw * th
+                }
+            }
+            std.sys.Stdio.write_out("Metal pointer checks passed for $compared additional pixels.\n")?
+        }
+    }
+}
+
+test "window rejects clicks in black bars and floors negative drag coordinates" {
+    let bounds = WRect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }
+    let bar = wmap(4, 2, bounds, 1.0, true, WPoint { x: 0.0, y: 1.9 })
+    assert !bar.inside && bar.y == -1
+    let first = wmap(4, 2, bounds, 1.0, true, WPoint { x: 0.0, y: 2.0 })
+    assert first.inside && first.x == 0 && first.y == 0
+    let last = wmap(4, 2, bounds, 1.0, true, WPoint { x: 7.0, y: 5.99 })
+    assert last.inside && last.x == 3 && last.y == 1
+    let below = wmap(4, 2, bounds, 1.0, true, WPoint { x: -0.01, y: 6.0 })
+    assert !below.inside && below.x == -1 && below.y == 2
+    let pointer = ArcPointer {}
+    let keys: Vec<u8> = Vec.filled(256, 0)
+    wmouse(mut pointer, mut keys, bar, 1, 0, 0)
+    wmouse(mut pointer, mut keys, below, 3, 0, 0)
+    assert pointer.events.is_empty() && pointer.buttons == 0
+}
+
+test "window hidden pumps clear stale mouse events and only release each button once" {
+    provide { WindowKit } {
+        let win = wopen("hidden", 4, 2, false, false, false)?
+        defer window_close(move win)
+        let pointer = ArcPointer {}
+        let keys: Vec<u8> = Vec.filled(257, 0)
+        keys[256] = 0x77
+        let short: Vec<u8> = Vec.filled(255, 0x88)
+        let mode = false
+        assert !window_pump_input(win, mut short, mut mode, mut pointer)
+        assert short[0] == 0x88 && short[254] == 0x88
+        let at = WSpot { x: 2, y: 1, inside: true }
+        wmouse(mut pointer, mut keys, at, 25, 2, 0)
+        wmouse(mut pointer, mut keys, at, 26, 2, 0)
+        assert pointer.events.len() == 2 && pointer.events[1].message == 0x208
+        wmouse(mut pointer, mut keys, at, 1, 0, 0)
+        assert pointer.events.len() == 3 && keys[1] == 1
+        assert window_pump_input(win, mut keys, mut mode, mut pointer)
+        assert pointer.events.len() == 1 && pointer.events[0].message == 0x202
+        assert pointer.buttons == 0 && keys[1] == 0 && keys[256] == 0x77
+        assert window_pump_input(win, mut keys, mut mode, mut pointer)
+        assert pointer.events.is_empty() && !pointer.inside && keys[256] == 0x77
+    }
+}

@@ -1,0 +1,101 @@
+namespace presentation
+
+priv fn fake_output() -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(32808, 0)
+    data.put_u64_le(0, 10000000)
+    for i in 1..=4100 { data.put_u64_le(i * 8, i * 200000) }
+    data
+}
+
+priv fn fake_stats() -> str {
+    let text = "cache=hit spatial=false width=768 height=432 guest_status=0 frames=4100 stdout_bytes=32808 sleep_ns=0 run_ns=83000000000\n"
+    text.push("present_queued=1 present_calls=4100 present_submitted=4100 present_completed=4100 present_visible_count=4099 present_resizes=0 drawable_width=2304 drawable_height=1296\n")
+    text.push("present_depth_max=3 present_requests=4100 present_reused=4099 present_discard_ns=10\n")
+    text.push("present_ns=70000000000 drawable_wait_ns=45000000000 present_wait_ns=10 present_submit_ns=1000 present_gpu_ns=0 present_gpu_samples=0")
+    text
+}
+
+test "decode QPC span and one percent low" {
+    let data = fake_output()
+    let .Some(row) = checked(fake_stats(), data, 4100, 1, 84000000000) else { assert false; return }
+    assert row.values.len() == labels().len()
+    assert row.values[0] == 50000
+    assert row.values[2] == 20000000
+    assert row.values[4] == 50000
+    assert row.visible == 4099
+    assert row.hz == 10000000
+    data.put_u64_le(4100 * 8, 4100 * 200000 + 8200000)
+    let .Some(slow) = intervals(data, 4100, 83000000000) else { assert false; return }
+    assert slow[4] == 25000
+    assert slow[2] == 20000000
+}
+
+test "reject short, nonmonotonic or impossible guest clocks" {
+    let data = fake_output()
+    assert intervals(data, 4100, 1000).is_none()
+    assert intervals(data[0..32807], 4100, 83000000000).is_none()
+    data.put_u64_le(24, 400000)
+    assert intervals(data, 4100, 83000000000).is_none()
+    data.put_u64_le(24, 600000)
+    data.put_u64_le(0, 0)
+    assert intervals(data, 4100, 83000000000).is_none()
+}
+
+test "wrong mode, duplicate counter, slept, resized and undrained trials fail" {
+    let data = fake_output()
+    let stats = fake_stats()
+    assert checked(stats, data, 4100, 0, 84000000000).is_none()
+    assert checked("$stats frames=40", data, 4100, 1, 84000000000).is_none()
+    for field in ["present_submitted", "present_completed", "present_calls", "sleep_ns", "present_resizes", "drawable_width"] {
+        assert checked(stats.replace("$field=", "invalid="), data, 4100, 1, 84000000000).is_none()
+    }
+    assert checked(stats.replace("sleep_ns=0", "sleep_ns=1"), data, 4100, 1, 84000000000).is_none()
+    assert checked(stats.replace("present_completed=4100", "present_completed=4099"), data, 4100, 1, 84000000000).is_none()
+    assert checked(stats.replace("present_resizes=0", "present_resizes=2"), data, 4100, 1, 84000000000).is_none()
+    assert checked(stats.replace("present_depth_max=3", "present_depth_max=4"), data, 4100, 1, 84000000000).is_none()
+    assert checked(stats.replace("present_reused=4099", "present_reused=0"), data, 4100, 1, 84000000000).is_none()
+}
+
+test "each mode starts half of the randomized pairs" {
+    let sizes: Vec<u64> = [2, 12, 24]
+    for n in sizes {
+        let sequence = schedule(n)
+        let count: u64 = 0
+        for mode in sequence { assert mode <= 1; count += mode }
+        assert count == n / 2
+    }
+}
+
+test "paired ratios resample complete pairs and tolerate missing GPU samples" {
+    assert ratios([1, 3, 7, 2], [2, 6, 14, 4]) == "2000000\t2000000\t2000000"
+    assert ratios([0, 5], [1, 1]) == "NA\tNA\tNA"
+}
+
+test "visibility filters preserve complete pairs and tolerate window startup" {
+    assert visibility_group(0, 0) == "hidden"
+    assert visibility_group(4059, 4100) == "visible99"
+    assert visibility_group(4058, 4100) == "mixed"
+    assert visibility_group(1934, 4098) == "mixed"
+    assert visibility_group(0, 4100) == "mixed"
+    assert grouped(raw_header()).is_none()
+}
+
+test "offline analysis checks the schedule, skips warmups and keeps mode order" {
+    let raw = raw_header()
+    let order = schedule(2)
+    for pair in 0..=2 {
+        let first: u64 = if pair == 0 { 0 } else { order[pair - 1] }
+        for pos in 0..2 {
+            let mode = (first + pos) % 2
+            let visible: u64 = if pair == 0 { 4100 } else { 0 }
+            raw.push("$pair\t$pos\t$mode\t4100\t1000000\t640\t480\t$visible")
+            for _ in labels() { raw.push("\t${mode + 1}") }
+            raw.push("\n")
+        }
+    }
+    let result = grouped(raw) ?? ""
+    assert result.contains("hidden\t2\nvisible99\t0\nmixed\t0")
+    assert result.contains("guest_millihz\t2\t1\t2\t2000000")
+    assert grouped(raw.replace("640", "invalid")).is_none()
+    assert grouped(raw.replace("\n2\t", "\n1\t")).is_none()
+}

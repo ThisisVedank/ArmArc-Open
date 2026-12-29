@@ -1,0 +1,52 @@
+namespace library
+
+test "OneClick matches a local file URL and delegates only the UUID" {
+    provide { std.sys.MemFs } {
+        let uri = "file:///Games/My%20Game%20%231.exe"
+        let app = "/Applications/OneClick.app"
+        let config = "config.json"
+        let data = "{\"manualGames\":[{\"id\":\"10303000-0000-4000-ABCD-00112233AABB\",\"executablePath\":\"file:\\/\\/\\/Games\\/My%20Game%20%231.exe\",\"customArgs\":[\"--test\"],\"graphics\":\"dxmt\"}]}"
+        std.sys.Fs.write_atomic(config, data)?
+        let .Some(first) = manual_target(app, config, uri) else { assert false; return }
+        let .Some(cmd) = manual_command(first, first) else { assert false; return }
+        assert cmd.program == "/usr/bin/open" && cmd.args.len() == 3
+        assert cmd.args[0] == "-a" && cmd.args[1] == app
+        assert cmd.args[2] == "oneclick://play/manual/10303000-0000-4000-ABCD-00112233AABB"
+        assert manual_target(app, config, "file:///Elsewhere/My%20Game%20%231.exe").is_none()
+        assert manual_target(app, config, "https://example.com/Game.exe").is_none()
+        assert manual_target("OneClick.app", config, uri).is_none()
+        std.sys.Fs.write_atomic(config, "$data\n")?
+        let .Some(changed) = manual_target(app, config, uri) else { assert false; return }
+        assert manual_command(first, changed).is_none()
+        assert manual_command(first, ManualTarget { id: first.id.clone(), app: "/Elsewhere.app", revision: first.revision.clone() }).is_none()
+    }
+}
+
+test "OneClick ambiguous matches, duplicate IDs and invalid profiles stay unavailable" {
+    provide { std.sys.MemFs } {
+        let app = "/Applications/OneClick.app"
+        let config = "config.json"
+        let uri = "file:///Games/game.exe"
+        let id = "12345678-1234-1234-1234-123456789ABC"
+        let a = "{\"id\":\"$id\",\"executablePath\":\"$uri\"}"
+        let b = "{\"id\":\"22345678-1234-1234-1234-123456789ABC\",\"executablePath\":\"$uri\"}"
+        let c = "{\"id\":\"12345678-1234-1234-1234-123456789abc\",\"executablePath\":\"file:///Other.exe\"}"
+        assert manual_target(app, config, uri).is_none()
+        for data in ["[]", "{}", "{\"manualGames\":[]}", "{\"manualGames\":[$a,$b]}", "{\"manualGames\":[$a,$c]}",
+            "{\"manualGames\":[{\"id\":\"../unsafe\",\"executablePath\":\"$uri\"}]}"] {
+            std.sys.Fs.write_atomic(config, data)?
+            assert manual_target(app, config, uri).is_none()
+        }
+        for bad in ["", "12345678_1234-1234-1234-123456789abc", "12345678-1234-1234-1234-123456789abz", "$id/extra", "$id?"] {
+            assert !manual_id(bad)
+        }
+    }
+}
+
+test "OneClick profile selection does not survive game changes" {
+    let state = catalogue("/app", ["/Games/a.exe", "/Games/b.exe"])
+    select_game(mut state, 2)
+    state.manual = .Some(ManualTarget { app: "/Applications/OneClick.app", id: "12345678-1234-1234-1234-123456789ABC", revision: "abc" })
+    select_game(mut state, 3)
+    assert state.manual.is_none()
+}

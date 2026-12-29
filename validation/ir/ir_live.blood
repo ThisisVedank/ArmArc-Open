@@ -1,0 +1,63 @@
+namespace engine
+
+// Recompute flag demand independently from successor edges. Do not use
+// XGraph.flags to decide which compiler outputs the oracle can ignore.
+priv fn ir_before(op: XIns, after: u64) -> u64 {
+    match op.kind {
+        "adc" | "sbb" => 1,
+        "cmp" | "test" | "and" | "xor" | "or" | "add" | "sub" | "neg" | "rdrand" |
+        "comiss" | "comisd" | "ucomiss" | "ucomisd" => 0,
+        "mul" | "imul" => after & 0xc4,
+        "bt" => after & 0x8c4,
+        "inc" | "dec" => after & 1,
+        "jcc" | "cmovcc" | "setcc" => {
+            let masks = [0x800u64, 1, 0x40, 0x41, 0x80, 4, 0x880, 0x8c0]
+            after | masks[op.cc / 2]
+        },
+        "shl" | "shr" | "sar" | "rol" | "ror" | "shld" | "shrd" => {
+            let arg = if op.kind == "shld" || op.kind == "shrd" { op.aux } else { op.src }
+            if arg.tag != 2 { return after }
+            let count = arg.value % if op.dst.width == 8 { 64 } else { 32 }
+            if count == 0 || count >= op.dst.width * 8 { return after }
+            let keep = if op.kind == "rol" || op.kind == "ror" { 0xc4u64 } else { 0u64 }
+            if count != 1 { keep |= 0x800 }
+            after & keep
+        },
+        _ => after
+    }
+}
+
+priv fn ir_live_in(graph: XGraph) -> Vec<u64> {
+    let n = graph.ops.len()
+    let before: Vec<u64> = Vec.filled(n, 0)
+    let changed = true
+    while changed {
+        changed = false
+        for distance in 0..n {
+            let i = n - distance - 1
+            let op = graph.ops[i]
+            let after: u64 = 0
+            if op.kind == "call" || op.kind == "ret" || op.kind == "int3" {
+                after = IR_STATUS_FLAGS
+            } else {
+                if op.kind != "jmp" {
+                    if i + 1 < n && graph.ops[i + 1].pc == op.pc + op.size { after = before[i + 1] }
+                    else { after = IR_STATUS_FLAGS }
+                }
+                if op.kind == "jmp" || op.kind == "jcc" || op.kind == "loop" {
+                    if op.dst.tag != 2 { after = IR_STATUS_FLAGS }
+                    else {
+                        if graph.pcmap.lookup(op.dst.value) is .Some(target) { after |= before[target] }
+                        else { after = IR_STATUS_FLAGS }
+                    }
+                }
+            }
+            let live = ir_before(op, after)
+            if live != before[i] {
+                changed = true
+                before[i] = live
+            }
+        }
+    }
+    before
+}

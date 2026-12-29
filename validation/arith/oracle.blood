@@ -1,0 +1,394 @@
+namespace engine
+
+// Optional native differential harness. Each vector has six little-endian
+// words: destination, source, auxiliary, RAX, RDX and input flags. Both
+// binaries return destination, RAX, RDX and flags for every operation.
+priv const N: u64 = 4096
+
+priv fn mask(w: u64) -> u64 {
+    match w {
+        1 => 255,
+        2 => 65535,
+        4 => 0xffffffff,
+        _ => std.u64.MAX
+    }
+}
+
+priv fn inputs(w: u64, divide: bool) -> Vec<u8> {
+    let rand = std.rand.seeded(425679)
+    let data = std.bytes.Bytes.with_capacity(48 * N)
+    let m = mask(w)
+    let sign = m / 2 + 1
+    // Try each pair of boundary values with both incoming CF states,
+    // then use deterministic pseudorandom values for the remaining cases.
+    let values = [0u64, 1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 254, 255,
+                  32766, 32767, 32768, 32769, 65534, 65535, 0x7fffffff, 0x80000000, 0xffffffff,
+                  sign - 2, sign - 1, sign, sign + 1, sign + 2, m - 2, m - 1, m]
+    for i in 0..N {
+        let a = if i < values.len() * values.len() * 2 { values[i / (2 * values.len())] } else { rand.next() }
+        let b = if i < values.len() * values.len() * 2 { values[(i / 2) % values.len()] } else { rand.next() }
+        let c = if i < 100 { i } else { rand.next() }
+        let lo = rand.next()
+        let hi = rand.next()
+        let flags = (rand.next() & ((AM_ALL - 1) | 1024)) | (i % 2)
+        if divide {
+            // Keep the high half well below the divisor magnitude. A
+            // divide exception would end the whole x86 oracle process.
+            // Negative fault vectors run in the separate ARM-only suite.
+            a = (a & (sign / 4 - 1)) | (sign / 2)
+            if i % 2 == 0 { a = (std.u64.MAX - a + 1) & m }
+            hi = hi & (sign / 8 - 1)
+            if i % 4 >= 2 { hi = (m - hi) & m }
+            if w == 1 {
+                lo = (lo & 0xffffffffffff00ff) | (hi * 256)
+            }
+        }
+        data.push_u64_le(a & m)
+        data.push_u64_le(b & m)
+        data.push_u64_le(c & m)
+        data.push_u64_le(lo)
+        data.push_u64_le(hi)
+        data.push_u64_le(flags)
+    }
+    data.into_vec()
+}
+
+priv fn single_ops() -> Vec<XIns> {
+    let ops: Vec<XIns> = []
+    for w in [1u64, 2, 4, 8] {
+        let arg = XArg { tag: 1, width: w, reg: 8 }
+        let kinds = ["mov", "not", "bswap", "add", "adc", "sub", "sbb", "cmp", "inc", "dec", "neg",
+                     "and", "or", "xor", "test", "shl", "shr", "sar", "shld", "shrd", "rol", "ror",
+                     "imul", "mul", "idiv", "div"]
+        for k in kinds {
+            if k == "bswap" && w < 4 { continue }
+            if (k == "shld" || k == "shrd") && w < 2 { continue }
+            let implicit = k == "mul" || k == "imul" || k == "div" || k == "idiv"
+            let double = k == "shld" || k == "shrd"
+            let src = if implicit { XArg {} } else { arg }
+            let aux = if double { arg } else { XArg {} }
+            ops.push(XIns { pc:0, size:1, kind:k.clone(), dst:arg, src, aux })
+        }
+        if w >= 2 {
+            ops.push(XIns { pc:0, size:1, kind:"bt", dst:arg, src:arg })
+            for sw in [1u64, 2, 4] {
+                if sw >= w { continue }
+                let source = XArg { tag:1, reg:9, width:sw }
+                ops.push(XIns { pc:0, size:1, kind:"movsx", dst:arg, src:source })
+                ops.push(XIns { pc:0, size:1, kind:"movzx", dst:arg, src:source })
+            }
+            ops.push(XIns { pc:0, size:1, kind:"imul", dst:arg, src:arg })
+            ops.push(XIns { pc:0, size:1, kind:"imul", dst:arg, src:arg, aux:arg })
+            let k = if w == 2 { "cwd" } else if w == 4 { "cdq" } else { "cqo" }
+            ops.push(XIns { pc:0, size:1, kind: move k, dst:arg })
+        }
+        for cc in 0..16 {
+            ops.push(XIns { pc:0, size:1, kind:if w == 1 { "setcc" } else { "cmovcc" }, dst:arg, src:arg, cc })
+        }
+    }
+    ops
+}
+
+priv struct OracleCase {
+    first: XIns
+    follower: Option<XIns> = .None
+}
+
+priv fn cases(paired: bool) -> Vec<OracleCase> {
+    let result: Vec<OracleCase> = []
+    if !paired {
+        for op in single_ops() { result.push(OracleCase { first: op.clone() }) }
+        return result
+    }
+    // R8 and R9 provide the compare inputs. Every fused pair writes
+    // RAX, so the comparison includes all surrounding bytes and tests
+    // the upper half of EAX on a false CMOV.
+    for k in ["cmp", "test"] {
+        for width in [1u64, 2, 4, 8] {
+            let dst = XArg { tag:1, reg:8, width }
+            let src = XArg { tag:1, reg:9, width }
+            for cc in 0..16 {
+                for size in [0u64, 1, 2, 4, 8] {
+                    let first = XIns { pc:0, size:1, kind:k.clone(), dst, src }
+                    let next = if size < 2 {
+                        let byte = XArg { tag:if size == 0 { 4 } else { 1 }, reg:0, width:1 }
+                        XIns { pc:1, size:1, kind:"setcc", dst:byte, cc }
+                    } else {
+                        let ax = XArg { tag:1, reg:0, width:size }
+                        let dx = XArg { tag:1, reg:2, width:size }
+                        XIns { pc:1, size:1, kind:"cmovcc", dst:ax, src:dx, cc }
+                    }
+                    result.push(OracleCase { first, follower:.Some(move next) })
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn xop(mut s: str, op: XIns) {
+    let w = op.dst.width
+    let size = if w == 1 { "b" } else if w == 2 { "w" } else if w == 4 { "l" } else { "q" }
+    let ext = if w == 1 { "b" } else if w == 2 { "w" } else if w == 4 { "d" } else { "" }
+    let k = op.kind.clone()
+    let condition = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+    match k {
+        "movsx" | "movzx" => {
+            let sw = op.src.width
+            let sm = if sw == 1 { "b" } else if sw == 2 { "w" } else { "l" }
+            let sr = if sw == 1 { "b" } else if sw == 2 { "w" } else { "d" }
+            let sig = if k == "movsx" { "s" } else { "z" }
+            if sw == 4 && k == "movzx" { s.push("    movl %r9d, %r8d\n") }
+            else { s.push("    mov$sig$sm$size %r9$sr, %r8$ext\n") }
+        },
+        "setcc" => {
+            let reg = if op.dst.tag == 4 { "ah" } else if op.dst.reg == 0 { "al" } else { "r8b" }
+            s.push("    set${condition[op.cc]} %$reg\n")
+        },
+        "cmovcc" => {
+            let regs = if op.dst.reg == 0 {
+                match w { 2 => "%dx, %ax", 4 => "%edx, %eax", _ => "%rdx, %rax" }
+            } else { "%r9$ext, %r8$ext" }
+            s.push("    cmov${condition[op.cc]}$size $regs\n")
+        },
+        "cwd" | "cdq" | "cqo" => s.push("    $k\n"),
+        "not" | "neg" | "bswap" | "inc" | "dec" | "mul" | "idiv" | "div" => s.push("    $k$size %r8$ext\n"),
+        "imul" => {
+            if op.src.tag == 0 { s.push("    imul$size %r8$ext\n") }
+            else if op.aux.tag == 0 { s.push("    imul$size %r9$ext, %r8$ext\n") }
+            else { s.push("    movq %r9, %r8\n    imul$size %r10$ext, %r8$ext\n") }
+        },
+        "shld" | "shrd" => s.push("    movq %r10, %rcx\n    $k$size %cl, %r9$ext, %r8$ext\n"),
+        "shl" | "shr" | "sar" | "rol" | "ror" => s.push("    movq %r9, %rcx\n    $k$size %cl, %r8$ext\n"),
+        _ => s.push("    $k$size %r9$ext, %r8$ext\n")
+    }
+}
+
+priv fn generate(arm: bool, ops: [OracleCase], live: u64) -> str {
+    let s = ".text\n.globl _main\n_main:\n"
+    if arm {
+        s.push(r#"    stp x29, x30, [sp, #-80]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x25, x26, [sp, #48]
+    sub sp, sp, #32
+    mov x19, sp
+    adrp x21, Loutput@PAGE
+    add x21, x21, Loutput@PAGEOFF
+"#)
+    } else {
+        s.push(r#"    pushq %rbp
+    movq %rsp, %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    leaq Loutput(%rip), %r13
+"#)
+    }
+    for i in 0..ops.len() {
+        let op = ops[i].first
+        let w = op.dst.width
+        let k = op.kind.clone()
+        let source = if k == "idiv" { "Lsigned$w" } else if k == "div" { "Lunsigned$w" } else { "Ldata$w" }
+        if arm {
+            s.push("    adrp x20, $source@PAGE\n    add x20, x20, $source@PAGEOFF\n    mov x22, #$N\nLloop$i:\n")
+            s.push(r#"    ldp x0, x1, [x20]
+    ldp x2, x3, [x20, #16]
+    ldp x4, x25, [x20, #32]
+    str x3, [x19]
+    str x4, [x19, #16]
+    mov x8, #4242
+"#)
+            if ops[i].follower is .Some(next) {
+                assert fused_select(mut s, op, next)
+            } else {
+                assert arm_math_mask(mut s, op, live)
+            }
+            if k == "setcc" {
+                s.push("    mov w11, #0\n")
+                assert arm_jump_false(mut s, op.cc)
+                s.push("    mov w11, #1\n91:\n    cmp w11, w0\n    b.ne Lfault\n")
+            }
+            s.push(r#"    mov x3, #4242
+    cmp x8, x3
+    b.ne Lfault
+    ldr x3, [x19]
+    ldr x4, [x19, #16]
+    stp x0, x3, [x21], #16
+    stp x4, x25, [x21], #16
+    add x20, x20, #48
+    subs x22, x22, #1
+"#)
+            s.push("    b.ne Lloop$i\n")
+        } else {
+            s.push("    leaq $source(%rip), %r12\n    leaq ${source}End(%rip), %r14\nLloop$i:\n")
+            s.push(r#"    movq 0(%r12), %r8
+    movq 8(%r12), %r9
+    movq 16(%r12), %r10
+    movq 24(%r12), %rax
+    movq 32(%r12), %rdx
+    pushq 40(%r12)
+    popfq
+"#)
+            xop(mut s, op)
+            if ops[i].follower is .Some(next) { xop(mut s, next) }
+            s.push(r#"    pushfq
+    popq %r11
+    movq %r8, (%r13)
+    movq %rax, 8(%r13)
+    movq %rdx, 16(%r13)
+    movq %r11, 24(%r13)
+    addq $48, %r12
+    addq $32, %r13
+    cmpq %r14, %r12
+"#)
+            s.push("    jne Lloop$i\n")
+        }
+    }
+    let bytes = 32 * N * ops.len()
+    if arm {
+        s.push(r#"    mov x0, #1
+    adrp x1, Loutput@PAGE
+    add x1, x1, Loutput@PAGEOFF
+    sub x2, x21, x1
+    bl _write
+    mov w0, #0
+    b Ldone
+Lfault:
+    mov w0, #124
+Ldone:
+"#)
+        s.push(r#"    add sp, sp, #32
+    ldp x25, x26, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #80
+    ret
+"#)
+    } else {
+        // popfq can set DF in a test. Restore the C ABI before _write.
+        s.push(r#"    movq $1, %rdi
+    leaq Loutput(%rip), %rsi
+    movq %r13, %rdx
+    subq %rsi, %rdx
+    cld
+    callq _write
+    xorl %eax, %eax
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    ret
+"#)
+    }
+    s.push(".data\n.p2align 4\n")
+    for w in [1u64, 2, 4, 8] {
+        for prefix in ["data", "signed", "unsigned"] {
+            s.push("L$prefix$w:\n    .incbin \"$prefix$w.bin\"\nL$prefix${w}End:\n")
+        }
+    }
+    s.push(".zerofill __DATA,__bss,Loutput,$bytes,4\n")
+    s
+}
+
+priv fn compare(ops: [OracleCase], live: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let intel = std.sys.Fs.read("intel.out")?
+    let arm = std.sys.Fs.read("arm.out")?
+    assert intel.len() == 32 * N * ops.len() && arm.len() == intel.len()
+    let errors: u64 = 0
+    let total: u64 = 0
+    for i in 0..ops.len() {
+        let op = ops[i].first
+        let k = op.kind.clone()
+        let w = op.dst.width
+        let source = if k == "idiv" { "signed" } else if k == "div" { "unsigned" } else { "data" }
+        let inputs = std.sys.Fs.read("$source$w.bin")?
+        let first = true
+        let result_mask = match k {
+            "cmp" | "test" | "cwd" | "cdq" | "cqo" | "div" | "idiv" | "mul" => 0u64,
+            "imul" => if op.src.tag == 0 { 0u64 } else { mask(w) },
+            _ => mask(w)
+        }
+        // DIV has no defined result flags. MUL defines only CF and OF.
+        // Compare only the intersection with the emitter's live bits.
+        let relevant = match k {
+            "bt" => AM_CF,
+            "mul" | "imul" => AM_CF | AM_OF,
+            "idiv" | "div" => 0u64,
+            _ => AM_ALL
+        }
+        let double = k == "shld" || k == "shrd"
+        let shift = double || k == "shl" || k == "shr" || k == "sar" || k == "rol" || k == "ror"
+        for j in 0..N {
+            let p = (i * N + j) * 32
+            // Every operation preserves DF regardless of flag liveness.
+            let flags = (relevant & live) | 1024
+            if shift {
+                let at = j * 48 + if double { 16 } else { 8 }
+                let count = std.bytes.load_u64_le(inputs, at) & if w == 8 { 63 } else { 31 }
+                if count > 1 { flags = flags & ~AM_OF }
+                if (k == "shl" || k == "shr") && count >= w * 8 { flags = flags & ~AM_CF }
+                if double && count > w * 8 { continue }
+            }
+            total += 1
+            let masks = [result_mask, std.u64.MAX, std.u64.MAX, flags]
+            for q in 0..4 {
+                let a = std.bytes.load_u64_le(intel,p+q*8)
+                let b = std.bytes.load_u64_le(arm,p+q*8)
+                if (a & masks[q]) != (b & masks[q]) {
+                    errors += 1
+                    if first {
+                        if ops[i].follower is .Some(next) {
+                            std.sys.Stdio.write_out("follower=${next.kind} cc=${next.cc} width=${next.dst.width} tag=${next.dst.tag}\n")?
+                        }
+                        let x = std.bytes.load_u64_le(inputs,j*48)
+                        let y = std.bytes.load_u64_le(inputs,j*48+8)
+                        let z = std.bytes.load_u64_le(inputs,j*48+16)
+                        let fl = std.bytes.load_u64_le(inputs,j*48+40)
+                        std.sys.Stdio.write_out("FAIL $i k=$k w=$w cc=${op.cc} case=$j field=$q x=$x y=$y z=$z fl=$fl x86=$a arm=$b mask=${masks[q]} diff=${(a^b)&masks[q]}\n")?
+                        first = false
+                    }
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out("oracle cases=$total errors=$errors operations=${ops.len()} live=$live\n")?
+    if errors == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "pairs" {
+        let pairs = cases(true)
+        std.sys.write_text("intel.s", generate(false, pairs, 0))?
+        std.sys.write_text("arm.s", generate(true, pairs, 0))?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "compare-pairs" { return compare(cases(true), 0)? }
+    let ops = cases(false)
+    if args.len() == 2 {
+        let input: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(live) = input else { return 2 }
+        if args[0] == "compare" { return compare(ops, live)? }
+        if args[0] != "emit" { return 2 }
+        std.sys.write_text("arm.s", generate(true, ops, live))?
+        return 0
+    }
+    if args.len() != 1 || args[0] != "prepare" { return 2 }
+    for w in [1u64, 2, 4, 8] {
+        std.sys.Fs.write("data$w.bin", inputs(w, false))?
+        let data = inputs(w, true)
+        std.sys.Fs.write("signed$w.bin", data)?
+        // Bound the unsigned high half separately, including AH for DIVB.
+        for j in 0..N {
+            let p = j * 48
+            let at = if w == 1 { p + 25 } else { p + 32 }
+            data[at + w - 1] = data[at + w - 1] & 15
+        }
+        std.sys.Fs.write("unsigned$w.bin", data)?
+    }
+    std.sys.write_text("intel.s", generate(false, ops, AM_ALL))?
+    0
+}

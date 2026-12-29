@@ -1,0 +1,31 @@
+name: Steam library checks
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Windows PowerShell fixtures
+        shell: powershell
+        run: ./scripts/Test-ArmArcSteam.ps1 -RequireInstalled
+      - name: PowerShell Core fixtures
+        shell: pwsh
+        run: ./scripts/Test-ArmArcSteam.ps1 -RequireInstalled
+  library:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: ./scripts/desktop.sh
+      - run: ./scripts/steam-smoke.sh
+      - run: ./scripts/library.sh --test-export
+      - run: cd library && ../.tools/blood test --release
+      - run: cd compat && ../.tools/blood test --release

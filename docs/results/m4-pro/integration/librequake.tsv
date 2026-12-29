@@ -1,0 +1,9 @@
+series	position	route	feature_level	frames	seconds	internal_fps	verdict
+calibration	1	winecx-wined3d-vulkan	9_3	4528	38.2	118.6	accepted
+calibration	2	winecx-dxmt	11_0	4528	38.1	118.9	accepted
+repeat1	1	winecx-dxmt	11_0	4528	12.0	377.3	accepted
+repeat1	2	winecx-wined3d-vulkan	9_3	4528	15.2	298.3	accepted
+repeat2	1	winecx-wined3d-vulkan	9_3	4528	37.8	119.6	accepted
+repeat2	2	winecx-dxmt	11_0	4528	37.8	119.6	accepted
+recheck	1	armarc	NA	NA	NA	NA	rejected-tls
+recheck	2	wine-devel	9_3	NA	NA	NA	rejected-framebuffer

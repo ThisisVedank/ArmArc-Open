@@ -1,0 +1,125 @@
+namespace optimizer
+
+priv fn warm_budget() -> u64 {
+    100000
+}
+
+// ---------------------------------------------------------------------------
+// Warm execution: medium basic blocks (~16 guest instructions/loop block)
+// ---------------------------------------------------------------------------
+
+pub fn bench_medium_map_dispatch(mut b: std.perf.Bencher) -> u64 {
+    let ops = medium_block_program(400)
+    let prog = prepare_map(ops)
+    let acc: u64 = 0
+    while b.step() {
+        let res = run_map(prog, warm_budget())
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}
+
+pub fn bench_medium_indexed_dispatch(mut b: std.perf.Bencher) -> u64 {
+    let ops = medium_block_program(400)
+    let prog = prepare_indexed(ops)
+    let acc: u64 = 0
+    while b.step() {
+        let res = run_indexed(prog, warm_budget())
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}
+
+pub fn bench_medium_block_linked(mut b: std.perf.Bencher) -> u64 {
+    let ops = medium_block_program(400)
+    let prog = prepare_blocks(ops)
+    let acc: u64 = 0
+    while b.step() {
+        let res = run_linked(prog, warm_budget())
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Warm execution: branch-heavy workload (~2-4 guest instructions/block)
+// ---------------------------------------------------------------------------
+
+pub fn bench_branchy_map_dispatch(mut b: std.perf.Bencher) -> u64 {
+    let ops = branchy_program(600)
+    let prog = prepare_map(ops)
+    let acc: u64 = 0
+    while b.step() {
+        let res = run_map(prog, warm_budget())
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}
+
+pub fn bench_branchy_indexed_dispatch(mut b: std.perf.Bencher) -> u64 {
+    let ops = branchy_program(600)
+    let prog = prepare_indexed(ops)
+    let acc: u64 = 0
+    while b.step() {
+        let res = run_indexed(prog, warm_budget())
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}
+
+pub fn bench_branchy_block_linked(mut b: std.perf.Bencher) -> u64 {
+    let ops = branchy_program(600)
+    let prog = prepare_blocks(ops)
+    let acc: u64 = 0
+    while b.step() {
+        let res = run_linked(prog, warm_budget())
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Cold preparation overhead and cold one-shot (prepare + short execute)
+// ---------------------------------------------------------------------------
+
+pub fn bench_prepare_map(mut b: std.perf.Bencher) -> u64 {
+    let ops = branchy_program(600)
+    let acc: u64 = 0
+    while b.step() {
+        let prog = prepare_map(ops)
+        acc = acc.wrapping_add(prog.ops.len().black_box())
+    }
+    acc
+}
+
+pub fn bench_prepare_blocks(mut b: std.perf.Bencher) -> u64 {
+    let ops = branchy_program(600)
+    let acc: u64 = 0
+    while b.step() {
+        let prog = prepare_blocks(ops)
+        acc = acc.wrapping_add(prog.blocks.len().black_box())
+    }
+    acc
+}
+
+pub fn bench_cold_oneshot_map(mut b: std.perf.Bencher) -> u64 {
+    let ops = medium_block_program(20)
+    let acc: u64 = 0
+    while b.step() {
+        let prog = prepare_map(ops)
+        let res = run_map(prog, 1000)
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}
+
+pub fn bench_cold_oneshot_linked(mut b: std.perf.Bencher) -> u64 {
+    let ops = medium_block_program(20)
+    let acc: u64 = 0
+    while b.step() {
+        let prog = prepare_blocks(ops)
+        let res = run_linked(prog, 1000)
+        acc = acc.wrapping_add(res.checksum.black_box())
+    }
+    acc
+}

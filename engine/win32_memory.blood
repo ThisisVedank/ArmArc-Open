@@ -1,0 +1,106 @@
+namespace engine
+
+// A span uses absolute addresses until every page has been validated.
+// The return value is an offset into the host-owned guest image.
+priv fn win_span(base: u64, length: u64, perms: [u8], address: u64, count: u64, access: u8) -> Option<u64> {
+    if address < base || count == 0 || count - 1 > std.u64.MAX - address { return .None }
+    let start = address - base
+    if start >= length || count > length - start { return .None }
+    let last = (start + count - 1) / 4096
+    if last >= perms.len() { return .None }
+    for page in start / 4096..last + 1 {
+        if (perms[page] & access) != access { return .None }
+    }
+    .Some(start)
+}
+
+priv fn win_put32(mut bytes: [u8], off: u64, value: u64) {
+    std.bytes.store_u32_le_slice(mut bytes, off, (value & WIN_MASK).to_u32())
+}
+
+priv fn win_put64(mut bytes: [u8], off: u64, value: u64) {
+    std.bytes.store_u64_le_slice(mut bytes, off, value)
+}
+
+priv const WIN_MASK: u64 = 0xffffffff
+
+// The caller validates the entire argument area before decoding arguments.
+// A CALL pushed an 8-byte return VA followed by 32 bytes of home space.
+priv fn win_arg(regs: [u64], memory: [u8], i: u64) -> u64 {
+    match i {
+        0 => regs[1],
+        1 => regs[2],
+        2 => regs[8],
+        3 => regs[9],
+        _ => std.bytes.load_u64_le(memory, regs[4] - regs[XBASE] + 8 + 8 * i),
+    }
+}
+
+priv fn win_text(base: u64, memory: [u8], perms: [u8], ptr: u64) -> Option<str> {
+    let .Some(start) = win_span(base, memory.len(), perms, ptr, 1, 1) else { return .None }
+    let limit = std.num.min(memory.len() - start, 1024)
+    for i in 0..limit {
+        let at = start + i
+        if at / 4096 >= perms.len() || (perms[at / 4096] & 1) == 0 { return .None }
+        if memory[at] == 0 { return .Some(std.text.from_utf8_lossy(memory[start..at])) }
+    }
+    .None
+}
+
+priv fn win_command_size(command: str) -> u64 {
+    let units: u64 = 1
+    for cp in command.chars() {
+        units += if cp > 65535 { 2 } else { 1 }
+    }
+    units * 2
+}
+
+priv fn win_put_command(mut memory: [u8], at: u64, command: str) {
+    let pos = at
+    for cp in command.chars() {
+        let unit = cp.to_u64()
+        if unit > 65535 {
+            let wide = unit - 65536
+            unit = 0xdc00 + (wide & 1023)
+            let high = 0xd800 + (wide >> 10u64)
+            memory[pos] = (high & 255).to_u8()
+            memory[pos + 1] = (high / 256).to_u8()
+            pos += 2
+        }
+        memory[pos] = (unit & 255).to_u8()
+        memory[pos + 1] = (unit / 256).to_u8()
+        pos += 2
+    }
+    memory[pos] = 0
+    memory[pos + 1] = 0
+}
+
+// Validate each UTF-16 unit, including strings that start on the last byte
+// of a readable page. Isolated surrogates are never passed to the host.
+priv fn win_text_w(base: u64, memory: [u8], perms: [u8], ptr: u64) -> Option<str> {
+    let .Some(start) = win_span(base, memory.len(), perms, ptr, 2, 1) else { return .None }
+    let limit = std.num.min((memory.len() - start) / 2, 1024)
+    let text = ""
+    let high: u32 = 0
+    for i in 0..limit {
+        let offset = start + i * 2
+        let page = offset / 4096
+        let last = (offset + 1) / 4096
+        if last >= perms.len() || (perms[page] & perms[last] & 1) == 0 { return .None }
+        let cp = std.bytes.load_u16_le(memory, offset).to_u32()
+        if high != 0 {
+            if cp < 0xdc00 || cp > 0xdfff { return .None }
+            cp = 0x10000 + (high - 0xd800) * 1024 + (cp - 0xdc00)
+            high = 0
+        } else if cp >= 0xd800 && cp <= 0xdbff {
+            high = cp
+            continue
+        } else if cp >= 0xdc00 && cp <= 0xdfff {
+            return .None
+        } else if cp == 0 {
+            return .Some(move text)
+        }
+        std.text.push_scalar(mut text, cp)
+    }
+    .None
+}

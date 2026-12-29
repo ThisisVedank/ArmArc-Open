@@ -1,0 +1,456 @@
+namespace optimizer
+
+/// Guest architectural state shared by all three execution engines.
+@derive(Copy, Eq)
+pub struct Cpu {
+    pub r0: u32
+    pub r1: u32
+    pub r2: u32
+    pub r3: u32
+    pub r4: u32
+    pub r5: u32
+    pub r6: u32
+    pub r7: u32
+    pub flag_eq: bool
+    pub flag_lt_s: bool
+    pub flag_lt_u: bool
+}
+
+pub fn cpu_new() -> Cpu {
+    Cpu {
+        r0: 0,
+        r1: 0,
+        r2: 0,
+        r3: 0,
+        r4: 0,
+        r5: 0,
+        r6: 0,
+        r7: 0,
+        flag_eq: false,
+        flag_lt_s: false,
+        flag_lt_u: false,
+    }
+}
+
+@inline
+priv fn read_reg(cpu: Cpu, reg: u64) -> u32 {
+    match reg {
+        0 => cpu.r0,
+        1 => cpu.r1,
+        2 => cpu.r2,
+        3 => cpu.r3,
+        4 => cpu.r4,
+        5 => cpu.r5,
+        6 => cpu.r6,
+        _ => cpu.r7,
+    }
+}
+
+@inline
+priv fn write_reg(mut cpu: Cpu, reg: u64, value: u32) {
+    match reg {
+        0 => cpu.r0 = value,
+        1 => cpu.r1 = value,
+        2 => cpu.r2 = value,
+        3 => cpu.r3 = value,
+        4 => cpu.r4 = value,
+        5 => cpu.r5 = value,
+        6 => cpu.r6 = value,
+        _ => cpu.r7 = value,
+    }
+}
+
+@inline
+priv fn eval_cond(cpu: Cpu, kind: OpKind) -> bool {
+    match kind {
+        .Jmp => true,
+        .Je => cpu.flag_eq,
+        .Jne => !cpu.flag_eq,
+        .Jb => cpu.flag_lt_u,
+        .Jae => !cpu.flag_lt_u,
+        .Jbe => cpu.flag_lt_u || cpu.flag_eq,
+        .Ja => !cpu.flag_lt_u && !cpu.flag_eq,
+        .Jl => cpu.flag_lt_s,
+        .Jge => !cpu.flag_lt_s,
+        .Jle => cpu.flag_lt_s || cpu.flag_eq,
+        .Jg => !cpu.flag_lt_s && !cpu.flag_eq,
+        _ => false,
+    }
+}
+
+@inline
+priv fn exec_non_term(mut cpu: Cpu, kind: OpKind, dst: u64, src: u64, imm: u32) {
+    let rhs = if src == 8 { imm } else { read_reg(cpu, src) }
+    match kind {
+        .Mov => write_reg(mut cpu, dst, rhs),
+        .Add => write_reg(mut cpu, dst, read_reg(cpu, dst).wrapping_add(rhs)),
+        .Sub => write_reg(mut cpu, dst, read_reg(cpu, dst).wrapping_sub(rhs)),
+        .Xor => write_reg(mut cpu, dst, read_reg(cpu, dst) ^ rhs),
+        .And => write_reg(mut cpu, dst, read_reg(cpu, dst) & rhs),
+        .Or => write_reg(mut cpu, dst, read_reg(cpu, dst) | rhs),
+        .Imul => write_reg(mut cpu, dst, read_reg(cpu, dst).wrapping_mul(rhs)),
+        .Inc => write_reg(mut cpu, dst, read_reg(cpu, dst).wrapping_add(1)),
+        .Dec => write_reg(mut cpu, dst, read_reg(cpu, dst).wrapping_sub(1)),
+        .Cmp => {
+            let lhs = read_reg(cpu, dst)
+            cpu.flag_eq = lhs == rhs
+            cpu.flag_lt_u = lhs < rhs
+            cpu.flag_lt_s = (lhs ^ 0x80000000) < (rhs ^ 0x80000000)
+        },
+        .Test => {
+            let res = read_reg(cpu, dst) & rhs
+            cpu.flag_eq = res == 0
+            cpu.flag_lt_u = false
+            cpu.flag_lt_s = res >= 0x80000000
+        },
+        _ => {},
+    }
+}
+
+priv fn cpu_checksum(cpu: Cpu) -> u64 {
+    let acc: u64 = 0xcbf29ce484222325
+    let regs: Vec<u32> = [cpu.r0, cpu.r1, cpu.r2, cpu.r3, cpu.r4, cpu.r5, cpu.r6, cpu.r7]
+    for r in regs {
+        acc = (acc ^ r.to_u64()).wrapping_mul(0x100000001b3)
+    }
+    acc
+}
+
+priv fn finish_result(cpu: Cpu, steps: u64, timed_out: bool) -> RunResult {
+    RunResult {
+        eax: cpu.r0,
+        checksum: cpu_checksum(cpu),
+        steps,
+        timed_out,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine 1: Per-instruction Map<u64, u64> PC dispatch
+// ---------------------------------------------------------------------------
+
+pub struct MapProgram {
+    pub entry_pc: u64
+    pub ops: Vec<Instr>
+    pub pc_index: Map<u64, u64>
+}
+
+pub fn prepare_map(ops: [Instr]) -> MapProgram {
+    let copied: Vec<Instr> = Vec.with_capacity(ops.len())
+    let pc_index: Map<u64, u64> = Map.new()
+    for i in 0..ops.len() {
+        let op = ops[i]
+        pc_index.insert(op.pc, i)
+        copied.push(op)
+    }
+    let entry_pc = if copied.is_empty() { 0 } else { copied[0].pc }
+    MapProgram { entry_pc, ops: copied, pc_index }
+}
+
+pub fn run_map(prog: MapProgram, budget: u64) -> RunResult {
+    let cpu = cpu_new()
+    let pc = prog.entry_pc
+    let steps: u64 = 0
+    while true {
+        if steps >= budget {
+            return finish_result(cpu, steps, true)
+        }
+        let .Some(idx) = prog.pc_index.lookup(pc) else {
+            return finish_result(cpu, steps, true)
+        }
+        let op = prog.ops[idx]
+        steps += 1
+        if op.kind == .Ret {
+            return finish_result(cpu, steps, false)
+        }
+        if is_branch(op.kind) {
+            pc = if eval_cond(cpu, op.kind) { op.target_pc } else { op.pc + op.size }
+        } else {
+            exec_non_term(mut cpu, op.kind, op.dst, op.src, op.imm)
+            pc = op.pc + op.size
+        }
+    }
+    finish_result(cpu, steps, true)
+}
+
+// ---------------------------------------------------------------------------
+// Engine 2: Per-instruction direct-indexed dispatch (no per-step hash lookup)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct IndexedOp {
+    pub kind: OpKind
+    pub dst: u64
+    pub src: u64
+    pub imm: u32
+    pub next_idx: u64
+    pub target_idx: u64
+}
+
+pub struct IndexedProgram {
+    pub entry_idx: u64
+    pub ops: Vec<IndexedOp>
+}
+
+pub fn prepare_indexed(ops: [Instr]) -> IndexedProgram {
+    let pc_index: Map<u64, u64> = Map.new()
+    for i in 0..ops.len() {
+        pc_index.insert(ops[i].pc, i)
+    }
+    let missing = std.u64.MAX
+    let out: Vec<IndexedOp> = Vec.with_capacity(ops.len())
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let next_idx = pc_index.lookup(op.pc + op.size) ?? missing
+        let target_idx = if is_branch(op.kind) {
+            pc_index.lookup(op.target_pc) ?? missing
+        } else {
+            next_idx
+        }
+        out.push(IndexedOp {
+            kind: op.kind,
+            dst: op.dst,
+            src: op.src,
+            imm: op.imm,
+            next_idx,
+            target_idx,
+        })
+    }
+    let entry_idx = if out.is_empty() { missing } else { 0 }
+    IndexedProgram { entry_idx, ops: out }
+}
+
+pub fn run_indexed(prog: IndexedProgram, budget: u64) -> RunResult {
+    let cpu = cpu_new()
+    let idx = prog.entry_idx
+    let steps: u64 = 0
+    let count = prog.ops.len()
+    while true {
+        if steps >= budget {
+            return finish_result(cpu, steps, true)
+        }
+        if idx >= count {
+            return finish_result(cpu, steps, true)
+        }
+        let op = prog.ops[idx]
+        steps += 1
+        if op.kind == .Ret {
+            return finish_result(cpu, steps, false)
+        }
+        if is_branch(op.kind) {
+            idx = if eval_cond(cpu, op.kind) { op.target_idx } else { op.next_idx }
+        } else {
+            exec_non_term(mut cpu, op.kind, op.dst, op.src, op.imm)
+            idx = op.next_idx
+        }
+    }
+    finish_result(cpu, steps, true)
+}
+
+// ---------------------------------------------------------------------------
+// Engine 3: Direct basic-block linking
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct BodyOp {
+    pub kind: OpKind
+    pub dst: u64
+    pub src: u64
+    pub imm: u32
+}
+
+@derive(Copy, Eq)
+pub enum TermKind {
+    Ret,
+    Jump,
+    Branch,
+    Fallthrough,
+    Missing,
+}
+
+@derive(Copy, Eq)
+pub struct BasicBlock {
+    pub body_start: u64
+    pub body_len: u64
+    pub total_steps: u64
+    pub term: TermKind
+    pub cond: OpKind
+    pub taken_block: u64
+    pub fall_block: u64
+}
+
+pub struct LinkedProgram {
+    pub entry_block: u64
+    pub body: Vec<BodyOp>
+    pub blocks: Vec<BasicBlock>
+}
+
+/// Compile a linear instruction list into directly linked basic blocks.
+/// Each block links to successor block IDs directly (no runtime map lookups).
+pub fn prepare_blocks(ops: [Instr]) -> LinkedProgram {
+    if ops.is_empty() {
+        return LinkedProgram { entry_block: std.u64.MAX, body: [], blocks: [] }
+    }
+    let pc_index: Map<u64, u64> = Map.new()
+    for i in 0..ops.len() {
+        pc_index.insert(ops[i].pc, i)
+    }
+
+    // Mark basic block leaders: entry, branch targets, and post-terminator fallthroughs.
+    let is_leader: Vec<bool> = Vec.filled(ops.len(), false)
+    is_leader[0] = true
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if is_branch(op.kind) {
+            if pc_index.lookup(op.target_pc) is .Some(t_idx) {
+                is_leader[t_idx] = true
+            }
+            if pc_index.lookup(op.pc + op.size) is .Some(f_idx) {
+                is_leader[f_idx] = true
+            }
+        } else if op.kind == .Ret {
+            if pc_index.lookup(op.pc + op.size) is .Some(f_idx) {
+                is_leader[f_idx] = true
+            }
+        }
+    }
+
+    // Map leader instruction index -> block ID.
+    let missing = std.u64.MAX
+    let idx_to_block: Vec<u64> = Vec.filled(ops.len(), missing)
+    let leader_indices: Vec<u64> = []
+    for i in 0..ops.len() {
+        if is_leader[i] {
+            idx_to_block[i] = leader_indices.len()
+            leader_indices.push(i)
+        }
+    }
+
+    let body: Vec<BodyOp> = Vec.with_capacity(ops.len())
+    let blocks: Vec<BasicBlock> = Vec.with_capacity(leader_indices.len())
+
+    for b in 0..leader_indices.len() {
+        let start_idx = leader_indices[b]
+        let body_start = body.len()
+        let cur = start_idx
+        let term = TermKind.Missing
+        let cond = OpKind.Nop
+        let taken_block = missing
+        let fall_block = missing
+        let has_term_step = false
+
+        while true {
+            let op = ops[cur]
+            if op.kind == .Ret {
+                term = .Ret
+                has_term_step = true
+                break
+            }
+            if op.kind == .Jmp {
+                term = .Jump
+                cond = .Jmp
+                has_term_step = true
+                if pc_index.lookup(op.target_pc) is .Some(t_idx) {
+                    taken_block = idx_to_block[t_idx]
+                }
+                break
+            }
+            if is_conditional(op.kind) {
+                term = .Branch
+                cond = op.kind
+                has_term_step = true
+                if pc_index.lookup(op.target_pc) is .Some(t_idx) {
+                    taken_block = idx_to_block[t_idx]
+                }
+                if pc_index.lookup(op.pc + op.size) is .Some(f_idx) {
+                    fall_block = idx_to_block[f_idx]
+                }
+                break
+            }
+
+            body.push(BodyOp { kind: op.kind, dst: op.dst, src: op.src, imm: op.imm })
+            let next_opt = pc_index.lookup(op.pc + op.size)
+            let .Some(next_idx) = next_opt else {
+                term = .Missing
+                break
+            }
+            if is_leader[next_idx] {
+                term = .Fallthrough
+                fall_block = idx_to_block[next_idx]
+                break
+            }
+            cur = next_idx
+        }
+
+        let body_len = body.len() - body_start
+        let total_steps = body_len + if has_term_step { 1 } else { 0 }
+        blocks.push(BasicBlock {
+            body_start,
+            body_len,
+            total_steps,
+            term,
+            cond,
+            taken_block,
+            fall_block,
+        })
+    }
+
+    LinkedProgram { entry_block: 0, body, blocks }
+}
+
+pub fn run_linked(prog: LinkedProgram, budget: u64) -> RunResult {
+    let cpu = cpu_new()
+    let block_id = prog.entry_block
+    let steps: u64 = 0
+    let block_count = prog.blocks.len()
+
+    while block_id < block_count {
+        let blk = prog.blocks[block_id]
+        if steps + blk.total_steps <= budget {
+            let start = blk.body_start
+            let end = start + blk.body_len
+            for i in start..end {
+                let op = prog.body[i]
+                exec_non_term(mut cpu, op.kind, op.dst, op.src, op.imm)
+            }
+            steps += blk.total_steps
+            match blk.term {
+                .Ret => return finish_result(cpu, steps, false),
+                .Jump => block_id = blk.taken_block,
+                .Branch => {
+                    block_id = if eval_cond(cpu, blk.cond) { blk.taken_block } else { blk.fall_block }
+                },
+                .Fallthrough => block_id = blk.fall_block,
+                .Missing => return finish_result(cpu, steps, true),
+            }
+        } else {
+            // Exact fallback when the step budget expires inside this block.
+            let remaining = budget - steps
+            let run_body = if remaining < blk.body_len { remaining } else { blk.body_len }
+            let start = blk.body_start
+            for i in 0..run_body {
+                let op = prog.body[start + i]
+                exec_non_term(mut cpu, op.kind, op.dst, op.src, op.imm)
+            }
+            steps += run_body
+            return finish_result(cpu, steps, true)
+        }
+    }
+    finish_result(cpu, steps, true)
+}
+
+/// Summary statistics for a compiled block graph.
+@derive(Copy, Eq)
+pub struct BlockStats {
+    pub instr_count: u64
+    pub block_count: u64
+    pub body_ops: u64
+}
+
+pub fn block_stats(ops: [Instr], prog: LinkedProgram) -> BlockStats {
+    BlockStats {
+        instr_count: ops.len(),
+        block_count: prog.blocks.len(),
+        body_ops: prog.body.len(),
+    }
+}

@@ -1,0 +1,159 @@
+namespace engine
+
+priv fn d9_small_device(mut t: D9Rig, width: u32, height: u32) -> bool {
+    if d9_send(mut t, XD3D_GATE).is_err() { return false }
+    d9_arguments(mut t)
+    t.bytes.put_u32_le(D9_PP, width)
+    t.bytes.put_u32_le(D9_PP + 4, height)
+    d9_method(mut t, false, 16).is_ok()
+}
+
+priv fn d9_surface(mut t: D9Rig, target: bool, slot: u64) -> Result<u64, str> {
+    let obj = if target { D9_H + 32 } else { D9_H + 48 }
+    let table = std.bytes.load_u64_le(t.bytes, obj - D9_B)
+    let token = std.bytes.load_u64_le(t.bytes, table - D9_B + slot * 8)
+    t.regs[1] = obj
+    d9_send(mut t, token)
+}
+
+priv fn d9_staging(mut t: D9Rig) -> Result<u64, str> {
+    t.regs[2] = t.state.width
+    t.regs[8] = t.state.height
+    t.regs[9] = 22
+    t.bytes.put_u64_le(D9_SP + 40, 2)
+    t.bytes.put_u64_le(D9_SP + 48, D9_B + D9_OUT + 8)
+    t.bytes.put_u64_le(D9_SP + 56, 0)
+    d9_method(mut t, true, 36)
+}
+
+priv fn d9_surfaces(mut t: D9Rig) -> bool {
+    t.regs[2] = 0
+    t.regs[8] = D9_B + D9_OUT
+    d9_method(mut t, true, 38).is_ok() && d9_staging(mut t).is_ok()
+}
+
+priv fn d9_copy(mut t: D9Rig) -> Result<u64, str> {
+    t.regs[2] = std.bytes.load_u64_le(t.bytes, D9_OUT)
+    t.regs[8] = std.bytes.load_u64_le(t.bytes, D9_OUT + 8)
+    d9_method(mut t, true, 32)
+}
+
+priv fn d9_lock(mut t: D9Rig) -> Result<u64, str> {
+    t.regs[2] = D9_B + D9_OUT + 16
+    t.regs[8] = 0
+    t.regs[9] = 0x10
+    d9_surface(mut t, false, 13)
+}
+
+test "D3D9 GetRenderTargetData copies a stable snapshot into a read-only locked surface" {
+    let t = d9_rig()
+    assert d9_small_device(mut t, 80, 64)
+    assert d9_surfaces(mut t)
+    assert std.bytes.load_u64_le(t.bytes, D9_OUT) == D9_H + 32
+    assert std.bytes.load_u64_le(t.bytes, D9_OUT + 8) == D9_H + 48
+    assert d9_staging(mut t).is_err()
+    assert d9_copy(mut t).is_err()
+    assert d9_lock(mut t).is_err()
+    assert d9_clear_call(mut t, 0xff123456).is_ok()
+    assert d9_method(mut t, true, 41).is_ok()
+    assert d9_copy(mut t).is_err()
+    assert d9_method(mut t, true, 42).is_ok()
+    let data: Vec<u8> = Vec.filled(80 * 64 * 4, 0x8e)
+    data[0] = 0x87
+    data[data.len() - 1] = 0x65
+    let short: Vec<u8> = Vec.filled(data.len() - 1, 1)
+    assert d3d_readback(mut t.state, mut t.bytes, data).is_err()
+    t.perms[21] = 0
+    assert d9_copy(mut t).is_err()
+    t.perms[21] = 1
+    assert d9_copy(mut t).ok() == .Some(2)
+    assert d9_show(mut t).is_err()
+    assert d9_lock(mut t).is_err()
+    assert d3d_readback(mut t.state, mut t.bytes, short).is_err()
+    assert t.bytes[0x11000] == 0
+    assert d3d_readback(mut t.state, mut t.bytes, data).is_ok()
+    assert d3d_readback(mut t.state, mut t.bytes, data).is_err()
+    assert d9_clear_call(mut t, 0xff000000).is_ok()
+    assert d9_lock(mut t).is_ok()
+    assert std.bytes.load_u32_le(t.bytes, D9_OUT + 16) == 320
+    assert std.bytes.load_u64_le(t.bytes, D9_OUT + 24) == D9_H + 4096
+    assert t.bytes[0x11000] == 0x87 && t.bytes[0x15fff] == 0x65 && t.bytes[0x16000] == 0
+    assert d9_lock(mut t).is_err()
+    assert d9_copy(mut t).is_err()
+    assert d9_surface(mut t, false, 2).is_err()
+    assert d9_surface(mut t, true, 14).is_err()
+    assert d9_surface(mut t, false, 14).is_ok()
+    assert d9_surface(mut t, false, 14).is_err()
+    assert d9_surface(mut t, false, 2).is_ok()
+    assert d9_lock(mut t).is_err()
+    assert d9_staging(mut t).is_ok()
+    assert d9_lock(mut t).is_err()
+    assert d9_show(mut t).ok() == .Some(1)
+}
+
+test "D3D9 a live surface keeps its parents available through GetDevice" {
+    let t = d9_rig()
+    assert d9_small_device(mut t, 160, 96)
+    assert d9_surfaces(mut t)
+    assert d9_surface(mut t, true, 10).is_ok() && t.regs[0] == 1
+    t.regs[2] = D9_B + D9_OUT + 16
+    assert d9_surface(mut t, false, 12).is_ok()
+    let desc: Vec<u32> = [22, 1, 0, 2, 0, 0, 160, 96]
+    for i in 0..8 {
+        assert std.bytes.load_u32_le(t.bytes, D9_OUT + 16 + 4 * i) == desc[i]
+    }
+    assert d9_method(mut t, false, 1).is_ok() && t.regs[0] == 3
+    assert d9_method(mut t, false, 2).is_ok() && t.regs[0] == 2
+    assert d9_method(mut t, false, 2).is_ok() && t.regs[0] == 1
+    assert d9_method(mut t, true, 2).is_ok() && t.regs[0] == 2
+    assert d9_method(mut t, true, 1).is_err()
+    t.regs[1] = 32
+    assert d9_send(mut t, XD3D_GATE).is_err()
+    t.regs[2] = D9_B + D9_OUT + 16
+    assert d9_surface(mut t, true, 3).is_ok()
+    assert std.bytes.load_u64_le(t.bytes, D9_OUT + 16) == D9_H + 16
+    assert d9_method(mut t, true, 6).is_ok()
+    assert std.bytes.load_u64_le(t.bytes, D9_OUT + 16) == D9_H
+    assert d9_method(mut t, true, 2).is_ok() && t.regs[0] == 2
+    assert d9_surface(mut t, true, 2).is_ok()
+    assert t.state.width == 160
+    assert d9_surface(mut t, false, 2).is_ok()
+    assert t.state.width == 0
+    assert d9_method(mut t, false, 2).is_ok() && t.regs[0] == 0
+}
+
+test "D3D9 rejects unsupported staging sizes, ranges and lock flags before writing" {
+    let t = d9_rig()
+    assert d9_small_device(mut t, 161, 96)
+    assert d9_staging(mut t).is_err()
+    assert d9_method(mut t, true, 2).is_ok()
+    assert d9_method(mut t, false, 2).is_ok()
+    t.regs[1] = 32
+    assert d9_small_device(mut t, 160, 96)
+    t.regs[2] = 0
+    t.regs[8] = 0
+    t.regs[9] = 0
+    t.bytes.put_u64_le(D9_SP + 40, D9_B + D9_OUT)
+    assert d9_method(mut t, true, 18).is_ok()
+    assert d9_staging(mut t).is_ok()
+    assert d9_clear_call(mut t, 0xff23a159).is_ok()
+    assert d9_copy(mut t).ok() == .Some(2)
+    let data: Vec<u8> = Vec.filled(61440, 0x4a)
+    assert d3d_readback(mut t.state, mut t.bytes, data).is_ok()
+    assert t.bytes[t.bytes.len() - 1] == 0x4a
+    t.regs[2] = D9_B + D9_OUT + 16
+    t.regs[8] = 0
+    t.regs[9] = 0
+    assert d9_surface(mut t, false, 13).is_err()
+    t.regs[9] = 0x10
+    t.regs[8] = D9_B + 12
+    assert d9_surface(mut t, false, 13).is_err()
+    t.regs[8] = 0
+    t.regs[2] = D9_H - 8
+    assert d9_surface(mut t, false, 13).is_err()
+    t.regs[2] = D9_B + D9_OUT + 16
+    assert d9_surface(mut t, true, 13).is_err()
+    assert std.bytes.load_u64_le(t.bytes, D9_OUT + 16) == 0
+    assert d9_lock(mut t).is_ok()
+    assert d9_surface(mut t, false, 14).is_ok()
+}

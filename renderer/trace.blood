@@ -1,0 +1,121 @@
+namespace renderer
+
+// D3D11 subset: one fixed RGBA8 RTV, one 32-byte constant buffer,
+// and a triangle list with six SV_VertexID-generated vertices.
+priv const WIDTH: u64 = 64
+priv const HEIGHT: u64 = 32
+priv const STRIDE: u64 = WIDTH * 4
+
+@derive(Copy)
+priv struct Color {
+    r: u8
+    g: u8
+    b: u8
+}
+
+@derive(Copy)
+priv struct Constants {
+    left: u32
+    top: u32
+    right: u32
+    bottom: u32
+    color: Color
+}
+
+@derive(Copy)
+priv struct DrawCall {
+    count: u64
+    start: u64
+}
+
+@derive(Copy)
+priv enum Command {
+    ClearRenderTargetView(Color)
+    UpdateSubresource(Constants)
+    Draw(DrawCall)
+}
+
+priv fn trace(alternate: bool) -> Vec<Command> {
+    let sky = if alternate { Color { r: 8, g: 12, b: 24 } } else { Color { r: 18, g: 28, b: 52 } }
+    let gold = Color { r: 255, g: 180, b: 30 }
+    let green = Color { r: 60, g: 236, b: 148 }
+    let first = if alternate { green } else { gold }
+    let second = if alternate { gold } else { green }
+    [
+        .ClearRenderTargetView(sky),
+        .UpdateSubresource(Constants { left: 4, top: 3, right: 36, bottom: 23, color: first }),
+        .Draw(DrawCall { count: 6, start: 0 }),
+        .UpdateSubresource(Constants { left: 24, top: 12, right: 59, bottom: 27, color: second }),
+        .Draw(DrawCall { count: 6, start: 0 })
+    ]
+}
+
+// Validate the full stream before encoding. The shader only accepts IDs 0..5.
+priv fn validate(commands: [Command]) -> Color fails { RenderError } {
+    let clear: Option<Color> = .None
+    let updated = false
+    let draws: u64 = 0
+    for i in 0..commands.len() {
+        match commands[i] {
+            .ClearRenderTargetView(color) => {
+                if i != 0 { fail RenderError { step: "clear must begin the trace" } }
+                clear = .Some(color)
+            }
+            .UpdateSubresource(c) => {
+                if c.left >= c.right || c.top >= c.bottom || c.right.to_u64() > WIDTH || c.bottom.to_u64() > HEIGHT {
+                    fail RenderError { step: "constant rectangle outside target" }
+                }
+                updated = true
+            }
+            .Draw(call) => {
+                if !updated || call.count != 6 || call.start != 0 {
+                    fail RenderError { step: "expected rectangle constants and Draw(6, 0)" }
+                }
+                draws += 1
+            }
+        }
+    }
+    let .Some(color) = clear else { fail RenderError { step: "missing clear" } }
+    if draws == 0 { fail RenderError { step: "no draws" } }
+    color
+}
+
+// Independent CPU reference. Rectangles have integer edges, no blending,
+// and a single sample at the pixel center. Later draws win in the overlap.
+priv fn paint(mut bytes: [u8], rect: Constants) {
+    for y in rect.top.to_u64()..rect.bottom.to_u64() {
+        for x in rect.left.to_u64()..rect.right.to_u64() {
+            let off = y * STRIDE + x * 4
+            bytes[off] = rect.color.r
+            bytes[off + 1] = rect.color.g
+            bytes[off + 2] = rect.color.b
+            bytes[off + 3] = 255
+        }
+    }
+}
+
+priv fn reference(commands: [Command]) -> Vec<u8> fails { RenderError } {
+    let sky = validate(commands)?
+    let bytes: Vec<u8> = Vec.filled(STRIDE * HEIGHT, 0)
+    let next = Constants { left: 0, top: 0, right: WIDTH.to_u32(), bottom: HEIGHT.to_u32(), color: sky }
+    paint(mut bytes, next)
+    for command in commands {
+        match command {
+            .ClearRenderTargetView(_) => {}
+            .UpdateSubresource(c) => { next = c }
+            .Draw(_) => { paint(mut bytes, next) }
+        }
+    }
+    bytes
+}
+
+priv fn verify(actual: [u8], expected: [u8]) fails { RenderError } {
+    if actual.len() != STRIDE * HEIGHT || expected.len() != actual.len() {
+        fail RenderError { step: "readback size mismatch" }
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            fail RenderError { step: "pixel (${i % STRIDE / 4},${i / STRIDE}) channel ${i % 4}: got ${actual[i]}, expected ${expected[i]}" }
+        }
+    }
+}

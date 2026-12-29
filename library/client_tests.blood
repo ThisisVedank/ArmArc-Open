@@ -1,0 +1,84 @@
+namespace library
+
+test "Steam owned games keep only titles and app IDs through restarts" {
+    provide { std.sys.MemFs } {
+        let db = Store { path: "store/library.json" }
+        let model = restore(mut db, "/app")
+        let text = "{\"response\":{\"game_count\":2,\"games\":[{\"appid\":1,\"name\":\"Example\",\"playtime_forever\":51,\"ignored\":\"private\"},{\"appid\":2,\"name\":\"A & B\"}]}}"
+        std.sys.Fs.write_atomic("library.json", text)?
+        assert import_steam(mut db, mut model, "library.json").is_none()
+        assert !model.steam.owned.contains("private")
+        std.sys.Fs.write_atomic("pc.tsv", "ARMARC-STEAM-1\n1\t51\tName from PC\n")?
+        assert import_steam(mut db, mut model, "pc.tsv").is_none()
+        let saved = preferences(model, .None)
+        saved.stars = ["2"]
+        assert persist(mut db, saved).is_ok()
+        std.sys.Fs.write_atomic("bad.json", "{\"response\":{\"game_count\":1,\"games\":[]}}")?
+        assert import_steam(mut db, mut model, "bad.json").is_some()
+        let fresh = restore(mut db, "/app")
+        steam_merge(mut fresh.steam, [], [])
+        assert fresh.steam.games.len() == 2
+        assert fresh.steam.games[1].title == "Name from PC"
+        assert starred(fresh.steam, "2")
+        assert fresh.steam.account.contains("1") && fresh.steam.pc.contains("1")
+    }
+}
+
+test "Steam exports reject duplicate and unsafe records" {
+    for json in ["{}", "{\"response\":{\"game_count\":2,\"games\":[{\"appid\":2,\"name\":\"One\"},{\"appid\":2,\"name\":\"Two\"}]}}",
+        "{\"response\":{\"game_count\":1,\"games\":[{\"appid\":0,\"name\":\"Zero\"}]}}",
+        "{\"response\":{\"game_count\":1,\"games\":[{\"appid\":1,\"name\":\"A\\n1\\t0\\tB\"}]}}",
+        "{\"response\":{\"game_count\":1,\"games\":[{\"appid\":1}]}}"] {
+        assert owned_catalog(json).is_err()
+    }
+}
+
+test "Steam filters page through matches and clear a hidden selection" {
+    let pane = SteamPane { stars: ["3", "8"] }
+    for i in 1..=9 { pane.games.push(SteamGame { id: "$i", title: "Example $i", build: "1" }) }
+    pane.index = 7
+    filter_library(mut pane)
+    assert pane.page == 5 && pane.visible.len() == 9
+    pane.filter = 2
+    filter_library(mut pane)
+    assert pane.index == 7 && pane.page == 0 && pane.visible.len() == 2
+    pane.query = "EXAMPLE 3"
+    filter_library(mut pane)
+    assert pane.visible.len() == 1 && pane.index == 2
+    pane.query = "8"
+    filter_library(mut pane)
+    assert pane.index == 7
+    pane.filter = 1
+    filter_library(mut pane)
+    assert pane.visible.is_empty() && pane.index == 9 && steam_command(pane, .Play).is_none()
+    let _ = pane.windows.insert("8")
+    filter_library(mut pane)
+    assert pane.visible.len() == 1 && pane.index == 7
+}
+
+test "Steam cache supports known titles but cannot authorize a Windows-only Mac install" {
+    let game = SteamGame { id: "1234", title: "Cache", build: "0", platforms: "windows" }
+    let pane = SteamPane { cached: [game.clone(), game.clone()], client: "/Applications/Steam.app" }
+    steam_merge(mut pane, [], [])
+    assert pane.games.len() == 1 && pane.installed.is_empty() && pane.windows_only.contains("1234")
+    assert steam_command(pane, .Play).is_none() && steam_command(pane, .RemotePlay).is_some()
+    pane.cached[0].platforms = "windows,macos"
+    let _ = pane.cached.pop()?
+    steam_merge(mut pane, [], [])
+    assert pane.mac_support.contains("1234") && steam_command(pane, .Play).is_some()
+}
+
+test "Steam binary reader bounds offsets, accepts common fields, rejects applications" {
+    let keys: Vec<str> = ["appinfo", "common", "name", "type", "oslist"]
+    let bytes: Vec<u8> = [0,0,0,0,0, 0,1,0,0,0, 1,2,0,0,0,65,0, 1,3,0,0,0,71,97,109,101,0,
+        1,4,0,0,0,109,97,99,111,115,0,8,8]
+    let .Some(game) = cache_game(bytes, keys, "1") else { assert false; return }
+    assert game.title == "A" && game.platforms == "macos"
+    for i in 0..26 { assert cache_game(bytes[0..i], keys, "1").is_none() }
+    bytes[22] = 88
+    assert cache_game(bytes, keys, "1").is_none()
+    bytes[1] = 55
+    assert cache_game(bytes, keys, "1").is_none()
+    let bad: Vec<u8> = [41,68,86,7,1,0,0,0,255,255,255,255,0,0,0,0,0,0,0,0,0,0,0,0]
+    assert cached_titles(bad, Set.new()).is_empty()
+}

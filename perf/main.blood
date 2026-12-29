@@ -1,0 +1,124 @@
+namespace perf
+
+@derive(Copy)
+priv struct Config {
+    trials: u64
+    control: bool
+}
+
+priv fn parse(args: [str]) -> Option<Config> {
+    let count: u64 = 0
+    let control = false
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--interpret" if !control => { control = true },
+            "--trials" if count == 0 && i + 1 < args.len() => {
+                i += 1
+                count = std.num.parse_u64(args[i]) ?? 0
+                if count < 12 || count > 200 { return .None }
+            },
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(Config { trials: if count == 0 { 12 } else { count }, control })
+}
+
+priv fn variant(round: u64, workload: u64, rank: u64) -> u64 {
+    (round + workload + rank) % 2
+}
+
+priv fn gather(base: str, works: [Work], cfg: Config, mut metadata: str) -> Option<Vec<Sample>>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let rows: Vec<Sample> = []
+    let .Some(sky) = emissions(base, works[0], mut metadata)? else { return .None }
+    let .Some(aster) = emissions(base, works[2], mut metadata)? else { return .None }
+    let baseline: Vec<u64> = []
+    for j in 0..works.len() {
+        let work = works[j]
+        std.sys.Stdio.eprintln("Measuring ${work.name} with ${cfg.trials} warm pairs")
+        baseline.push(rows.len())
+        for round in 0..(cfg.trials + 2) {
+            let phase = if round == 0 { "cold" } else if round == 1 { "warmup" } else { "warm" }
+            let trial: u64 = if round < 2 { 0 } else { round - 1 }
+            for rank in 0..2 {
+                let n = variant(round, j, rank)
+                let mode = if n == 0 { "opt0" } else { "opt1" }
+                let size = if work.guest == PRISM { sky[n] } else { aster[n] }
+                let .Some(row) = launch(base, work, mode, phase, trial, rank + 1, size)? else { return .None }
+                if rows.len() > baseline[j] && !comparable(rows[baseline[j]], row) {
+                    std.sys.Stdio.eprintln("Guest counters diverged during ${work.name} $mode $phase $trial.")
+                    return .None
+                }
+                rows.push(move row)
+            }
+        }
+    }
+    if cfg.control {
+        for j in 0..works.len() {
+            let work = works[j]
+            std.sys.Stdio.eprintln("Checking three interpreter launches for ${work.name}")
+            for trial in 1..4 {
+                let .Some(row) = launch(base, work, "interpret", "control", trial, 1, 0)? else { return .None }
+                if !comparable(rows[baseline[j]], row) {
+                    std.sys.Stdio.eprintln("Interpreter counters diverged during ${work.name} trial $trial.")
+                    return .None
+                }
+                rows.push(move row)
+            }
+        }
+    }
+    .Some(move rows)
+}
+
+priv fn cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let help = "Usage: ./perf/run.sh [--trials 12..200] [--interpret]\n"
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.write_out(help)?
+        return 0
+    }
+    let .Some(cfg) = parse(args) else {
+        std.sys.Stdio.eprintln(help)
+        return 2
+    }
+    let repo = std.path.resolve(".")?
+    let parent = "$repo/build"
+    std.sys.Fs.make_dir_all(parent)?
+    if std.path.resolve(parent)? != parent {
+        std.sys.Stdio.eprintln("Use a checkout with a local build directory.")
+        return 2
+    }
+    let stage = "$parent/perf-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    std.sys.Stdio.eprintln("Benchmark directory $stage")
+    let manifest = snapshot(repo, stage)?
+    let machine = host()?
+    let started = probe("/bin/date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"])?
+    let metadata = "guest\tmode\tasm_bytes\tasm_sha256\n"
+    let cases = workloads(stage)?
+    let .Some(rows) = gather(stage, cases, cfg, mut metadata)? else { return 3 }
+    if !unchanged(repo, stage, manifest)? || host()? != machine {
+        std.sys.Stdio.eprintln("The toolchain, engine, guest or reference changed. Discarding these timings.")
+        return 4
+    }
+    let summary = summary_tsv(rows, cases, cfg.control)
+    let info = "started_utc=$started"
+    info.push("warm_pairs=${cfg.trials} warmups=1 interpreter=${cfg.control}\n$machine")
+    std.sys.Fs.write_atomic("$stage/host.txt", info)?
+    std.sys.Fs.write_atomic("$stage/sha256.txt", manifest)?
+    std.sys.Fs.write_atomic("$stage/assembly.tsv", metadata)?
+    std.sys.Fs.write_atomic("$stage/raw.tsv", raw_tsv(rows))?
+    std.sys.Fs.write_atomic("$stage/summary.tsv", summary)?
+    std.sys.Stdio.write_out(summary)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    cli(std.os.args()) catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("Benchmark I/O failure at $path ($kind)")
+            5
+        }
+    }
+}

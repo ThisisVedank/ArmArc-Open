@@ -1,0 +1,408 @@
+namespace engine
+
+// Independently generate x64 bytes, then use the normal decoder, graph,
+// emitter, native cache and interpreter. The host never runs x64 code.
+priv const IR_BASE: u64 = 0x140000000
+priv const IR_PROGRAMS: u64 = 256
+priv const IR_TRIALS: u64 = 128
+
+priv struct IrCorpus {
+    image: Vec<u8>
+    permissions: Vec<u8>
+    roots: Vec<u64>
+    graph: XGraph
+    specs: Vec<IrSpec>
+    before: Vec<u64>
+}
+
+// ModR/M register operands use A, C, D or B. Memory operands use
+// [RDI + signed byte]. Reserve RSP for calls and R14D for the loop.
+priv fn ir_instruction(mut bytes: Vec<u8>, n: u64) {
+    let form = n % 32
+    let width = n >> 5 & 3
+    let rm = (n >> 7 & 3).to_u8()
+    let reg = (n >> 9 & 3).to_u8()
+    let cc = (n >> 11 & 15).to_u8()
+    let imm = (n >> 15 & 255).to_u8()
+    let memory = (n >> 23 & 3) == 0
+    let pair = 0xc0u8 + reg * 8 + rm
+    let wide: u8 = if width == 0 { 0 } else { 1 }
+    if form == 0 {
+        bytes.push_bytes([0x0f, 0x90 + cc, 0xc0 + rm]) // SETcc
+        return
+    }
+    if form == 1 {
+        if width >= 2 { bytes.push(0x66) }
+        bytes.push_bytes([0x0f, 0x2e + wide, pair]) // scalar XMM compare
+        return
+    }
+    if width == 1 { bytes.push(0x66) }
+    if width == 3 { bytes.push(0x48) }
+    if form >= 28 {
+        // Compare/TEST, optionally skip XOR, overwrite all flags or
+        // preserve the incoming flags on the taken edge.
+        let op: u8 = if form % 2 == 0 { 0x38 } else { 0x84 }
+        bytes.push_bytes([op + wide, pair, 0x70 + cc, 2, 0x31, pair])
+        if form >= 30 { bytes.push_bytes([0x01, pair]) }
+        return
+    }
+    if form >= 24 {
+        let ops: Vec<u8> = [0xa3, 0x40 + cc, 0xa4, 0xac] // BT, CMOV, SHLD, SHRD
+        bytes.push_bytes([0x0f, ops[form - 24], pair])
+        if form >= 26 { bytes.push(imm) }
+        return
+    }
+    let op: u8 = 0
+    let digit = reg
+    if form >= 19 {
+        let shifts: Vec<u8> = [0, 1, 4, 5, 7] // ROL, ROR, SHL, SHR, SAR
+        digit = shifts[form - 19]
+        op = if n >> 25 & 1 == 0 { 0xc0 } else { 0xd2 } // immediate or CL
+    } else if form >= 15 {
+        op = 0xf6
+        digit = (form - 13).to_u8() // NOT, NEG, MUL, IMUL
+    } else if form >= 13 {
+        op = 0xfe
+        digit = (form - 13).to_u8() // INC, DEC
+    } else {
+        let alu: Vec<u8> = [0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x84, 0x86, 0x8a]
+        op = alu[form - 2]
+    }
+    let target = if memory { 0x47u8 } else { 0xc0u8 + rm }
+    bytes.push_bytes([op + wide, target + digit * 8])
+    if memory { bytes.push(imm) }
+    if op == 0xc0 { bytes.push((n >> 19 & 63).to_u8()) }
+}
+
+priv fn ir_corpus(seed: u64) -> Result<IrCorpus, str> {
+    let bytes: Vec<u8> = []
+    let roots: Vec<u64> = []
+    let n = seed
+    for index in 0..IR_PROGRAMS {
+        roots.push(IR_BASE + bytes.len())
+        bytes.push_bytes([0x41, 0xbe, 3, 0, 0, 0]) // MOV R14D,3
+        let top = bytes.len()
+        for _ in 0..16 {
+            n = n * 48271 % 2147483647
+            ir_instruction(mut bytes, n)
+        }
+        bytes.push_bytes([0x41, 0xff, 0xce, 0x0f, 0x85, 0, 0, 0, 0]) // DEC R14D, JNZ top
+        bytes.put_u32_le(bytes.len() - 4, (0x100000000 - (bytes.len() - top)).to_u32())
+        bytes.push_bytes([0xe8, 1, 0, 0, 0, 0xc3]) // CALL callee, RET
+        for _ in 0..6 {
+            n = n * 48271 % 2147483647
+            ir_instruction(mut bytes, n)
+        }
+        if index % 4 == 0 {
+            // REP MOVSB with varied counts including zero. The explicit
+            // LOOP copies three more dwords in the same direction.
+            bytes.push_bytes([0xb9, (n % 16).to_u8(), 0, 0, 0, 0xf3, 0xa4])
+            bytes.push_bytes([0xb9, 3, 0, 0, 0, 0xad, 0xab, 0xe2, 0xfc])
+        } else if index % 4 == 1 {
+            // CPUID / ADC / RDRAND EAX / SBB. The first service preserves
+            // carry. The second service supplies a new carry.
+            bytes.push_bytes([0x0f, 0xa2, 0x11, 0xd8, 0x0f, 0xc7, 0xf0, 0x19, 0xc2])
+        }
+        bytes.push(0xc3)
+    }
+    let specs = Vec.filled(IR_PROGRAMS, IrSpec { name:"loop", trials:IR_TRIALS })
+    ir_control(mut bytes, mut roots, mut specs)
+    ir_access(mut bytes, mut roots, mut specs)
+    ir_arithmetic(mut bytes, mut roots, mut specs)
+    ir_streams(mut bytes, mut roots, mut specs)
+    ir_pressure(mut bytes, mut roots, mut specs, seed)
+    let pages = (bytes.len() + 4095) / 4096
+    let perms: Vec<u8> = Vec.filled(pages, 5)
+    let graph = match move xlift(bytes, perms, IR_BASE, roots) {
+        .Ok(graph) => move graph,
+        .Err(reason) => return .Err(move reason)
+    }
+    perms.push_bytes([3, 3, 0, 1, 3, 0, 3])
+    bytes.resize_u8(4096 * perms.len(), 0)
+    bytes.put_u64_le(bytes.len() - 8, XRETURN)
+    let before = ir_live_in(graph)
+    .Ok(IrCorpus { image: move bytes, permissions: move perms, graph: move graph,
+        roots: move roots, specs: move specs, before: move before })
+}
+
+priv fn ir_compile(p: IrCorpus, cache: str, optimize: bool) -> Result<NativeCode, str>
+        needs { Native, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let assembly = match move assemble_guest(p.graph, IR_BASE, optimize) {
+        .Ok(text) => move text,
+        .Err(reason) => return .Err(move reason)
+    }
+    let artifact = native_cache(p.image, assembly, cache)?
+    if artifact is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(module) = move artifact else { return .Err("Cannot prepare native test library") }
+    link_native(module)
+}
+
+@derive(Copy)
+priv struct IrKey {
+    seed: u64
+    program: u64
+    trial: u64
+    budget: u64
+    sample: u64
+}
+
+@derive(Copy)
+priv struct IrStats {
+    complete: u64 = 0
+    fault: u64 = 0
+    budget: u64 = 0
+    deferred: u64 = 0
+    service: u64 = 0
+}
+
+priv fn ir_report(p: IrCorpus, key: IrKey, why: str) needs { std.sys.Stdio } {
+    let i = key.program
+    let spec = p.specs[i]
+    let pc = p.roots[i]
+    let at = pc - IR_BASE
+    let end = if i + 1 < p.roots.len() { p.roots[i + 1] - IR_BASE } else { p.image.len() - IR_DATA_BYTES }
+    let preview = std.enc.hex_str(p.image[at..std.num.min(end, at + 96)])
+    std.sys.Stdio.eprintln("IR mismatch: $why")
+    std.sys.Stdio.eprintln("program=$i family=${spec.name} width=${spec.width} mode=${spec.mode} start=$pc bytes=$preview")
+    std.sys.Stdio.eprintln("Reproduce with ./validation/ir/check.sh ${key.seed} $i ${key.trial} ${key.budget}")
+}
+
+priv fn ir_slot(i: u64) -> str {
+    if i < 16 {
+        let names = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+        return names[i].clone()
+    }
+    if i >= 24 && i < 56 { return "xmm${(i - 24) / 2}[${i % 2}]" }
+    match i {
+        XRIP => "rip",
+        XFLAGS => "flags",
+        XBASE => "base",
+        XLEFT => "remaining-budget",
+        XLIMIT => "limit",
+        XFAULT_ADDR => "fault-address",
+        XFAULT_PC => "fault-pc",
+        _ => "reserved[$i]"
+    }
+}
+
+// The only relaxed field is the five arithmetic flags at an intermediate
+// stop. DF and all nonflag state remain exact, including spare slots.
+priv fn ir_equal(p: IrCorpus, key: IrKey, stage: str, status: u64, wanted: IrState, got: IrState) -> bool needs { std.sys.Stdio } {
+    let mask = std.u64.MAX
+    let pc = wanted.regs[XRIP]
+    if status == XFAULT || status == XBUDGET {
+        if p.graph.pcmap.lookup(pc) is .Some(i) { mask = ~IR_STATUS_FLAGS | p.before[i] }
+    }
+    for i in 0..XSTATE {
+        let a = wanted.regs[i]
+        let b = got.regs[i]
+        if a != b && (i != XFLAGS || ((a ^ b) & mask) != 0) {
+            let field = ir_slot(i)
+            ir_report(p, key, "$stage pc=$pc status=$status $field reference=$a native=$b live=${mask & IR_STATUS_FLAGS}")
+            return false
+        }
+    }
+    if wanted.memory != got.memory {
+        for j in 0..wanted.memory.len() {
+            if wanted.memory[j] != got.memory[j] {
+                ir_report(p, key, "$stage pc=$pc status=$status offset=$j reference=${wanted.memory[j]} native=${got.memory[j]}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ir_reference(p: IrCorpus, mut state: IrState, sample: u64) -> u64 {
+    loop {
+        let event = xreference(p.graph.ops, p.graph.pcmap, mut state.regs, mut state.memory, p.permissions)
+        if event != XRANDOM { return event }
+        let .Some(i) = p.graph.pcmap.lookup(state.regs[XRIP]) else { return XUNSUPPORTED }
+        if !xrandom_finish(mut state.regs, p.graph.ops[i], sample) { return XUNSUPPORTED }
+    }
+}
+
+// Replay exactly the prefix that reached a native handoff. Service events
+// debit their instruction before the host supplies its result. A deferred
+// region has not debited any of its own instructions yet.
+priv fn ir_prefix_ok(p: IrCorpus, key: IrKey, initial: IrState, state: IrState, charged: u64, stage: str) -> bool needs { std.sys.Stdio } {
+    let left = state.regs[XLEFT]
+    if left > key.budget || key.budget - left < charged {
+        ir_report(p, key, "$stage invalid remaining budget $left")
+        return false
+    }
+    let want = initial.clone()
+    want.regs[XLEFT] = key.budget - left - charged
+    let expected = ir_reference(p, mut want, key.sample)
+    if expected != XBUDGET {
+        ir_report(p, key, "$stage unexpected reference stop=$expected")
+        return false
+    }
+    want.regs[XLEFT] = left
+    ir_equal(p, key, stage, XBUDGET, want, state)
+}
+
+// Supply identical random bits to all three executors. Every host service
+// must resume at a validated block entry in the generated dispatcher.
+priv fn ir_native(entry: u64, p: IrCorpus, key: IrKey, initial: IrState, mut state: IrState,
+        mut stats: IrStats, stage: str) -> u64 needs { Native, std.sys.Stdio } {
+    loop {
+        let event = Native.tick(entry, mut state.regs, mut state.memory, p.permissions)
+        if event == XDEFER {
+            let full = key.budget >= 512 || (key.program < IR_PROGRAMS && key.budget >= 256)
+            if stage == "eager" || state.regs[XLEFT] == 0 || full {
+                ir_report(p, key, "$stage unexpected XDEFER left=${state.regs[XLEFT]}")
+                return XUNSUPPORTED
+            }
+            if !ir_prefix_ok(p, key, initial, state, 0, "$stage XDEFER") { return XUNSUPPORTED }
+            stats.deferred += 1
+            event = xreference(p.graph.ops, p.graph.pcmap, mut state.regs, mut state.memory, p.permissions)
+        }
+        if event != XCPUID && event != XRANDOM { return event }
+        if !ir_prefix_ok(p, key, initial, state, 1, "$stage service") { return XUNSUPPORTED }
+        stats.service += 1
+        let .Some(i) = p.graph.pcmap.lookup(state.regs[XRIP]) else { return XUNSUPPORTED }
+        let op = p.graph.ops[i]
+        if event == XRANDOM {
+            if !xrandom_finish(mut state.regs, op, key.sample) { return XUNSUPPORTED }
+        } else {
+            if op.kind != "cpuid" { return XUNSUPPORTED }
+            xcpuid(mut state.regs)
+            state.regs[XRIP] += op.size
+        }
+        if !p.graph.blocks.contains(state.regs[XRIP]) { return XUNSUPPORTED }
+    }
+}
+
+priv fn ir_check(p: IrCorpus, key: IrKey, initial: IrState, eager: NativeCode, live: NativeCode,
+        mut stats: IrStats) -> bool needs { Native, std.sys.Stdio } {
+    let want = initial.clone()
+    let expected = ir_reference(p, mut want, key.sample)
+    if !ir_fault_fixture(p, key, initial, want, expected) {
+        ir_report(p, key, "fixture fault differs from reference pc=${want.regs[XRIP]} address=${want.regs[XFAULT_ADDR]} left=${want.regs[XLEFT]}")
+        return false
+    }
+    if key.program < IR_PROGRAMS && key.budget == 256 && (expected != XUNMAPPED || want.regs[XRIP] != XRETURN) {
+        ir_report(p, key, "loop did not return in 256 steps")
+        return false
+    }
+    match expected {
+        XUNMAPPED => stats.complete += 1,
+        XBUDGET => stats.budget += 1,
+        XFAULT => stats.fault += 1,
+        _ => {
+            ir_report(p, key, "unsupported reference status=$expected")
+            return false
+        }
+    }
+    for stage in ["eager", "optimized"] {
+        let got = initial.clone()
+        let entry = if stage == "eager" { eager.entry } else { live.entry }
+        let status = ir_native(entry, p, key, initial, mut got, mut stats, stage)
+        if expected != status {
+            ir_report(p, key, "$stage status reference=$expected native=$status pc=${want.regs[XRIP]}/${got.regs[XRIP]}")
+            return false
+        }
+        if !ir_equal(p, key, stage, status, want, got) { return false }
+    }
+    true
+}
+
+priv fn ir_budgets(spec: IrSpec, i: u64, trial: u64) -> Vec<u64> {
+    match spec.name {
+        "loop" => [256, (i * 17 + trial) % 128],
+        "region" => [0, 1, 2, 63, 64, 125, 126, 127, 128, 129, 130, 131, 132, 254, 255, 256, 257, 258, 259, 260, 512],
+        "divide" => [0, 1, 2, 3, 4, 5, 6, 7, 512],
+        "stream" => {
+            let body = if spec.mode % 4 == 1 || spec.mode % 4 == 2 { 5u64 } else { 4u64 }
+            let cost = body * ir_stream_length(trial)
+            let values: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 31, 32, 512]
+            // A short loop may already end at a listed budget.
+            for candidate in [cost - 1, cost, cost + 1] {
+                let budget = candidate
+                while values.contains(budget) { budget += 1 }
+                values.push(budget)
+            }
+            move values
+        },
+        "pressure" => [0, 1, 2, 8, 9, 10, 16, 17, 33, 34, 35, 69, 102, 103, 104, 106, 107, 108, 109, 110, 111, 512],
+        "string" => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 18, 19, 20, 34, 35, 36, 37, 66, 67, 68, 69, 512],
+        "shift" => [0, 1, 2, 3, 4, 5, 16, 32, 33, 34, 35, 36, 37, 512],
+        _ => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32, 512]
+    }
+}
+
+priv fn ir_compare(p: IrCorpus, picks: [u64], eager: NativeCode, live: NativeCode) -> u8
+        needs { Native, std.sys.Stdio } {
+    let seed = picks[0]
+    let value = seed
+    let extra = seed ^ 0xd9b47ac0
+    let stats = IrStats {}
+    for trial in 0..IR_TRIALS {
+        for i in 0..p.roots.len() {
+            let spec = p.specs[i]
+            if trial >= spec.trials { continue }
+            // Advance every stream identically even in a single-case replay.
+            let sample = if i < IR_PROGRAMS { value } else { extra }
+            if (picks.len() >= 2 && picks[1] != i) || (picks.len() >= 3 && picks[2] != trial) {
+                for _ in 0..56 { sample = ir_next(sample) }
+                if i < IR_PROGRAMS { value = sample } else { extra = sample }
+                continue
+            }
+            let initial = ir_initial(p, i, trial, mut sample)
+            if i < IR_PROGRAMS { value = sample } else { extra = sample }
+            let budgets: Vec<u64> = if picks.len() == 4 { [picks[3]] } else { ir_budgets(spec, i, trial) }
+            for budget in budgets {
+                initial.regs[XLEFT] = budget
+                let key = IrKey { seed, program:i, trial, budget, sample }
+                if !ir_check(p, key, initial, eager, live, mut stats) { return 1 }
+            }
+        }
+    }
+    let total = stats.complete + stats.fault + stats.budget
+    if total == 0 {
+        std.sys.Stdio.eprintln("No matching program and trial")
+        return 2
+    }
+    if picks.len() == 1 && (stats.fault == 0 || stats.budget == 0 || stats.deferred == 0 || stats.service == 0) {
+        std.sys.Stdio.eprintln("Missing coverage for a fault, budget, XDEFER or host service")
+        return 1
+    }
+    std.sys.Stdio.eprintln("IR seed=$seed programs=${p.roots.len()} ops=${p.graph.ops.len()} comparisons=$total passed")
+    std.sys.Stdio.eprintln("exits=${stats.complete} faults=${stats.fault} budget=${stats.budget} deferrals=${stats.deferred} services=${stats.service}")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() { return 2 }
+    let picks: Vec<u64> = []
+    if args.len() == 1 { picks.push(53) }
+    for i in 1..args.len() { picks.push(std.num.parse_u64(args[i]) ?? std.u64.MAX) }
+    if args.len() > 5 || picks[0] == 0 || picks[0] >= 2147483647 ||
+            (picks.len() == 4 && picks[3] > 4096) {
+        std.sys.Stdio.eprintln("Usage: validation/ir/check.sh [seed [program [trial [budget]]]]")
+        return 2
+    }
+    let p = match move ir_corpus(picks[0]) {
+        .Ok(p) => move p,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln(reason)
+            return 1
+        }
+    }
+    provide { std.Unsafe } {
+        provide { Native } {
+            let unoptimized = ir_compile(p, args[0], false)?
+            if unoptimized is .Err(reason) { std.sys.Stdio.eprintln(reason) }
+            let .Ok(eager) = move unoptimized else { return 1 }
+            defer { let _ = Native.close(eager.handle) }
+            let optimized = ir_compile(p, args[0], true)?
+            if optimized is .Err(reason) { std.sys.Stdio.eprintln(reason) }
+            let .Ok(live) = move optimized else { return 1 }
+            defer { let _ = Native.close(live.handle) }
+            ir_compare(p, picks, eager, live)
+        }
+    }
+}

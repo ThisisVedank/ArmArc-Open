@@ -1,0 +1,171 @@
+namespace engine
+
+priv fn d11t_sample_slots(mut t: D11Rig) -> bool {
+    if !d11t_image(mut t) || !d11t_sampler(mut t, 3, 14) || !d11t_sampler(mut t, 1, 15) { return false }
+    d11t_method(mut t, 3, 8, [0, 1, d11t_out(13)]).is_ok() &&
+        d11t_method(mut t, 3, 10, [0, 1, d11t_out(14)]).is_ok()
+}
+
+test "D11 sampled Draw needs both bindings and snapshots sampler changes between triangle lists" {
+    provide { std.sys.Host } {
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t) && d11t_program(mut t, vs.view_of(), ps.view_of(), ps.view_of(), true)
+        t.m.put_u32_le(0x7020, 0xbf000000)
+        t.m.put_u32_le(0x7024, 0x40000000)
+        assert d11t_buffer(mut t, 40, 0, false) && d11t_scene(mut t)
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert d11t_image(mut t) && d11t_sampler(mut t, 3, 14) && d11t_sampler(mut t, 1, 15)
+        assert d11t_method(mut t, 3, 8, [0, 1, d11t_out(13)]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert d11t_method(mut t, 3, 8, [0, 1, d11t_out(16)]).is_ok()
+        assert d11t_method(mut t, 3, 10, [0, 1, d11t_out(14)]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert t.s.texture.is_empty() && t.s.batches.is_empty() && t.s.vertices.is_empty()
+        assert d11t_method(mut t, 3, 8, [0, 1, d11t_out(13)]).is_ok()
+        for i in 12..15 { assert d11t_method(mut t, i, 2, []).is_ok() }
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert t.s.tex_width == 3 && t.s.tex_height == 2 && t.s.texture.len() == 24
+        assert t.s.image.data.is_empty() && d11_uint(t.s.texture, 12) == 0x14131211
+        assert t.s.stride == 40 && t.s.vertices.len() == 120 && d11_u64(t.s.vertices, 32) == 0x40000000bf000000
+        assert d11t_method(mut t, 3, 10, [0, 1, d11t_out(15)]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 3]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert t.s.batches.len() == 2 && t.s.vertices.len() == 360
+        assert t.s.batches[0].sample == 1 && t.s.batches[0].first == 0 && t.s.batches[0].count == 3
+        assert t.s.batches[1].sample == 2 && t.s.batches[1].first == 3 && t.s.batches[1].count == 6
+        assert t.s.batches[0].msl == t.s.batches[1].msl
+        assert d11t_method(mut t, 3, 110, []).is_ok() && !t.s.srv && t.s.sampler == 0
+        assert d11t_method(mut t, 0, 8, [0, 0]).ok() == .Some(1)
+        assert t.s.batches.len() == 2 && t.s.texture.len() == 24
+        assert d11t_clear(mut t).is_ok()
+        assert t.s.stride == 32 && t.s.texture.is_empty() && t.s.tex_width == 0 && t.s.tex_height == 0
+    }
+}
+
+test "D11 vertex layout accepts offset and padded streams with float2 TEXCOORD before float4 attributes" {
+    provide { std.sys.Host } {
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t) && d11t_program(mut t, vs.view_of(), ps.view_of(), ps.view_of(), true)
+        t.m.put_u64_le(0x2000, D11T_BASE + 0x2140)
+        t.m.put_u32_le(0x200c, 16)
+        t.m.put_u32_le(0x2014, 0xffffffff)
+        t.m.put_u64_le(0x2020, D11T_BASE + 0x2100)
+        t.m.put_u64_le(0x2040, D11T_BASE + 0x2120)
+        t.m.put_u32_le(0x204c, 2)
+        let args = [D11T_BASE + 0x2000, 3, D11T_BASE + 0x4000, vs.len(), d11t_out(10)]
+        assert d11t_method(mut t, 1, 11, args).is_ok()
+        // Eight UV bytes precede POSITION, so the first POSITION starts
+        // at offset 12 of a stream with a four-byte vertex-buffer offset.
+        for i in 0..6 {
+            let at = 0x7004 + 48 * i
+            t.m.put_u32_le(at, (6 - i).to_f32().to_bits())
+            t.m.put_u32_le(at + 4, 0x3f000000)
+        }
+        assert d11t_buffer(mut t, 48, 12, false) && d11t_bind(mut t, 48, 4)
+        assert d11t_scene(mut t) && d11t_sample_slots(mut t)
+        assert d11t_method(mut t, 3, 13, [3, 2]).is_ok()
+        assert t.s.stride == 40 && t.s.vertices.len() == 120
+        assert d11_uint(t.s.vertices, 0) == 0x40000000 && d11_uint(t.s.vertices, 16) == 0x3f000000
+        assert d11_u64(t.s.vertices, 32) == 0x3f00000040800000
+        assert d11_u64(t.s.vertices, 112) == 0x3f00000040000000
+        assert d11t_bind(mut t, 36, 4) && d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert t.s.vertices.len() == 120 && t.s.batches[0].count == 3
+    }
+}
+
+test "D11 rejects mismatched texture coordinates, nonfinite UV and out-of-range accesses without submissions" {
+    provide { std.sys.Host } {
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t) && d11t_program(mut t, vs.view_of(), ps.view_of(), ps.view_of(), true)
+        let args = [D11T_BASE + 0x2000, 3, D11T_BASE + 0x4000, vs.len(), d11t_out(16)]
+        let short = [D11T_BASE + 0x2000, 2, D11T_BASE + 0x4000, vs.len(), d11t_out(16)]
+        assert d11t_method(mut t, 1, 11, short).is_err()
+        assert d11t_method(mut t, 1, 11, [D11T_BASE + 0x2000, 4, D11T_BASE + 0x4000, vs.len(), 0]).is_err()
+        for offset in [0u32, 12, 16, 28, 34, 2044, 0xfffffffc] {
+            t.m.put_u32_le(0x2054, offset)
+            assert d11t_method(mut t, 1, 11, args).is_err()
+        }
+        t.m.put_u32_le(0x2054, 32)
+        t.m.put_u32_le(0x204c, 2)
+        assert d11t_method(mut t, 1, 11, args).is_err()
+        t.m.put_u32_le(0x204c, 16)
+        t.m.put_u32_le(0x2048, 1)
+        assert d11t_method(mut t, 1, 11, args).is_err() && d11t_obj(t, 16) == 0
+        t.m.put_u32_le(0x7020, 0x7fc00001)
+        t.m.put_u32_le(0x7024 + 5 * 40, 0x47800001)
+        assert d11t_buffer(mut t, 40, 0, false) && d11t_scene(mut t) && d11t_sample_slots(mut t)
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert d11t_method(mut t, 3, 13, [3, 3]).is_err()
+        assert d11t_method(mut t, 3, 13, [3, 4]).is_err()
+        assert t.s.texture.is_empty() && t.s.batches.is_empty() && t.s.vertices.is_empty()
+        assert d11t_method(mut t, 3, 13, [3, 1]).is_ok() && t.s.texture.len() == 24
+    }
+}
+
+test "D11 sampled pixels survive release and replacement until the next clear" {
+    provide { std.sys.Host } {
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t) && d11t_program(mut t, vs.view_of(), ps.view_of(), ps.view_of(), true)
+        assert d11t_buffer(mut t, 40, 0, false) && d11t_scene(mut t) && d11t_sample_slots(mut t)
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert d11t_method(mut t, 3, 8, [0, 1, d11t_out(16)]).is_ok()
+        assert d11t_method(mut t, 13, 2, []).is_ok() && t.r[0] == 0
+        assert d11t_method(mut t, 12, 2, []).is_ok() && t.r[0] == 0
+        t.m.put_u32_le(0x3300, 2)
+        t.m.put_u32_le(0x3338, 8)
+        t.m.put_u32_le(0x9fe4, 0x76543210)
+        assert d11t_method(mut t, 1, 5, [D11T_BASE + 0x3300, D11T_BASE + 0x3330, d11t_out(12)]).is_ok()
+        let image = d11t_obj(t, 12)
+        assert d11t_method(mut t, 1, 7, [image, 0, d11t_out(13)]).is_ok()
+        assert d11t_method(mut t, 3, 8, [0, 1, d11t_out(13)]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 3]).is_err()
+        assert t.s.batches.len() == 1 && t.s.batches[0].count == 3
+        assert t.s.texture.len() == 24 && t.s.tex_width == 3 && d11_uint(t.s.texture, 0) == 0x04030201
+        assert d11t_method(mut t, 0, 8, [0, 0]).ok() == .Some(1)
+        for i in 0..3 {
+            assert d11t_clear(mut t).is_ok() && t.s.texture.is_empty()
+            assert d11t_method(mut t, 3, 13, [3, i]).is_ok()
+            assert t.s.texture.len() == 16 && t.s.tex_width == 2 && d11_uint(t.s.texture, 0) == 0x76543210
+            assert d11t_method(mut t, 0, 8, [1, 0]).ok() == .Some(1)
+        }
+    }
+}
+
+test "D11 UV input and pixel sampling are independent and changed strides require a clear" {
+    provide { std.sys.Host } {
+        let uv = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let ps = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let plain = std.sys.Fs.read_regular_bounded("../validation/d11/pixel.dxbc", 4096)?
+        let vs = std.sys.Fs.read_regular_bounded("../validation/d11/vertex.dxbc", 4096)?
+        let t = d11t_rig()
+        assert d11t_views(mut t) && d11t_program(mut t, uv.view_of(), ps.view_of(), plain.view_of(), true)
+        assert d11t_buffer(mut t, 40, 0, false) && d11t_scene(mut t)
+        let color = d11t_obj(t, 9)
+        let sampled = d11t_obj(t, 8)
+        assert d11t_method(mut t, 3, 9, [color, 0, 0]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert t.s.stride == 40 && t.s.texture.is_empty() && t.s.batches[0].sample == 0
+        assert d11t_sample_slots(mut t)
+        assert d11t_method(mut t, 3, 9, [sampled, 0, 0]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 3]).is_ok() && t.s.batches[1].sample == 1
+        assert d11t_shaders(mut t, vs.view_of(), plain.view_of(), plain.view_of())
+        let new_vs = d11t_obj(t, 7)
+        let layout = d11t_obj(t, 10)
+        assert d11t_method(mut t, 3, 11, [new_vs, 0, 0]).is_ok()
+        assert d11t_method(mut t, 3, 9, [color, 0, 0]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert d11t_method(mut t, 3, 17, [layout]).is_ok()
+        assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+        assert t.s.vertices.len() == 240 && t.s.batches.len() == 2
+        assert d11t_clear(mut t).is_ok() && d11t_method(mut t, 3, 13, [3, 0]).is_ok()
+        assert t.s.vertices.len() == 96 && t.s.stride == 32 && t.s.texture.is_empty()
+    }
+}

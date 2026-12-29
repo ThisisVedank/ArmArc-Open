@@ -1,0 +1,120 @@
+namespace runtime
+
+// Fingerprints detect accidental changes. The cache directory must be trusted.
+// Bump this identity if either the output ABI or compile_native flags change.
+priv const CACHE_VERSION: str = "armarc-0.2/x64-u64-winconsole/blood-0.0.25/cache-v1"
+priv const CACHE_LINK: str = "xcrun clang -arch arm64 program.s -o program"
+
+priv fn fingerprint(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+priv struct CacheSettings {
+    version: str
+    flags: str
+    host: str
+    compiler: str
+    sdk: str
+}
+
+// Only the build settings that influence the assembler and linker contribute.
+// Never persist raw environment strings in the cache.
+priv fn cache_flags() -> str needs { std.sys.Env } {
+    let flags = CACHE_LINK.clone()
+    for name in ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "LIBRARY_PATH", "CCC_OVERRIDE_OPTIONS", "LD_RUNPATH_SEARCH_PATHS"] {
+        if std.sys.Env.var(name) is .Some(value) {
+            flags.push("\n$name=${fingerprint(value)}")
+        }
+    }
+    flags
+}
+
+priv fn cache_identity(input: [u8], assembly: str, settings: CacheSettings) -> str {
+    // Fixed-width digests keep user-controlled fields separate.
+    let identity = "module=${fingerprint(input)}\nassembly=${fingerprint(assembly)}\n"
+    identity.push("version=${fingerprint(settings.version)}\nlink=${fingerprint(settings.flags)}\n")
+    identity.push("host=${fingerprint(settings.host)}\nclang=${fingerprint(settings.compiler)}\nsdk=${fingerprint(settings.sdk)}\n")
+    identity
+}
+
+priv fn cache_probe(path: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(path)
+    cmd.args = move args
+    cmd.timeout_ns = 10000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) || result.stdout.is_empty() {
+        fail std.sys.io(.Invalid, path)
+    }
+    std.mem.take(mut result.stdout)
+}
+
+// No cached content becomes a pathname or a command. Only files under a
+// numbered directory matching the requested identity can satisfy a lookup.
+priv fn artifact_record(folder: str, identity: str, assembly: str) -> Option<str> needs { std.sys.Fs } {
+    let program = std.path.join(folder, "program")
+    let .Ok(stat) = try std.sys.Fs.lstat(program) else { return .None }
+    if stat.kind != .File || stat.len == 0 || (stat.mode & 0o100) == 0 { return .None }
+    let .Ok(source) = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, "program.s"), assembly.len()) else { return .None }
+    if !std.bytes.eq(source.view_of(), assembly) { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(program, 67108864) else { return .None }
+    .Some("${identity}program=${fingerprint(bytes.view_of())}\n")
+}
+
+priv fn cache_valid(folder: str, identity: str, assembly: str) -> bool needs { std.sys.Fs } {
+    let .Ok(marker) = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, "ready"), 2048) else { return false }
+    let .Some(record) = artifact_record(folder, identity, assembly) else { return false }
+    std.bytes.eq(marker.view_of(), record)
+}
+
+priv fn cache_locked(prefix: str, identity: str, assembly: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let generation: u64 = 0
+    loop {
+        let folder = "$prefix-$generation"
+        let program = std.path.join(folder, "program")
+        if (try std.sys.Fs.lstat(folder)) is .Ok(stat) {
+            if stat.kind == .Dir && cache_valid(folder, identity, assembly) {
+                std.sys.Stdio.write_out("hit\n$program\n")?
+                return 0
+            }
+            generation += 1
+            continue
+        }
+        let status = compile_native(folder, assembly)?
+        if status != 0 { return status }
+        let .Some(record) = artifact_record(folder, identity, assembly) else {
+            std.sys.Stdio.eprintln("Native build produced no valid cache artifact.")
+            return 7
+        }
+        // This immutable generation becomes visible only after a successful
+        // link. A failed or interrupted writer leaves no completion marker.
+        std.sys.Fs.write_atomic(std.path.join(folder, "ready"), record)?
+        std.sys.Stdio.write_out("miss\n$program\n")?
+        return 0
+    }
+}
+
+pub fn cached_compile(input: [u8], root: str, assembly: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if root.is_empty() || root.contains("\n") || root.contains("\r") {
+        std.sys.Stdio.eprintln("Choose a cache directory without line breaks.")
+        return 7
+    }
+    let host = cache_probe("/usr/sbin/sysctl", ["-n", "hw.machine", "hw.cpufamily", "hw.optional.arm64", "hw.optional.neon", "kern.osversion"])?
+    let clang = cache_probe("/usr/bin/xcrun", ["clang", "--version"])?
+    let sdk = cache_probe("/usr/bin/xcrun", ["--show-sdk-build-version"])?
+    let settings = CacheSettings {
+        version: CACHE_VERSION.clone(),
+        flags: cache_flags(),
+        host: move host,
+        compiler: move clang,
+        sdk: move sdk
+    }
+    let identity = cache_identity(input, assembly, settings)
+    std.sys.Fs.make_dir_all(root)?
+    let st = std.sys.Fs.lstat(root)?
+    if st.kind != .Dir {
+        std.sys.Stdio.eprintln("The cache root must be a directory, not a symlink.")
+        return 7
+    }
+    let prefix = std.path.join(root, fingerprint(identity))
+    std.sys.Fs.with_lock("$prefix.lock", .Exclusive) { cache_locked(prefix, identity, assembly)? }?
+}

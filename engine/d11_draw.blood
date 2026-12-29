@@ -1,0 +1,116 @@
+namespace engine
+
+// The input assembler accepts arbitrary vertex offsets and padding. Metal
+// gets POSITION0, COLOR0 and optional TEXCOORD0 in that order.
+priv fn d11_finite(data: [u8], at: u64, components: u64) -> bool {
+    for c in 0..components {
+        // Absolute value <= 65536.0f, also excludes infinities and NaNs.
+        if (d11_uint(data, at + 4 * c) & 0x7fffffff) > 0x47800000 { return false }
+    }
+    true
+}
+
+priv fn d11_stream(mut dest: Vec<u8>, data: [u8], start: u64, stride: u64, layout: D11Layout, packed: u64, count: u64) {
+    let base = dest.len()
+    dest.resize_u8(base + packed * count, 0)
+    if stride == packed && layout.position == 0 && layout.color == 16 && (!layout.has_uv || layout.uv == 32) {
+        dest.copy_from_slice(base, data, start, packed * count)
+        return
+    }
+    for i in 0..count {
+        let at = start + i * stride
+        let out = base + packed * i
+        dest.copy_from_slice(out, data, at + layout.position, 16)
+        dest.copy_from_slice(out + 16, data, at + layout.color, 16)
+        if layout.has_uv { dest.copy_from_slice(out + 32, data, at + layout.uv, 8) }
+    }
+}
+
+priv fn d11_draw(mut s: D11State, mut regs: [u64]) -> Result<u64, str> {
+    if !s.cleared || !s.target || !s.viewport || !s.triangles {
+        return .Err("D3D11 Draw needs a clear, target, viewport and triangle-list topology")
+    }
+    if s.vb == 0 || s.layout == 0 || s.vs == 0 || s.ps == 0 {
+        return .Err("D3D11 Draw needs a vertex buffer, input layout and both shader stages")
+    }
+    let count = regs[2] & D11_MASK
+    let first = regs[8] & D11_MASK
+    if count == 0 { return d11_result(mut regs, 0) }
+    let layout = s.layouts[s.layout - D11_LAYOUT]
+    let packed: u64 = if layout.has_uv { 40 } else { 32 }
+    if !s.vertices.is_empty() && packed != s.stride {
+        return .Err("D3D11 needs one packed input stride per cleared frame")
+    }
+    let previous = s.vertices.len() / packed
+    if count % 3 != 0 || count > 65535 - previous {
+        return .Err("D3D11 requires complete triangles with up to 65,535 vertices per cleared frame")
+    }
+    let data = s.buffers[s.vb - D11_VB].data
+    // StartVertexLocation and VertexCount are UINTs. Widen before
+    // multiplying by the separately bounded stride (at most 2048).
+    let start = s.offset + first * s.source_stride
+    let end = start + (count - 1) * s.source_stride + layout.end
+    if layout.end > s.source_stride || end > data.len() {
+        return .Err("D3D11 draw range exceeds the vertex buffer or stride")
+    }
+    let .Some(vs) = s.shaders[s.vs - D11_VS] else { return .Err("Missing D3D11 vertex shader") }
+    let .Some(ps) = s.shaders[s.ps - D11_VS] else { return .Err("Missing D3D11 pixel shader") }
+    let elements: u64 = if layout.has_uv { 3 } else { 2 }
+    if vs.inputs.len() != elements || layout.pos_reg.to_u64() != vs.inputs[0].reg ||
+       layout.color_reg.to_u64() != vs.inputs[1].reg || vs.inputs[0].mask != 15 || vs.inputs[1].mask != 15 ||
+       (layout.has_uv && (layout.uv_reg.to_u64() != vs.inputs[2].reg || vs.inputs[2].mask != 3)) {
+        return .Err("D3D11 input layout and vertex shader signatures differ")
+    }
+    // Sampling is a property of the pixel shader. A pixel shader can
+    // compute coordinates even when the input stream has no TEXCOORD.
+    let sample: u64 = 0
+    if ps.textured {
+        if !s.srv || s.sampler == 0 {
+            return .Err("D3D11 sampled Draw needs a texture at t0 and a point sampler at s0")
+        }
+        if !s.texture.is_empty() && !s.image.data.is_empty() {
+            return .Err("D3D11 permits one sampled texture per cleared frame")
+        }
+        let desc = s.samplers[s.sampler - D11_SAMPLER]
+        sample = if d11_uint(desc, 4) == 3 { 1 } else { 2 }
+    }
+    for i in 0..count {
+        let at = start + i * s.source_stride
+        if !d11_finite(data, at + layout.position, 4) || !d11_finite(data, at + layout.color, 4) ||
+           (layout.has_uv && !d11_finite(data, at + layout.uv, 2)) {
+            return .Err("D3D11 vertex components must be finite and within +/-65536")
+        }
+    }
+    if s.linked.is_empty() {
+        let text = match move d11_link(vs, ps) {
+            .Ok(msl) => move msl,
+            .Err(reason) => return .Err(move reason)
+        }
+        if text.is_empty() || text.len() > 262144 { return .Err("Invalid D3D11 linked shader size") }
+        s.linked = move text
+    }
+    // The sampler is fixed for a submitted batch, even if the application
+    // releases it or rebinds the same slot before Present.
+    let n = s.batches.len()
+    let program = if s.dxmt { dxmt_find(s.programs, vs.dxbc, ps.dxbc) } else { 0u64 }
+    if n > 0 && s.batches[n - 1].sample == sample && s.batches[n - 1].msl == s.linked &&
+       s.batches[n - 1].program == program {
+        s.batches[n - 1].count += count
+    } else {
+        if n >= 64 { return .Err("D3D11 permits at most 64 draw batches per frame") }
+        if s.dxmt && program == s.programs.len() {
+            if vs.dxbc.is_empty() || ps.dxbc.is_empty() { return .Err("DXMT needs both checked DXBC stages") }
+            if program >= DXMT_PROGRAMS { return .Err("DXMT shader pair limit reached") }
+            s.programs.push(DxmtProgram { vertex: vs.dxbc.clone(), pixel: ps.dxbc.clone() })
+        }
+        s.batches.push(D11Batch { first: previous, count, msl: s.linked.clone(), sample, program })
+    }
+    if sample != 0 && s.texture.is_empty() {
+        s.texture = std.mem.take(mut s.image.data)
+        s.tex_width = s.image.width
+        s.tex_height = s.image.height
+    }
+    s.stride = packed
+    d11_stream(mut s.vertices, data, start, s.source_stride, layout, packed, count)
+    d11_result(mut regs, 0)
+}

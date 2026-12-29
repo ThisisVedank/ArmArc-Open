@@ -1,0 +1,249 @@
+namespace engine
+
+// The host enters a lifted guest PC and owns the guest return stack. No
+// address supplied by a Windows program becomes a native function pointer.
+@derive(Copy)
+pub struct WinCallback {
+    pub pc: u64 = 0
+    pub hwnd: u64 = 0
+    pub msg: u64 = 0
+    pub wparam: u64 = 0
+    pub lparam: u64 = 0
+}
+
+@derive(Copy)
+priv enum WinResume { Dispatch, CreateNC, Create, Size, Destroy, DestroyNC, Update }
+
+@derive(Copy)
+priv struct WinContinuation {
+    action: WinResume
+    call: WinCallback
+    result: u64
+}
+
+priv struct WinClass {
+    atom: u64
+    name: str
+    instance: u64
+    pc: u64
+    wide: bool
+}
+
+priv struct WinUser {
+    classes: Vec<WinClass> = []
+    next_atom: u64 = 0xc000
+    atom: u64 = 0
+    pc: u64 = 0
+    data: u64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    cursor_x: i64 = 0
+    cursor_y: i64 = 0
+    destroying: bool = false
+    calls: Vec<WinContinuation> = []
+    queue: Vec<WinMessage> = []
+    waiting: WinFilter = WinFilter {}
+    quit_pending: bool = false
+    quit_code: u64 = 0
+}
+
+priv fn win_class_key(name: str) -> str {
+    let key = ""
+    for cp in name.chars() { std.text.push_char(mut key, std.text.fold_char(cp)) }
+    move key
+}
+
+priv fn win_class_index(win: WinState, ptr: u64, name: str, instance: u64) -> Option<u64> {
+    for i in 0..win.user.classes.len() {
+        if win.user.classes[i].instance != instance { continue }
+        if ptr <= 65535 {
+            if ptr == win.user.classes[i].atom { return .Some(i) }
+        } else if name == win.user.classes[i].name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn win_register(mut win: WinState, api: str, mut regs: [u64], memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let wide = api.ends_with("W")
+    let extended = api == "RegisterClassExA" || api == "RegisterClassExW"
+    let length: u64 = if extended { 80 } else { 72 }
+    let base = regs[XBASE]
+    let .Some(at) = win_span(base, memory.len(), perms, regs[1], length, 1) else {
+        return .Err("Invalid $api class record")
+    }
+    if extended && std.bytes.load_u32_le(memory, at) != 80 { return win_user_fail(mut win, mut regs, 87) }
+    let pc = std.bytes.load_u64_le(memory, at + 8)
+    if win_span(base, memory.len(), perms, pc, 1, 4).is_none() {
+        return .Err("$api requires an executable guest window procedure")
+    }
+    if std.bytes.load_u64_le(memory, at + 16) != 0 || std.bytes.load_u64_le(memory, at + 56) != 0 {
+        return .Err("$api does not support extra class storage or menus")
+    }
+    let instance = std.bytes.load_u64_le(memory, at + 24)
+    let ptr = std.bytes.load_u64_le(memory, at + 64)
+    let .Some(text) = win_label(base, memory, perms, ptr, wide) else { return .Err("Invalid $api class name") }
+    if text.is_empty() || win_command_size(text) > 512 { return win_user_fail(mut win, mut regs, 87) }
+    let name = win_class_key(text)
+    if name == "static" || win_class_index(win, ptr, name, instance).is_some() { return win_user_fail(mut win, mut regs, 1410) }
+    if win.user.classes.len() == 64 || win.user.next_atom > 65535 { return win_user_fail(mut win, mut regs, 8) }
+    let atom = win.user.next_atom
+    win.user.next_atom += 1
+    win.user.classes.push(WinClass { atom, name: move name, instance, pc, wide })
+    regs[0] = atom
+    .Ok(0)
+}
+
+priv fn win_class_name(base: u64, memory: [u8], perms: [u8], ptr: u64, wide: bool) -> Option<str> {
+    if ptr < 65536 { return .Some("") }
+    let .Some(text) = win_label(base, memory, perms, ptr, wide) else { return .None }
+    .Some(win_class_key(text))
+}
+
+priv fn win_unregister(mut win: WinState, wide: bool, mut regs: [u64], memory: [u8], perms: [u8]) -> Result<u64,str> {
+    let .Some(name) = win_class_name(regs[XBASE], memory, perms, regs[1], wide) else { return .Err("Invalid UnregisterClass name") }
+    let .Some(index) = win_class_index(win, regs[1], name, regs[2]) else { return win_user_fail(mut win, mut regs, 1411) }
+    if win.open && win.user.atom == win.user.classes[index].atom { return win_user_fail(mut win, mut regs, 1412) }
+    let _ = win.user.classes.try_remove(index)
+    regs[0] = 1
+    .Ok(0)
+}
+
+priv fn win_callback(mut win: WinState, action: WinResume, msg: u64, wparam: u64, lparam: u64, result: u64) -> Result<u64,str> {
+    if win.user.calls.len() >= 32 { return .Err("Window procedure nesting exceeds 32 calls") }
+    let call = WinCallback { pc: win.user.pc, hwnd: WIN_HWND, msg, wparam, lparam }
+    win.user.calls.push(WinContinuation { action, call, result })
+    win.callback = call
+    .Ok(8)
+}
+
+// The caller's stack arguments are above RSP. Reserve 128 bytes below
+// it for the duration of window creation, with CREATESTRUCT at the start.
+priv fn win_create_struct(win: WinState, regs: [u64], mut memory: [u8], perms: [u8]) -> Option<u64> {
+    if regs[4] < 128 || regs[4] - 128 < win.heap_end { return .None }
+    let ptr = regs[4] - 128
+    let .Some(at) = win_span(regs[XBASE], memory.len(), perms, ptr, 128, 3) else { return .None }
+    for i in 0..80 { memory[at + i] = 0 }
+    for i in 0..4 {
+        let value = win_arg(regs, memory, 11 - i)
+        win_put64(mut memory, at + i * 8, value)
+    }
+    for i in 0..5 {
+        let value = win_arg(regs, memory, 7 - i)
+        win_put32(mut memory, at + 32 + i * 4, value)
+    }
+    win_put64(mut memory, at + 56, regs[8])
+    win_put64(mut memory, at + 64, regs[2])
+    win_put32(mut memory, at + 72, regs[1])
+    .Some(ptr)
+}
+
+priv fn win_create(mut win: WinState, wide: bool, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64, str> {
+    if win.open { return .Err("Only one live window is supported") }
+    let base = regs[XBASE]
+    let .Some(kind) = win_class_name(base, memory, perms, regs[2], wide) else { return .Err("Invalid window class name") }
+    let atom: u64 = 0
+    let pc: u64 = 0
+    if kind != "static" {
+        let instance = win_arg(regs, memory, 10)
+        let .Some(i) = win_class_index(win, regs[2], kind, instance) else { return win_user_fail(mut win, mut regs, 1407) }
+        if win.user.classes[i].wide != wide { return .Err("Window creation and registration must use the same string encoding") }
+        atom = win.user.classes[i].atom
+        pc = win.user.classes[i].pc
+    }
+    let title = ""
+    if regs[8] != 0 {
+        let .Some(text) = win_label(base, memory, perms, regs[8], wide) else { return .Err("Invalid window title") }
+        title = move text
+    }
+    let w = win_window_size(win_arg(regs, memory, 6), 800)
+    let h = win_window_size(win_arg(regs, memory, 7), 600)
+    if !win_dimensions(w, h) { return .Err("Window dimensions outside the supported range") }
+    if win_arg(regs, memory, 8) != 0 { return .Err("Child windows are unsupported") }
+    let create: u64 = 0
+    if pc != 0 {
+        let .Some(ptr) = win_create_struct(win, regs, mut memory, perms) else { return .Err("Invalid window creation stack") }
+        create = ptr
+    }
+    win.open = true
+    win.client_width = w
+    win.client_height = h
+    win.width = 0
+    win.height = 0
+    win.pixels.clear()
+    win.title = move title
+    win.dc_refs = 0
+    win.user.data = 0
+    win.user.pc = pc
+    win.user.atom = atom
+    win.user.x = win_signed(win_window_size(win_arg(regs, memory, 4), 0))
+    win.user.y = win_signed(win_window_size(win_arg(regs, memory, 5), 0))
+    if pc != 0 {
+        win.paint.dirty = win_client_rect(win)
+        return win_callback(mut win, .CreateNC, 0x81, 0, create, 0)
+    }
+    regs[0] = WIN_HWND
+    .Ok(0)
+}
+
+priv fn win_close(mut win: WinState) {
+    win.open = false
+    win.dc_refs = 0
+    win.user.data = 0
+    win.user.pc = 0
+    win.user.atom = 0
+    win.user.destroying = false
+    win.paint = WinPaint {}
+    let i = win.user.queue.len()
+    while i > 0 {
+        i -= 1
+        if win.user.queue[i].hwnd == WIN_HWND { let _ = win.user.queue.try_remove(i) }
+    }
+}
+
+priv fn win_destroy(mut win: WinState, mut regs: [u64], hwnd: u64, result: u64) -> Result<u64,str> {
+    if !win.open || hwnd != WIN_HWND || win.user.destroying { return win_user_fail(mut win, mut regs, 1400) }
+    if win.user.pc != 0 {
+        win.user.destroying = true
+        return win_callback(mut win, .Destroy, 2, 0, 0, result)
+    }
+    win_close(mut win)
+    regs[0] = result
+    .Ok(0)
+}
+
+pub fn win_callback_resume(mut win: WinState, mut regs: [u64], mut memory: [u8], perms: [u8]) -> Result<u64,str> {
+    if regs.len() < XSTATE || win.user.calls.is_empty() { return .Err("Missing window callback continuation") }
+    let i = win.user.calls.len() - 1
+    let pending = win.user.calls[i]
+    let _ = win.user.calls.try_remove(i)
+    win.callback = if i > 0 { win.user.calls[i - 1].call } else { WinCallback {} }
+    match pending.action {
+        .Dispatch => {},
+        .CreateNC => {
+            if !win.open || regs[0] == 0 {
+                win_close(mut win)
+                regs[0] = 0
+                return .Ok(0)
+            }
+            let ptr = pending.call.lparam
+            if win_span(regs[XBASE], memory.len(), perms, ptr, 80, 1).is_none() { return .Err("Invalid CREATESTRUCT after WM_NCCREATE") }
+            return win_callback(mut win, .Create, 1, 0, ptr, 0)
+        },
+        .Create => {
+            if !win.open { regs[0] = 0 }
+            else if (regs[0] & WIN_MASK) == WIN_MASK { return win_destroy(mut win, mut regs, WIN_HWND, 0) }
+            else {
+                let size = win.client_width | (win.client_height << 16u64)
+                return win_callback(mut win, .Size, 5, 0, size, 0)
+            }
+        },
+        .Size => { regs[0] = if win.open { WIN_HWND } else { 0 } },
+        .Destroy => return win_callback(mut win, .DestroyNC, 0x82, 0, 0, pending.result),
+        .DestroyNC => {
+            win_close(mut win)
+            regs[0] = pending.result
+        },
+        .Update => { regs[0] = 1 },
+    }
+    .Ok(0)
+}

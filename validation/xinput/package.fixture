@@ -1,0 +1,18 @@
+Package {
+    name: "engine"
+    version: "0.4.0"
+    entry: "engine.main"
+    caps: [.Stdio, .Env, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "pthread_main_np","objc_getClass","objc_autoreleasePoolPush","objc_autoreleasePoolPop"
+            "controllers","count","objectAtIndexedSubscript:","extendedGamepad"
+            "dpad","leftThumbstick","rightThumbstick","xAxis","yAxis"
+            "up","down","left","right","buttonA","buttonB","buttonX","buttonY"
+            "buttonMenu","buttonOptions","leftShoulder","rightShoulder","leftTrigger"
+            "rightTrigger","leftThumbstickButton","rightThumbstickButton","isPressed","value"
+            "controllerWithExtendedGamepad","isSnapshot","setValue:","setValueForXAxis:yAxis:"
+        ]
+        macos: Link { frameworks: ["GameController", "Foundation"], libs: ["objc"] }
+    }
+}

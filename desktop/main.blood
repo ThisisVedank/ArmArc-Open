@@ -1,0 +1,158 @@
+namespace desktop
+
+priv fn command_for(action: str, file: str) -> std.sys.Command {
+    let cmd = std.sys.command("./bin/armarc")
+    cmd.args = [action.clone(), file.clone()]
+    cmd
+}
+
+priv fn cli(action: str, file: str) -> Result<str, str> needs { std.sys.Process } {
+    let output = std.sys.Process.run(command_for(action, file)) catch {
+        std.sys.IoError { .. } => return .Err("Could not run ./bin/armarc. Build the CLI and launch ArmArc from the project root.")
+        std.sys.Nonzero { output } => {
+            if !output.stderr.trim().is_empty() { return .Err(output.stderr.clone()) }
+            if !output.stdout.trim().is_empty() { return .Err(output.stdout.clone()) }
+            return .Err("ArmArc could not $action this file.")
+        }
+    }
+    if output.stdout.is_empty() { return .Err("ArmArc returned no output for $action.") }
+    .Ok(std.mem.take(mut output.stdout))
+}
+
+priv fn assembly_name(file: str) -> str {
+    let name = std.path.file_name(file) ?? "output.exe"
+    std.path.with_extension(name, "s") ?? "output.s"
+}
+
+priv fn save(file: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let result = cli("emit", file)
+    let assembly = match move result {
+        .Ok(text) => text
+        .Err(reason) => {
+            let _ = dialog("notice", "ArmArc | Cannot emit assembly", reason)?
+            return
+        }
+    }
+    loop {
+        let path = dialog("save", assembly_name(file), "")?
+        if path.is_empty() { return }
+        if !std.text.ascii_lower_str(path).ends_with(".s") {
+            let _ = dialog("notice", "ArmArc | Save assembly", "Use a filename ending in .s to keep your executable intact.")?
+            continue
+        }
+        std.sys.Fs.write_atomic(path, assembly) catch {
+            std.sys.IoError { .. } => {
+                let _ = dialog("notice", "ArmArc | Save failed", "Could not write $path. Choose another location.")?
+                continue
+            }
+        }
+        let _ = dialog("notice", "ArmArc | Assembly saved", path)?
+        return
+    }
+}
+
+priv fn build_program(file: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let folder = dialog("folder", "", "")?
+    if folder.is_empty() { return }
+    let name = std.path.file_name(file) ?? "output.exe"
+    let cmd = command_for("compile", file)
+    let destination = std.path.join(folder, "$name.armarc")
+    cmd.args.push(destination.clone())
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let _ = dialog("notice", "ArmArc | Build failed", output.stderr)?
+            return
+        }
+        _ => ?
+    }
+    let _ = dialog("notice", "ArmArc | ARM64 program ready", output.stdout)?
+}
+
+priv fn browse() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    loop {
+        let file = dialog("open", "", "")?
+        if file.is_empty() { return }
+        if !std.text.ascii_lower_str(file).ends_with(".exe") {
+            let _ = dialog("notice", "ArmArc", "Choose a Windows executable ending in .exe.")?
+            continue
+        }
+        let report = match cli("inspect", file) {
+            .Ok(text) => text.clone()
+            .Err(reason) => {
+                let _ = dialog("notice", "ArmArc | Cannot inspect file", reason)?
+                continue
+            }
+        }
+        let name = std.path.file_name(file) ?? file.clone()
+        loop {
+            let choice = dialog("report", "ArmArc | $name", report)?
+            // NSAlert numbers its buttons starting at 1000 in insertion order.
+            if choice == "1002" { break }
+            if choice == "1000" { build_program(file)? }
+            else if choice == "1001" { save(file)? }
+            else { return }
+        }
+    }
+}
+
+priv fn validate() -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let fixture = "fixtures/arithmetic.exe"
+    let report = match cli("inspect", fixture) {
+        .Ok(text) => text.clone()
+        .Err(reason) => {
+            std.sys.Stdio.eprintln(reason)
+            return 1
+        }
+    }
+    if dialog("validate", "ArmArc", report)? != report {
+        std.sys.Stdio.eprintln("The report text changed in the native view.")
+        return 1
+    }
+    if cli("emit", fixture) is .Err(reason) {
+        std.sys.Stdio.eprintln(reason)
+        return 1
+    }
+    let unsupported = "holdouts/byte_order.exe"
+    if cli("inspect", unsupported) is .Err(reason) {
+        std.sys.Stdio.eprintln(reason)
+        return 1
+    }
+    let output = std.sys.Process.run_status(command_for("emit", unsupported))?
+    let rejected = match output.status {
+        .Code(code) => code != 0
+        _ => false
+    }
+    if !rejected {
+        std.sys.Stdio.eprintln("Expected a nonzero exit for byte_order.exe.")
+        return 1
+    }
+    std.sys.Stdio.write_out("ArmArc desktop validation passed.\n")?
+    0
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = std.os.args()
+    if args.is_empty() {
+        browse()?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--validate" { return validate()? }
+    std.sys.Stdio.eprintln("Usage: armarc-desktop [--validate]")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run() catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("ArmArc could not access $path.")
+                1
+            }
+            std.sys.Nonzero { output } => {
+                std.sys.Stdio.eprintln(output.stderr)
+                1
+            }
+        }
+    }
+}
+

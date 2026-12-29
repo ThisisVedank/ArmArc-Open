@@ -1,0 +1,72 @@
+namespace renderer
+
+test "CPU oracle distinguishes clear, both draws, exclusive edges and overlap" {
+    let pixels = reference(trace(false))?
+    let background: Vec<u8> = [18,28,52,255]
+    let first: Vec<u8> = [255,180,30,255]
+    let second: Vec<u8> = [60,236,148,255]
+    let a: u64 = 3 * STRIDE + 4 * 4
+    let b: u64 = 12 * STRIDE + 24 * 4
+    let c: u64 = 26 * STRIDE + 59 * 4
+    assert pixels.slice(0,4) == background
+    assert pixels.slice(a,a + 4) == first
+    assert pixels.slice(b,b + 4) == second
+    assert pixels.slice(c - 4,c) == second
+    assert pixels.slice(c,c + 4) == background
+}
+
+test "trace parser rejects invalid formats and unsafe draw ranges" {
+    let prefix = "ClearRenderTargetView 0 0 0\nUpdateSubresource 0 0 64 32 128 255 0\n"
+    for bad in ["Draw 5 0", "Draw 6 1", "Draw 6", "Draw 6 0 extra", "DrawIndexed 6 0", "Draw 6 -1", "Draw 6 4294967296", "ClearRenderTargetView 0 0 0\nDraw 6 0"] {
+        assert (try parse_capture("$prefix$bad")).is_err()
+    }
+    assert (try parse_capture("ClearRenderTargetView 0 0 0\nDraw 6 0")).is_err()
+    assert (try parse_capture("UpdateSubresource 0 0 1 1 0 0 0\nDraw 6 0")).is_err()
+    assert (try parse_capture("ClearRenderTargetView 0 0 0\nUpdateSubresource 0 0 65 32 0 0 0\nDraw 6 0")).is_err()
+    assert (try parse_capture("ClearRenderTargetView 0 0 256\nUpdateSubresource 0 0 1 1 0 0 0\nDraw 6 0")).is_err()
+    let data = prefix.clone()
+    for _ in 0..255 { data.push("Draw 6 0\n") }
+    assert (try parse_capture(data)).is_err()
+}
+
+test "trace parser preserves draw order and repeated draws" {
+    let commands = parse_capture("# sample\nClearRenderTargetView 0 0 0\nUpdateSubresource 0 0 64 32 128 255 0\nDraw 6 0\nDraw 6 0\n")?
+    assert capture_summary(commands) == "clear=1 updates=1 draws=2"
+    let pixels = reference(commands)?
+    let color: Vec<u8> = [128,255,0,255]
+    assert pixels.slice(pixels.len() - 4,pixels.len()) == color
+}
+
+test "mismatch detection reaches the final channel and rejects stale frames" {
+    let a = reference(trace(false))?
+    let b = reference(trace(true))?
+    assert (try verify(a,b)).is_err()
+    let last = b.len() - 1
+    let c = b.clone()
+    c[last] = 0
+    assert (try verify(b,c)).is_err()
+    assert (try verify(c,[])).is_err()
+}
+
+test "missing GPU timestamps never substitute host wait time" {
+    assert gpu_duration(0.0,1.0).is_none()
+    assert gpu_duration(1.0,1.0).is_none()
+    assert gpu_duration(2.0,1.0).is_none()
+    assert gpu_duration(2.0,2.5) == .Some(500000000)
+}
+
+test "GPU replays a full 256-command capture and preserves one-pixel constants" {
+    let text = "ClearRenderTargetView 127 128 129\n"
+    for i in 0..127 {
+        let left = i % WIDTH
+        let top = i / WIDTH
+        text.push("UpdateSubresource $left $top ${left + 1} ${top + 1} $i ${255 - i} ${i + 1}\nDraw 6 0\n")
+    }
+    text.push("Draw 6 0\n")
+    let commands = parse_capture(text)?
+    assert commands.len() == 256
+    assert capture_summary(commands) == "clear=1 updates=127 draws=128"
+    provide { Metal } {
+        let _ = run(commands, commands)?
+    }
+}

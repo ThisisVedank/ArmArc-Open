@@ -1,0 +1,17 @@
+namespace engine
+
+/// Present a completed or already-committed D3D9 frame. Submit the sampling
+/// pass on the producer's queue. Metal tracks the source texture between
+/// commands so the GPU can display it without round-tripping through RAM.
+pub fn window_present_gpu(win: ArcWindow, gpu: Gpu9) -> bool needs { WindowKit } {
+    wsend_gpu(win, gpu, win.surface.is_some())
+}
+
+priv fn wsend_gpu(win: ArcWindow, gpu: Gpu9, asynchronous: bool) -> bool needs { WindowKit } {
+    if WindowKit.is_main_thread() == 0 || gpu.frames == 0 || gpu.width != win.width || gpu.height != win.height {
+        return false
+    }
+    let texture = WObject { raw: gpu.target.raw }
+    let queue = WObject { raw: gpu.queue.raw }
+    (try wdraw(win, texture, queue, asynchronous)).is_ok()
+}

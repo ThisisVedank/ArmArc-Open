@@ -1,0 +1,156 @@
+namespace compatbench
+
+test "benchmark requires one workload and accepts bounded repeat counts" {
+    let .Some(defaults) = parse(["--quick"]) else { assert false; return }
+    assert defaults.flag == "--quick" && defaults.trials == 12 && !defaults.wine_only
+    let .Some(full) = parse(["--trials", "100", "--verify", "--wine-only"]) else { assert false; return }
+    assert full.trials == 100 && full.flag == "--verify" && full.wine_only
+    assert parse([]).is_none()
+    assert parse(["--verify", "--quick"]).is_none()
+    assert parse(["--quick", "--quick"]).is_none()
+    assert parse(["--wine-only"]).is_none()
+    assert parse(["--quick", "--trials"]).is_none()
+    assert parse(["--quick", "--trials", "1", "--trials", "2"]).is_none()
+    assert parse(["--quick", "--wine-only", "--wine-only"]).is_none()
+    assert parse(["--verify", "--demo"]).is_none()
+    for text in ["0", "-1", "101", "x64", "1.0", "18446744073709551616"] {
+        assert parse(["--verify", "--trials", text.clone()]).is_none()
+    }
+}
+
+test "quick uses the first LF-terminated tag and verify requires all four" {
+    let tags = "12345678\nabcdef01\n00000000\n000000ff\n"
+    assert expected_for(tags, "--quick") == .Some("12345678\n")
+    assert expected_for(tags, "--verify") == .Some(tags.clone())
+    assert expected_for(tags, "--demo").is_none()
+    assert expected_for("12345678\n", "--quick").is_none()
+    assert expected_for("12345678\nabcdef01\n00000000\n000000ff", "--verify").is_none()
+    assert expected_for("12345678\nabcdef01\n00000000\n000000FF\n", "--quick").is_none()
+    assert expected_for("12345678\nabcdef01\n00000000\n000000ff\r", "--quick").is_none()
+}
+
+test "exact byte checks reject an extra line or nonzero status" {
+    let tag = "fedcba09\n"
+    assert matches(.Code(0), tag, tag)
+    assert !matches(.Code(1), tag, tag)
+    assert !matches(.Signal(9), tag, tag)
+    assert !matches(.Unknown, tag, tag)
+    assert !matches(.Code(0), "fedcba09\r\n", tag)
+    assert !matches(.Code(0), "fedcba09\n\n", tag)
+    assert !matches(.Code(0), "fedcba08\n", tag)
+}
+
+test "routes alternate across pairs and the diagnostic never invokes native" {
+    assert routes(0, false) == ["native", "wine"]
+    for i in 0..50 {
+        assert routes(i * 2 + 1, false) == ["wine", "native"]
+        assert routes(i * 2 + 2, false) == ["native", "wine"]
+        assert routes(i, true) == ["wine"]
+    }
+}
+
+test "statistics support odd even and single samples with nearest-rank p95" {
+    let first: Vec<u64> = [5]
+    assert summary("a", mut first) == "# repeat a n=1 median_ns=5 p95_ns=5 min_ns=5 max_ns=5\n"
+    let odd: Vec<u64> = [4, 1, 8]
+    assert summary("b", mut odd) == "# repeat b n=3 median_ns=4 p95_ns=8 min_ns=1 max_ns=8\n"
+    let even: Vec<u64> = []
+    for i in 0..20 { even.push((20 - i) * 10) }
+    assert summary("c", mut even) == "# repeat c n=20 median_ns=105 p95_ns=190 min_ns=10 max_ns=200\n"
+}
+
+priv fn session() -> Session {
+    Session {
+        repo: "/Project", stage: "/Private Room", native: "/Project/bin/armarc-engine",
+        launcher: "/Project/bin/armarc-compat", wine_bin: "/Project/Wine Devel/bin",
+        guest: "/Project/Games/game.exe", flag: "--quick", expected: "12345678\n"
+    }
+}
+
+test "both routes receive fresh paths and ignore unrelated environment overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ARMARC_WINE", "/Unrelated/wine")
+        std.sys.Env.Test.set("ARMARC_NATIVE_CACHE", "/Unrelated/cache")
+        std.sys.Env.Test.set("WINEPREFIX", "/Unrelated/prefix")
+        std.sys.Env.Test.set("HOME", "/Users/test")
+        let s = session()
+        for program in [s.launcher.clone(), s.native.clone()] {
+            let cmd = command(s, program)
+            assert cmd.program == program && cmd.cwd == s.repo && cmd.timeout_ns > 0
+            let env = cmd.env ?? []
+            assert env.contains("HOME=/Users/test")
+            assert env.contains("ARMARC_NATIVE_CACHE=/Private Room/native")
+            assert env.contains("ARMARC_PREFIX_ROOT=/Private Room/prefixes")
+            assert env.contains("ARMARC_WINE=/Project/Wine Devel/bin/wine")
+            assert !env.contains("ARMARC_WINE=/Unrelated/wine")
+            assert !env.contains("ARMARC_NATIVE_CACHE=/Unrelated/cache")
+            assert !env.contains("WINEPREFIX=/Unrelated/prefix")
+        }
+    }
+}
+
+test "cleanup leaves a save outside the private benchmark profile untouched" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let s = session()
+        let profile = "${s.stage}/prefixes"
+        let prefix = "$profile/slot/wine"
+        std.sys.Fs.make_dir_all("$prefix/dosdevices")?
+        std.sys.Fs.make_dir_all("/Other/Directory")?
+        std.sys.Fs.write_atomic("/Other/Directory/save", "keep")?
+        std.sys.Fs.write_atomic("${s.stage}/log", "log")?
+        std.sys.Fs.symlink("/Other/Directory", "$prefix/dosdevices/z:")?
+        assert finish(s, prefix)?
+        assert !std.sys.Fs.exists(profile)?
+        assert std.sys.Fs.read_text("/Other/Directory/save")? == "keep"
+        assert std.sys.Fs.read_text("${s.stage}/log")? == "log"
+    }
+}
+
+test "sustained mode repeats every tag and confines guest timing to that workload" {
+    let tags = "12345678\nabcdef01\n00000000\n000000ff\n"
+    let .Some(batch) = parse(["--replay"]) else { assert false; return }
+    let .Some(timed) = parse(["--qpc", "--replay", "--trials", "4"]) else { assert false; return }
+    assert replay(batch.flag) && batch.flag == "--replay"
+    assert replay(timed.flag) && timed.flag == "--replay-qpc" && timed.trials == 4
+    assert parse(["--quick", "--qpc"]).is_none()
+    assert parse(["--verify", "--qpc"]).is_none()
+    assert parse(["--replay", "--qpc", "--qpc"]).is_none()
+    assert parse(["--replay", "--verify"]).is_none()
+    assert parse(["--replay-qpc"]).is_none()
+    let .Some(want) = expected_for(tags, batch.flag) else { assert false; return }
+    assert want.len() == 432
+    assert expected_for(tags, timed.flag) == .Some(want.clone())
+    let bytes: [u8] = want
+    for i in 0..12 { assert std.bytes.eq(bytes[i * 36..(i + 1) * 36], tags) }
+}
+
+test "guest intervals use each counter's own frequency" {
+    let tags = "12345678\n"
+    let native = "${tags}QPC 000000003b9aca00 000000001dcd6500\n"
+    let wine = "${tags}QPC 0000000000989680 00000000004c4b40\n"
+    let .Some(a) = read_counter(native, tags, 800000000) else { assert false; return }
+    let .Some(b) = read_counter(wine, tags, 800000000) else { assert false; return }
+    assert a.hz == 1000000000 && a.ticks == 500000000 && a.ns == 500000000
+    assert b.hz == 10000000 && b.ticks == 5000000 && a.ns == b.ns
+    assert read_counter(native, tags, 400000000).is_none()
+    assert read_counter(native, "12345679\n", 800000000).is_none()
+    let fractional = "${tags}QPC 0000000000000003 0000000000000004\n"
+    let .Some(c) = read_counter(fractional, tags, 2000000000) else { assert false; return }
+    assert c.ns == 1333333333
+}
+
+test "guest timing rejects incomplete, invalid, zero or overflowing records" {
+    for suffix in [
+        "", "QPC 000000003b9aca00 000000001dcd6500",
+        "QPC 000000003b9aca00 000000001dcd6500\n\n",
+        "QPC 000000003b9aca00 000000001dcd6500\r",
+        "qpc 000000003b9aca00 000000001dcd6500\n",
+        "QPC 0000000000000000 000000001dcd6500\n",
+        "QPC 000000003b9aca00 0000000000000000\n",
+        "QPC 000000003b9aca00 000000001dcd650g\n",
+        "QPC ffffffffffffffff 0000000000000001\n",
+        "QPC 000000003b9aca00 ffffffffffffffff\n"
+    ] {
+        assert read_counter("tags\n$suffix", "tags\n", 1000000000).is_none()
+    }
+}

@@ -1,0 +1,93 @@
+namespace engine
+
+priv const D11GPU_MAX_SIDE: u64 = 2048
+priv const D11GPU_MAX_TEXELS: u64 = 1048576
+priv const D11GPU_RGBA8_UNORM: u64 = 70
+priv const D11GPU_POINT: u64 = 0
+
+priv struct D11Sampling {
+    image: Option<Gpu9Image> = .None
+    samplers: [Option<Gpu9Handle>; 2] = [.None, .None]
+}
+
+priv fn d11gpu_free_sampling(move cache: D11Sampling) needs { GpuKit } {
+    if cache.image is .Some(image) { GpuKit.release(image.texture) }
+    for item in cache.samplers {
+        if item is .Some(sampler) { GpuKit.release(sampler) }
+    }
+}
+
+priv fn d11gpu_validate_texture(frame: D11State, sampled: bool) fails { Gpu9Error } {
+    let width = frame.tex_width
+    let height = frame.tex_height
+    if !sampled {
+        if width != 0 || height != 0 || !frame.texture.is_empty() {
+            fail Gpu9Error { step: "Unreferenced D3D11 texture" }
+        }
+        return
+    }
+    if width == 0 || height == 0 || width > D11GPU_MAX_SIDE || height > D11GPU_MAX_SIDE ||
+        width * height > D11GPU_MAX_TEXELS || frame.texture.len() != 4 * width * height {
+        fail Gpu9Error { step: "Invalid D3D11 RGBA8 texture size" }
+    }
+}
+
+// A replacement gets a new Metal texture. The command buffer retains the
+// previous one for any earlier draws that have not yet finished sampling.
+priv fn d11gpu_image(mut cache: D11Sampling, device: Gpu9Handle, frame: D11State) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let width = frame.tex_width
+    let height = frame.tex_height
+    if cache.image is .Some(old) {
+        if old.width == width && old.height == height && old.pixels == frame.texture { return old.texture }
+    }
+    let desc = gpu9_new(c"MTLTextureDescriptor")?
+    defer GpuKit.release(desc)
+    GpuKit.width(desc, width)
+    GpuKit.height(desc, height)
+    GpuKit.storage(desc, GPU9_SHARED)
+    GpuKit.usage(desc, GPU9_SHADER_READ)
+    GpuKit.format(desc, D11GPU_RGBA8_UNORM)
+    let texture = gpu9_require(GpuKit.texture(device, desc), "D3D11 texture allocation")?
+    let area = Gpu9Area { x: 0, y: 0, z: 0, width, height, depth: 1 }
+    GpuKit.upload(texture, move area, 0, frame.texture, width * 4)
+    let image = Gpu9Image { width, height, texture, pixels: frame.texture.clone() }
+    if cache.image is .Some(old) { GpuKit.release(old.texture) }
+    cache.image = .Some(move image)
+    texture
+}
+
+// The COM layer maps point/clamp to 1 and point/wrap to 2. Both axes
+// have the same address mode, with no mipmaps or anisotropy.
+priv fn d11gpu_sampler(mut cache: D11Sampling, device: Gpu9Handle, sample: u64) -> Gpu9Handle needs { GpuKit } fails { Gpu9Error } {
+    let slot = sample - 1
+    if cache.samplers[slot] is .Some(old) { return old }
+    let mode = if sample == 1 { GPU9_CLAMP } else { GPU9_REPEAT }
+    let desc = gpu9_new(c"MTLSamplerDescriptor")?
+    defer GpuKit.release(desc)
+    GpuKit.address_u(desc, mode)
+    GpuKit.address_v(desc, mode)
+    GpuKit.min_filter(desc, D11GPU_POINT)
+    GpuKit.mag_filter(desc, D11GPU_POINT)
+    let sampler = gpu9_require(GpuKit.sampler(device, desc), "D3D11 point sampler")?
+    cache.samplers[slot] = .Some(sampler)
+    sampler
+}
+
+priv fn d11gpu_bindings(mut gpu: D11Gpu, frame: D11State) -> Vec<Gpu9Binding> needs { GpuKit } fails { Gpu9Error } {
+    let bindings: Vec<Gpu9Binding> = Vec.with_capacity(frame.batches.len())
+    for batch in frame.batches {
+        let pipeline = d11gpu_program(mut gpu, batch, frame.stride)?
+        bindings.push(Gpu9Binding { pipeline })
+    }
+    if !frame.texture.is_empty() {
+        let device = gpu9_require(GpuKit.device(gpu.surface.queue), "D3D11 texture device")?
+        let texture = d11gpu_image(mut gpu.sampling, device, frame)?
+        for i in 0..frame.batches.len() {
+            let sample = frame.batches[i].sample
+            if sample == 0 { continue }
+            let sampler = d11gpu_sampler(mut gpu.sampling, device, sample)?
+            bindings[i].source = .Some(Gpu9Source { texture, sampler })
+        }
+    }
+    move bindings
+}

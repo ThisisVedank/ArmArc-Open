@@ -1,0 +1,216 @@
+namespace engine
+
+priv fn nc_settings() -> NcTools {
+    NcTools { abi: "abi", link: "link", host: "cpu", compiler: "clang", sdk: "sdk" }
+}
+
+test "native cache keys bind source, compiled input, ABI, command, host and toolchain" {
+    let tools = nc_settings()
+    let key = nc_identity("PE", "asm", tools)
+    assert key.len() == 64
+    assert key == nc_identity("PE", "asm", nc_settings())
+    assert key != nc_identity("Pe", "asm", tools)
+    assert key != nc_identity("PE", "Asm", tools)
+    assert key != nc_identity("PEa", "sm", tools)
+    for i in 0..5 {
+        let changed = nc_settings()
+        match i {
+            0 => { changed.abi = "abi2" }
+            1 => { changed.link = "link2" }
+            2 => { changed.host = "cpu2" }
+            3 => { changed.compiler = "clang2" }
+            _ => { changed.sdk = "sdk2" }
+        }
+        assert key != nc_identity("PE", "asm", changed)
+    }
+}
+
+test "native cache paths are absolute, unambiguous and independent of shell syntax" {
+    for invalid in ["", "/", "relative", "../dir", "/tmp/../dir", "/tmp/./dir", "/tmp/\n", "/tmp/\0"] {
+        assert nc_paths(invalid).is_none()
+    }
+    let .Some(paths) = nc_paths("/tmp//literal $$HOME 123/") else {
+        assert false
+        return
+    }
+    assert paths.len() == 3 && paths[2] == "/private/tmp/literal $$HOME 123"
+    let .Some(other) = nc_paths("/var/folders/example") else {
+        assert false
+        return
+    }
+    assert other[3] == "/private/var/folders/example"
+}
+
+test "native cache requires one valid owner per component and a user-owned leaf" {
+    assert nc_owner_rows("0\n501\n501\n", 3, true, "501")
+    assert nc_owner_rows("0\n0\n", 2, false, "501")
+    assert !nc_owner_rows("0\n0\n", 2, true, "501")
+    assert !nc_owner_rows("502\n501\n", 2, true, "501")
+    assert !nc_owner_rows("501\n", 2, true, "501")
+    assert !nc_owner_rows("0\n501\n501\n", 2, true, "501")
+    assert !nc_owner_rows("0\n501x\n", 2, true, "501")
+}
+
+test "native cache rejects writable parents and requires a private leaf" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("dir")?
+        let info = std.sys.Fs.lstat("dir")?
+        info.mode = 0o700
+        assert nc_dir_mode(info, true)
+        info.mode = 0o755
+        assert !nc_dir_mode(info, true) && nc_dir_mode(info, false)
+        info.mode = 0o775
+        assert !nc_dir_mode(info, false)
+        info.mode = 0o1777
+        assert nc_dir_mode(info, false) && !nc_dir_mode(info, true)
+        info.kind = .Symlink
+        info.mode = 0o700
+        assert !nc_dir_mode(info, false) && !nc_dir_mode(info, true)
+    }
+}
+
+test "native cache accepts only arm64 Mach-O dynamic library headers" {
+    let header: Vec<u8> = Vec.filled(32, 0)
+    header.put_u32_le(0, 0xfeedfacf)
+    header.put_u32_le(4, 0x0100000c)
+    header.put_u32_le(12, 6)
+    assert nc_macho(header)
+    assert !nc_macho(header[0..31])
+    for pos in [0u64, 4, 12] {
+        let damaged = header.clone()
+        damaged[pos] = 0
+        assert !nc_macho(damaged)
+    }
+}
+
+priv const NC_STUB: str = ".text\n.globl _arc_tick\n.p2align 2\n_arc_tick:\n    mov x0, #7\n    ret\n"
+
+@target(os: "macos")
+@timeout(ms: 30000)
+test "native cache links, verifies hits and recovers from damage without overwriting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-native")?
+        let parent = tmp.path()
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.path.join(parent, "root with spaces $$HOME ; $$(echo test)")
+        let .Ok(first) = native_cache("PE", NC_STUB, root)? else {
+            assert false
+            return
+        }
+        assert !first.hit && first.path.starts_with("$root/")
+        assert (std.sys.Fs.lstat(root)?.mode & 0o777) == 0o700
+        assert (std.sys.Fs.lstat(first.path)?.mode & 0o022) == 0
+        let .Ok(warm) = native_cache("PE", NC_STUB, root)? else {
+            assert false
+            return
+        }
+        assert warm.hit && first.path == warm.path && first.key == warm.key
+        let folder = std.path.parent(first.path) ?? ""
+        assert nc_valid(folder, first.key, NC_STUB)
+        assert !nc_valid(folder, "other", NC_STUB)
+        assert !nc_valid(folder, first.key, "different")
+        let bytes = std.sys.Fs.read(first.path)?
+        assert bytes.len() >= 33
+        bytes[32] = bytes[32] ^ 1
+        std.sys.Fs.write_atomic(first.path, bytes)?
+        assert !nc_valid(folder, first.key, NC_STUB)
+        let .Ok(repaired) = native_cache("PE", NC_STUB, root)? else {
+            assert false
+            return
+        }
+        assert repaired.key == first.key && !repaired.hit && repaired.path != first.path
+        assert std.sys.Fs.read(first.path)? == bytes
+        let fresh = std.path.parent(repaired.path) ?? ""
+        assert nc_valid(fresh, first.key, NC_STUB)
+        let source = std.path.join(fresh, "module.s")
+        std.sys.Fs.write_atomic(source, "damaged")?
+        assert !nc_valid(fresh, first.key, NC_STUB)
+        std.sys.Fs.write_atomic(source, NC_STUB)?
+        std.sys.Fs.write_atomic(std.path.join(fresh, "ready"), "damaged")?
+        assert !nc_valid(fresh, first.key, NC_STUB)
+        let .Ok(recovered) = native_cache("PE", NC_STUB, root)? else {
+            assert false
+            return
+        }
+        assert !recovered.hit && recovered.path.ends_with("-2/module.dylib")
+        let current = std.path.parent(recovered.path) ?? ""
+        for file in ["module.s", "module.dylib", "ready"] {
+            let stored = std.path.join(current, file)
+            let saved = "$stored.saved"
+            let link = "$stored.link"
+            std.sys.Fs.rename(stored, saved)?
+            assert !nc_valid(current, first.key, NC_STUB)
+            std.sys.Fs.symlink(saved, stored)?
+            assert !nc_valid(current, first.key, NC_STUB)
+            std.sys.Fs.rename(stored, link)?
+            std.sys.Fs.rename(saved, stored)?
+            assert nc_valid(current, first.key, NC_STUB)
+        }
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 30000)
+test "native cache rejects directory symlinks and never publishes failed links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-skip")?
+        let parent = tmp.path()
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.path.join(parent, "cache")
+        let wrong = std.path.join(parent, "link")
+        std.sys.Fs.symlink(parent, wrong)?
+        assert nc_prepare(wrong)? is .Err(_)
+        assert nc_prepare(std.path.join(wrong, "nested"))? is .Err(_)
+        assert !std.sys.Fs.exists(std.path.join(parent, "nested"))?
+        let invalid = ".text\n.globl _other\n_other:\n    ret\n"
+        assert native_cache("PE", invalid, root)? is .Err(_)
+        let count: u64 = 0
+        for entry in std.sys.Fs.list(root)? {
+            if entry.kind != .Dir { continue }
+            count += 1
+            assert !std.sys.Fs.exists(std.path.join(std.path.join(root, entry.name), "ready"))?
+        }
+        assert count == 1
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 30000)
+test "native cache handles concurrent cold writers and ignores a linked generation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("armarc-lock")?
+        let parent = tmp.path()
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = std.path.join(parent, "two levels/root")
+        let .Ok(root) = nc_prepare(base)? else {
+            assert false
+            return
+        }
+        let key = nc_key("racing", NC_STUB)?
+        assert key == nc_identity("racing", NC_STUB, root.tools)
+        let (left, right) = all {
+            nc_lookup(root.folder, key, NC_STUB)?,
+            nc_lookup(root.folder, key, NC_STUB)?
+        }
+        let .Ok(a) = left else {
+            assert false
+            return
+        }
+        let .Ok(b) = right else {
+            assert false
+            return
+        }
+        assert a.path == b.path && a.key == b.key
+        assert a.hit != b.hit
+        let original = std.path.parent(a.path) ?? ""
+        let alternate = std.path.join(parent, "other")
+        std.sys.Fs.create_dir_mode(alternate, 0o700)?
+        std.sys.Fs.symlink(original, std.path.join(alternate, "${a.key}-0"))?
+        let .Ok(c) = native_cache("racing", NC_STUB, alternate)? else {
+            assert false
+            return
+        }
+        assert !c.hit && c.path.ends_with("-1/module.dylib")
+        assert c.key == a.key
+    }
+}

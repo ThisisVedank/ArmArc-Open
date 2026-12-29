@@ -1,0 +1,120 @@
+namespace runtime
+
+/// x86 register numbers, with 8 marking an immediate or absent source.
+/// Branch immediates are signed offsets from the following instruction
+/// represented as two's complement u32 values.
+pub struct Op {
+    pub kind: str
+    pub dst: u64
+    pub src: u64
+    pub imm: u32
+    pub size: u64
+}
+
+priv fn decoded(kind: str, dst: u64, src: u64, imm: u32, size: u64) -> Option<Op> {
+    if kind.is_empty() || dst == 4 || src == 4 { return .None }
+    .Some(Op { kind: kind.clone(), dst, src, imm, size })
+}
+
+// The primary ALU opcode and the group-1 ModR/M extension use the same
+// numbering. ADC and SBB require a carry input, so reject those slots.
+priv fn alu_name(n: u64) -> str {
+    match n {
+        0 => "add",
+        1 => "or",
+        4 => "and",
+        5 => "sub",
+        6 => "xor",
+        7 => "cmp",
+        _ => "",
+    }
+}
+
+priv fn jump_name(cc: u8) -> str {
+    match cc {
+        2 => "jb",
+        3 => "jae",
+        4 => "je",
+        5 => "jne",
+        6 => "jbe",
+        7 => "ja",
+        12 => "jl",
+        13 => "jge",
+        14 => "jle",
+        15 => "jg",
+        _ => "",
+    }
+}
+
+priv fn extend_byte(byte: u8) -> u32 {
+    if byte < 128 { byte.to_u32() } else { 0xffffff00 + byte.to_u32() }
+}
+
+priv fn immediate32(data: [u8], at: u64, prefix_size: u64, kind: str, dst: u64) -> Option<Op> {
+    if data.len() - at < prefix_size + 4 { return .None }
+    let i = at + prefix_size
+    let lo = data[i].to_u32() + 256 * data[i + 1].to_u32()
+    let hi = data[i + 2].to_u32() + 256 * data[i + 3].to_u32()
+    decoded(kind, dst, 8, lo + 65536 * hi, prefix_size + 4)
+}
+
+/// Decode one instruction in 64-bit mode with 32-bit integer operands.
+/// Register pushes and pops use x64 stack slots for zero-extended u32 values.
+/// Reject prefixes, explicit memory operands, ESP/RSP operands and truncation.
+pub fn decode(data: [u8], at: u64) -> Option<Op> {
+    if at >= data.len() { return .None }
+    let remaining = data.len() - at
+    let byte = data[at]
+    if byte == 0xc3 { return decoded("ret", 0, 8, 0, 1) }
+    if byte == 0x90 { return decoded("nop", 0, 8, 0, 1) }
+    if byte >= 0x50 && byte <= 0x5f {
+        let kind = if byte < 0x58 { "push" } else { "pop" }
+        return decoded(kind, byte.to_u64() % 8, 8, 0, 1)
+    }
+    if remaining < 2 { return .None }
+    let second = data[at + 1]
+    if byte == 0xeb { return decoded("jmp", 0, 8, extend_byte(second), 2) }
+    if byte == 0xe8 { return immediate32(data, at, 1, "call", 0) }
+    if byte == 0xe9 { return immediate32(data, at, 1, "jmp", 0) }
+    if byte >= 0x70 && byte <= 0x7f {
+        return decoded(jump_name(byte % 16), 0, 8, extend_byte(second), 2)
+    }
+    if byte == 0x0f {
+        if second >= 0x80 && second <= 0x8f {
+            return immediate32(data, at, 2, jump_name(second % 16), 0)
+        }
+        if second != 0xaf || remaining < 3 { return .None }
+        let modrm = data[at + 2].to_u64()
+        if modrm < 0xc0 { return .None }
+        return decoded("imul", modrm / 8 % 8, modrm % 8, 0, 3)
+    }
+    if byte >= 0xb8 && byte <= 0xbf {
+        return immediate32(data, at, 1, "mov", byte.to_u64() % 8)
+    }
+    if byte == 0xa9 { return immediate32(data, at, 1, "test", 0) }
+    if byte < 0x40 && byte % 8 == 5 {
+        return immediate32(data, at, 1, alu_name(byte.to_u64() / 8), 0)
+    }
+
+    if second < 0xc0 { return .None }
+    let reg = second.to_u64() / 8 % 8
+    let rm = second.to_u64() % 8
+    if byte == 0x81 { return immediate32(data, at, 2, alu_name(reg), rm) }
+    if byte == 0x83 && remaining >= 3 {
+        return decoded(alu_name(reg), rm, 8, extend_byte(data[at + 2]), 3)
+    }
+    if byte == 0xc7 && reg == 0 { return immediate32(data, at, 2, "mov", rm) }
+    if byte == 0xf7 && reg == 0 { return immediate32(data, at, 2, "test", rm) }
+    if byte == 0xff && reg <= 1 {
+        return decoded(if reg == 0 { "inc" } else { "dec" }, rm, 8, 0, 2)
+    }
+    if byte == 0x85 { return decoded("test", rm, reg, 0, 2) }
+    if byte == 0x89 { return decoded("mov", rm, reg, 0, 2) }
+    if byte == 0x8b { return decoded("mov", reg, rm, 0, 2) }
+    if byte < 0x40 {
+        let kind = alu_name(byte.to_u64() / 8)
+        if byte % 8 == 1 { return decoded(kind, rm, reg, 0, 2) }
+        if byte % 8 == 3 { return decoded(kind, reg, rm, 0, 2) }
+    }
+    .None
+}

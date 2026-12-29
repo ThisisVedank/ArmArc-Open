@@ -1,0 +1,168 @@
+namespace engine
+
+test "D11 disabled state rejects guest calls" {
+    let s = D11State {}
+    let m: Vec<u8> = []
+    let r: Vec<u64> = []
+    assert d11_call(mut s, XD11_GATE, mut r, mut m, []).is_err()
+    assert d11_readback(mut s, mut m, []).is_err()
+    assert d11_init(mut m, 0, 0).is_err()
+}
+
+// Read real vtable addresses from the guest bytes. Populate RCX, RDX, R8,
+// R9 and stack arguments as a Win64 program would, leaving RET to the host.
+priv const D11T_BASE: u64 = 0x180000000
+priv const D11T_SP: u64 = 0x2f88
+priv const D11T_DESC: u64 = 0x1000
+priv const D11T_OUT: u64 = 0x1100
+
+priv struct D11Rig {
+    s: D11State
+    m: Vec<u8>
+    r: Vec<u64>
+    p: Vec<u8>
+}
+
+priv fn d11t_rig() -> D11Rig {
+    let m: Vec<u8> = Vec.filled(273 * 4096, 0)
+    let p: Vec<u8> = Vec.filled(273, 1)
+    for i in 0..16 { p[i] = 3 }
+    let r: Vec<u64> = Vec.filled(XSTATE, 0)
+    let s = d11_init(mut m, D11T_BASE, D11T_BASE + 65536).ok() ?? D11State {}
+    r[XBASE] = D11T_BASE
+    r[4] = D11T_BASE + D11T_SP
+    r[2] = 0x777700000001
+    m.put_u64_le(D11T_SP + 40, D11T_BASE + 0x1050)
+    m.put_u64_le(D11T_SP + 48, 0xbbcc00000001)
+    m.put_u64_le(D11T_SP + 56, 0xaaaa00000007)
+    m.put_u64_le(D11T_SP + 64, D11T_BASE + D11T_DESC)
+    for i in 0..4 { m.put_u64_le(D11T_SP + 72 + i * 8, D11T_BASE + D11T_OUT + i * 8) }
+    m.put_u32_le(D11T_DESC, 64)
+    m.put_u32_le(D11T_DESC + 4, 48)
+    m.put_u32_le(D11T_DESC + 16, 28)
+    m.put_u32_le(D11T_DESC + 28, 1)
+    m.put_u32_le(D11T_DESC + 36, 0x20)
+    m.put_u32_le(D11T_DESC + 40, 1)
+    m.put_u32_le(D11T_DESC + 44, 0xbadf00d)
+    m.put_u64_le(D11T_DESC + 48, 0xae550)
+    m.put_u32_le(D11T_DESC + 56, 1)
+    m.put_u32_le(0x1050, 0xb000)
+    m.put_u64_le(0x1060, 0x4e89d2086f15aaf2)
+    m.put_u64_le(0x1068, 0x9c4fd3359548b49a)
+    D11Rig { s: move s, m: move m, r: move r, p: move p }
+}
+
+priv fn d11t_send(mut t: D11Rig, token: u64) -> Result<u64, str> {
+    d11_call(mut t.s, token, mut t.r, mut t.m, t.p)
+}
+
+priv fn d11t_out(n: u64) -> u64 { D11T_BASE + D11T_OUT + 8 * n }
+
+priv fn d11t_obj(t: D11Rig, n: u64) -> u64 {
+    d11_u64(t.m, D11T_OUT + n * 8)
+}
+
+priv fn d11t_method(mut t: D11Rig, n: u64, slot: u64, args: [u64]) -> Result<u64, str> {
+    let obj = d11t_obj(t, n)
+    if obj < D11T_BASE || obj - D11T_BASE >= t.m.len() - 8 { return .Err("Invalid test object") }
+    let vt = d11_u64(t.m, obj - D11T_BASE)
+    let token = d11_u64(t.m, vt - D11T_BASE + slot * 8)
+    t.r[1] = obj
+    t.r[2] = if args.len() > 0 { args[0] } else { 0 }
+    t.r[8] = if args.len() > 1 { args[1] } else { 0 }
+    t.r[9] = if args.len() > 2 { args[2] } else { 0 }
+    if args.len() > 3 {
+        for i in 3..args.len() { t.m.put_u64_le(D11T_SP + 40 + (i - 3) * 8, args[i]) }
+    }
+    d11t_send(mut t, token)
+}
+
+priv fn d11t_views(mut t: D11Rig) -> bool {
+    if d11t_send(mut t, XD11_GATE).is_err() { return false }
+    if d11t_method(mut t, 0, 9, [0, D11T_BASE + 0x1060, d11t_out(4)]).is_err() { return false }
+    let back = d11t_obj(t, 4)
+    d11t_method(mut t, 1, 9, [back, 0, d11t_out(5)]).is_ok()
+}
+
+priv fn d11t_stage(mut t: D11Rig) -> bool {
+    if d11t_method(mut t, 4, 10, [D11T_BASE + 0x1800]).is_err() { return false }
+    t.m.put_u32_le(0x181c, 3)
+    t.m.put_u32_le(0x1820, 0)
+    t.m.put_u32_le(0x1824, 0x20000)
+    d11t_method(mut t, 1, 5, [D11T_BASE + 0x1800, 0, d11t_out(6)]).is_ok()
+}
+
+priv fn d11t_clear(mut t: D11Rig) -> Result<u64, str> {
+    let view = d11t_obj(t, 5)
+    d11t_method(mut t, 3, 50, [view, D11T_BASE + 0x1900])
+}
+
+test "D11 Win64 creates a windowed device and COM objects through guest vtables" {
+    let t = d11t_rig()
+    assert d11t_views(mut t)
+    assert t.s.width == 64 && t.s.height == 48 && t.s.format == 28
+    assert d11t_obj(t, 2) == 0xb000 && t.r[0] == 0
+    assert d11t_obj(t, 0) != d11t_obj(t, 1) && d11t_obj(t, 1) != d11t_obj(t, 3)
+    assert d11t_method(mut t, 0, 12, [D11T_BASE + 0x1a00]).is_ok()
+    assert d11_u64(t.m, 0x1a30) == 0xae550
+    assert d11t_method(mut t, 1, 37, []).is_ok() && t.r[0] == 0xb000
+    assert d11t_method(mut t, 1, 40, [d11t_out(7)]).is_ok()
+    assert d11t_obj(t, 7) == d11t_obj(t, 3)
+    assert d11t_method(mut t, 7, 2, []).is_ok() && t.r[0] == 1
+    assert d11t_method(mut t, 5, 7, [d11t_out(8)]).is_ok()
+    assert d11t_obj(t, 8) == d11t_obj(t, 4)
+    assert d11t_method(mut t, 4, 3, [d11t_out(9)]).is_ok() && d11t_obj(t, 9) == d11t_obj(t, 1)
+    assert d11t_method(mut t, 5, 8, [D11T_BASE + 0x1b00]).is_ok()
+    assert d11_u64(t.m, 0x1b04) == 4 && d11_uint(t.m, 0x1b00) == 28
+}
+
+test "D11 transfer snapshots RGBA bytes and maps a row and depth pitch" {
+    let t = d11t_rig()
+    assert d11t_views(mut t) && d11t_stage(mut t)
+    let stage = d11t_obj(t, 6)
+    let back = d11t_obj(t, 4)
+    let map = [stage, 0, 1, 0, D11T_BASE + 0x1a00]
+    assert d11t_method(mut t, 3, 14, map).is_err()
+    assert d11t_method(mut t, 3, 47, [stage, back]).is_err()
+    t.m.put_u32_le(0x1900, 0xbf800000)
+    t.m.put_u32_le(0x1904, 0x3f000000)
+    t.m.put_u32_le(0x1908, 0x40000000)
+    assert d11t_clear(mut t).is_ok()
+    assert t.s.clear == [0.0, 0.5, 1.0, 0.0]
+    assert d11t_method(mut t, 3, 47, [stage, back]).ok() == .Some(2)
+    assert d11t_method(mut t, 3, 14, map).is_err()
+    assert d11_readback(mut t.s, mut t.m, [4,3,2,1]).is_err()
+    let pixels: Vec<u8> = Vec.filled(64 * 48 * 4, 0)
+    pixels.put_u32_le(0, 0x01f12345)
+    pixels.put_u32_le(64 * 48 * 4 - 4, 0xff102030)
+    assert d11_readback(mut t.s, mut t.m, pixels).is_ok()
+    assert d11_readback(mut t.s, mut t.m, pixels).is_err()
+    assert d11t_method(mut t, 3, 14, map).is_ok()
+    let first = d11_u64(t.m, 0x1a00) - D11T_BASE
+    assert d11_uint(t.m, first) == 0x014523f1 && d11_uint(t.m, first + 64 * 48 * 4 - 4) == 0xff302010
+    assert d11_uint(t.m, 0x1a08) == 256 && d11_uint(t.m, 0x1a0c) == 12288
+}
+
+test "D11 a mapped staging texture blocks release and retains the prior snapshot" {
+    let t = d11t_rig()
+    assert d11t_views(mut t) && d11t_stage(mut t)
+    let stage = d11t_obj(t, 6)
+    let back = d11t_obj(t, 4)
+    let map = [stage, 0, 1, 0, D11T_BASE + 0x1a00]
+    assert d11t_clear(mut t).is_ok()
+    assert d11t_method(mut t, 3, 47, [stage, back]).ok() == .Some(2)
+    let pixels: Vec<u8> = Vec.filled(64 * 48 * 4, 0)
+    pixels.put_u32_le(0, 0x01f12345)
+    assert d11_readback(mut t.s, mut t.m, pixels).is_ok()
+    assert d11t_method(mut t, 3, 14, map).is_ok()
+    let first = d11_u64(t.m, 0x1a00) - D11T_BASE
+    assert d11t_method(mut t, 3, 14, map).is_err()
+    assert d11t_method(mut t, 6, 2, []).is_err()
+    assert d11t_method(mut t, 3, 47, [stage, back]).is_err()
+    assert d11t_method(mut t, 3, 15, [stage, 0]).is_ok()
+    assert d11t_method(mut t, 3, 15, [stage, 0]).is_err()
+    assert d11t_method(mut t, 0, 8, [0, 0]).ok() == .Some(1)
+    assert d11t_method(mut t, 0, 8, [0, 0]).is_err()
+    assert d11t_clear(mut t).is_ok()
+    assert d11t_method(mut t, 3, 14, map).is_ok() && d11_uint(t.m, first) == 0x014523f1
+}

@@ -1,0 +1,195 @@
+namespace library
+
+priv enum BenchIssue {
+    Cancel
+    Quit
+    Failed { reason: str }
+}
+
+priv struct BenchOutput {
+    stdout: std.bytes.Bytes = std.bytes.Bytes.new()
+    stderr: std.bytes.Bytes = std.bytes.Bytes.new()
+    status: std.sys.Exit = .Unknown
+}
+
+// Snapshot both trusted built-ins before starting either one. The signatures
+// belong to the actual EXE bytes, not to launcher selections or import names.
+priv fn stage_games(root: str, base: str) needs { std.sys.Fs } fails { BenchIssue, std.sys.IoError } {
+    for aster in [false, true] {
+        let game = bench_work(aster)
+        let source = std.path.join(root, game.path)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(source, 131072) catch {
+            std.sys.IoError { .. } => fail BenchIssue.Failed("Could not read the bundled copy of ${game.title}.")
+        }
+        if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != game.sha256 {
+            fail BenchIssue.Failed("The bundled copy of ${game.title} has changed. Restore the original game and try again.")
+        }
+        std.sys.Fs.write_atomic(std.path.join(base, game.file), bytes)?
+    }
+}
+
+priv fn bench_command(root: str, base: str, step: BenchStep) -> std.sys.Command {
+    let work = bench_work(step.aster)
+    let opt = if step.optimized { "1" } else { "0" }
+    let cmd = engine_command(root, .Native)
+    cmd.cwd = base.clone()
+    cmd.args = ["run", std.path.join(base, work.file), work.flag.clone()]
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "TZ=UTC", "HOME=$base", "TMPDIR=$base",
+        "ARMARC_NATIVE_CACHE=$base/cache-${work.file}-$opt", "ARMARC_OPT=$opt", "ARMARC_STATS=1",
+        "ARMARC_MUTE=1", "ARMARC_CONTROLLER=0", "ARMARC_VSYNC=0", "ARMARC_FRAME_LIMIT=0",
+        "ARMARC_BUDGET=2000000000"
+    ])
+    cmd.timeout_ns = BENCH_TIMEOUT
+    cmd
+}
+
+// Separate nonblocking pipes prevent engine statistics from being accepted
+// as guest output. Reject overlong streams instead of dropping a prefix.
+priv fn bench_drain(mut child: std.sys.IoChild, mut output: BenchOutput, mut buf: std.bytes.Bytes)
+    -> bool fails { std.sys.IoError } {
+    for errors in [false, true] {
+        loop {
+            buf.clear()
+            let n = read_bench_pipe(mut child, mut buf, errors) catch {
+                std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => break
+                _ => ?
+            }
+            if n == 0 { break }
+            if errors {
+                if n > MAX_OUTPUT - output.stderr.len() { return false }
+                output.stderr.push_bytes(buf.view_of())
+            } else {
+                if n > 4096 - output.stdout.len() { return false }
+                output.stdout.push_bytes(buf.view_of())
+            }
+        }
+    }
+    true
+}
+
+priv fn read_bench_pipe(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, errors: bool)
+    -> u64 fails { std.sys.IoError } {
+    if errors { return child.read_stderr_within(mut buf, 0)? }
+    child.read_stdout_within(mut buf, 0)?
+}
+
+priv fn bench_interrupt(session: Session, screen: Screen, delay: f64) -> Option<BenchIssue> needs { Kit } {
+    let action = poll(session, delay)
+    if action == .Quit { return .Some(.Quit) }
+    if action == .Back || pressed(screen) == .Back { return .Some(.Cancel) }
+    .None
+}
+
+priv fn bench_capture(session: Session, screen: Screen, cmd: std.sys.Command)
+    -> BenchOutput needs { Kit, std.sys.Process } fails { BenchIssue } {
+    let pipes = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    }
+    let start = std.perf.now_ns()
+    let child = std.sys.spawn_io(cmd, pipes) catch {
+        std.sys.IoError { .. } => fail BenchIssue.Failed("Could not start the bundled native engine.")
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let output = BenchOutput {}
+    loop {
+        let status = child.try_wait() catch {
+            std.sys.IoError { .. } => {
+                std.sys.IoChild.abort(move child)
+                fail BenchIssue.Failed("ArmArc lost contact with the native engine.")
+            }
+        }
+        let valid = bench_drain(mut child, mut output, mut buf) catch {
+            std.sys.IoError { .. } => {
+                std.sys.IoChild.abort(move child)
+                fail BenchIssue.Failed("ArmArc could not read the benchmark output.")
+            }
+        }
+        if !valid {
+            std.sys.IoChild.abort(move child)
+            fail BenchIssue.Failed("Unexpectedly long benchmark output.")
+        }
+        if status is .Some(code) {
+            release_reaped(move child)
+            output.status = code
+            return move output
+        }
+        if std.perf.now_ns() - start >= cmd.timeout_ns {
+            std.sys.IoChild.abort(move child)
+            fail BenchIssue.Failed("The native engine took too long to finish this run.")
+        }
+        if bench_interrupt(session, screen, 0.012) is .Some(stop) {
+            std.sys.IoChild.abort(move child)
+            fail stop.clone()
+        }
+    }
+}
+
+priv fn check_benchmark(session: Session, screen: Screen, root: str, base: str, step: BenchStep)
+    -> BenchTiming needs { Kit, std.sys.Process } fails { BenchIssue } {
+    if bench_interrupt(session, screen, 0.0) is .Some(stop) { fail stop.clone() }
+    let cmd = bench_command(root, base, step)
+    let output = bench_capture(session, screen, cmd)?
+    let read = bench_read(step, output.status, output.stdout.view_of(), output.stderr.view_of())
+    if read is .Err(reason) {
+        let work = bench_work(step.aster)
+        let mode = if step.optimized { "optimized" } else { "eager" }
+        fail BenchIssue.Failed("${work.title} ($mode)\n$reason")
+    }
+    let .Ok(timing) = move read else { fail BenchIssue.Failed("No valid benchmark time.") }
+    timing
+}
+
+priv fn bench_trials(session: Session, mut state: Library, mut screen: Screen)
+    needs { Kit, std.sys.Process, std.sys.Env, std.sys.Fs } fails { BenchIssue, std.sys.IoError } {
+    let temp = std.sys.Env.var("TMPDIR") ?? "/private/tmp"
+    if !temp.starts_with("/") { fail BenchIssue.Failed("The temporary folder must have an absolute path.") }
+    let base = std.path.join(std.path.resolve(temp)?, "ArmArc-Benchmark-${std.sys.Process.pid()}-${std.perf.now_ns()}")
+    std.sys.Fs.create_dir_mode(base, 0o700)?
+    defer std.sys.Fs.remove_tree(base)?
+    stage_games(state.root, base)?
+    let program = std.path.join(state.root, "bin/armarc-engine")
+    let engine = std.sys.Fs.lstat(program) catch {
+        std.sys.IoError { .. } => fail BenchIssue.Failed("ArmArc could not find its bundled native engine.")
+    }
+    for index in 0..BENCH_TOTAL {
+        let pool = Kit.push()
+        defer Kit.pop(pool)
+        if engine.kind != .File || std.sys.Fs.lstat(program)? != engine {
+            fail BenchIssue.Failed("The native engine changed. Restart ArmArc and try again.")
+        }
+        let step = bench_step(index)
+        let timing = check_benchmark(session, screen, state.root, base, step)?
+        let accepted = if step.aster { bench_accept(mut state.benchmark.aster, step, timing) }
+            else { bench_accept(mut state.benchmark.prism, step, timing) }
+        if !accepted { fail BenchIssue.Failed("The engine did not produce two distinct, consistent translations.") }
+        state.benchmark.completed += 1
+        if state.benchmark.completed < BENCH_TOTAL { redraw(session, mut screen, state) }
+    }
+    if bench_summary(state.benchmark.prism).is_none() || bench_summary(state.benchmark.aster).is_none() {
+        fail BenchIssue.Failed("ArmArc could not verify every timed pair.")
+    }
+}
+
+priv fn run_benchmark(session: Session, mut state: Library, mut screen: Screen) -> bool
+    needs { Kit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    state.benchmark = Benchmark { open: true, phase: .Running }
+    redraw(session, mut screen, state)
+    bench_trials(session, mut state, mut screen) catch {
+        BenchIssue.Quit => return false
+        BenchIssue.Cancel => {
+            state.benchmark = Benchmark { open: true, phase: .Cancelled }
+            return true
+        }
+        BenchIssue.Failed(reason) => {
+            state.benchmark = Benchmark { open: true, phase: .Failed, error: reason.clone() }
+            return true
+        }
+        std.sys.IoError { .. } => {
+            state.benchmark = Benchmark { open: true, phase: .Failed, error: "Could not access the temporary benchmark files. Check space and folder permissions." }
+            return true
+        }
+    }
+    state.benchmark.phase = .Done
+    true
+}

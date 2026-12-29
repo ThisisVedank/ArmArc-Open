@@ -1,0 +1,234 @@
+namespace engine
+
+priv struct RunOptions {
+    visible: bool = false
+    mute: bool = false
+    controller: str = ""
+    statistics: bool = false
+    vsync: bool = true
+    queued: bool = false
+    dxmt: str = ""
+    launch_token: str = ""
+    spatial: bool = false
+    // A headless job has a total budget. Visible programs renew it only
+    // after a completed frame so an accidental infinite loop is bounded.
+    budget: u64 = 2000000000
+    stop_after: u64 = 0
+    snapshot: str = ""
+    changes: Vec<KeyChange> = []
+    mouse: Vec<PointerChange> = []
+    trace: bool = false
+    fixed_random: Option<u64> = .None
+    fixed_millis: Option<u64> = .None
+    stdin_file: str = ""
+}
+
+@derive(Copy)
+priv struct SessionStats {
+    instructions: u64 = 0
+    events: u64 = 0
+    writes: u64 = 0
+    waited: u64 = 0
+    cpu_ns: u64 = 0
+    virtual_ms: u64 = 0
+}
+
+priv fn save_ppm(path: str, width: u64, height: u64, pixels: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Writer.with_capacity(width * height * 3 + 40)
+    b.push_bytes("P6\n$width $height\n255\n")
+    for i in 0..width * height {
+        b.push_u8(pixels[i * 4 + 2])
+        b.push_u8(pixels[i * 4 + 1])
+        b.push_u8(pixels[i * 4])
+    }
+    std.sys.Fs.write_atomic(path, b.view_of())?
+}
+
+priv fn run_guest(mut g: Guest, code: NativeCode, settings: RunOptions, mut view: Presenter, mut stats: SessionStats, start: u64) -> Result<u64,str> needs { Native, WindowKit, GpuKit, Dxmt, ConsoleKit, AudioKit, ControllerKit, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let cursor: u64 = 0
+    let fed = false
+    let display_console = settings.visible && guest_reads_console(g)
+    let mouse: u64 = 0
+    replay_input(mut view, mut g.win, settings, mut cursor, mut mouse)
+    // Frame-zero events only have a destination after CreateWindowEx.
+    // Polled key state, however, is available from process entry.
+    let before_window = !settings.visible && (!settings.changes.is_empty() || !settings.mouse.is_empty())
+    let last_poll = start
+    let event_limit: u64 = 0
+    loop {
+        let now = std.perf.now_ns()
+        if settings.visible && now - last_poll >= 1000000 {
+            if !view.terminals.is_empty() && !console_pump(mut view.terminals[0]) { return .Ok(0) }
+            last_poll = now
+            if !presenter_input(mut view, mut g.win) { return .Ok(0) }
+        }
+        if !settings.controller.is_empty() { xinput_poll(mut g.controller, settings.controller, g.win.keys, now) }
+        let before = g.regs[XLEFT]
+        let cpu_start = std.perf.now_ns()
+        let result = next_event(code, mut g, settings, start, stats.virtual_ms)
+        stats.cpu_ns += std.perf.now_ns() - cpu_start
+        stats.instructions += before - g.regs[XLEFT]
+        stats.events += 1
+        event_limit += 1
+        if event_limit > 1000000 { return .Err("Windows call limit reached") }
+        if result is .Err(reason) { return .Err(reason.clone()) }
+        let .Ok(event) = result else { return .Err("Invalid guest event") }
+        if before_window && g.win.open {
+            replay_input(mut view, mut g.win, settings, mut cursor, mut mouse)
+            before_window = false
+        }
+        match event {
+            HOST_RESUME => {},
+            HOST_EXIT => {
+                if !view.terminals.is_empty() { console_finish(mut view.terminals[0]) }
+                return .Ok(g.win.exit_code)
+            },
+            HOST_BLIT | HOST_PRESENT | HOST_D11_PRESENT => {
+                let capture = !settings.snapshot.is_empty() && view.frames + 1 == settings.stop_after
+                let frame = presenter_frame(mut view, g, event, settings.visible, settings.vsync, capture, true)
+                if frame is .Err(reason) { return .Err(reason.clone()) }
+                if settings.trace {
+                    let tag = if event == HOST_PRESENT { frame_tag(g.d3d.vertices) }
+                        else if event == HOST_D11_PRESENT { frame_tag(g.d11.vertices) }
+                        else { frame_tag(g.win.pixels) }
+                    std.sys.Stdio.eprintln("${view.frames - 1}\t$tag")
+                }
+                if capture {
+                    if event != HOST_BLIT { save_ppm(settings.snapshot, view.width, view.height, view.pixels)? }
+                    else { save_ppm(settings.snapshot, view.width, view.height, g.win.pixels)? }
+                }
+                if settings.stop_after != 0 && view.frames >= settings.stop_after { return .Ok(0) }
+                if settings.visible {
+                    if !presenter_input(mut view, mut g.win) { return .Ok(0) }
+                    last_poll = std.perf.now_ns()
+                    g.regs[XLEFT] = settings.budget
+                    event_limit = 0
+                }
+                if !settings.visible { replay_input(mut view, mut g.win, settings, mut cursor, mut mouse) }
+            },
+            HOST_MESSAGE => {
+                if !settings.visible { return .Err("GetMessage needs another window event. Use play for interactive input.") }
+                if view.windows.is_empty() {
+                    if !g.win.open { return .Err("GetMessage has no window for interactive input") }
+                    let ready = presenter_ready(mut view, g.win, g.win.client_width, g.win.client_height, true, settings.vsync)
+                    if ready is .Err(reason) { return .Err(reason.clone()) }
+                }
+                loop {
+                    if !presenter_input(mut view, mut g.win) { return .Ok(0) }
+                    let status = win_message_resume(mut g.win, mut g.regs, mut g.image.bytes, g.image.permissions)
+                    if status is .Err(reason) { return .Err(reason.clone()) }
+                    if status is .Ok(HOST_RESUME) { break }
+                    let _ = Native.delay(8000)
+                }
+            },
+            HOST_CONSOLE => {
+                if settings.visible {
+                    let typed = presenter_console_input(mut view, mut g)
+                    if typed is .Err(reason) { return .Err(reason.clone()) }
+                    if typed is .Ok(false) { return .Ok(0) }
+                    event_limit = 0
+                    g.regs[XLEFT] = settings.budget
+                    continue
+                }
+                if fed { return .Err("Console input exhausted") }
+                let text = if !settings.stdin_file.is_empty() {
+                    std.sys.Fs.read_regular_bounded(settings.stdin_file, 1048576)?
+                } else {
+                    if Native.tty(0) != 0 { return .Err("Use play for interactive input, or pipe a console replay to run") }
+                    std.sys.Stdio.read_all_bytes(1048576)?
+                }
+                let input = win_console_resume(mut g.win, mut g.regs, mut g.image.bytes, g.image.permissions, text.view_of(), true)
+                if input is .Err(reason) { return .Err(reason.clone()) }
+                fed = true
+            },
+            HOST_READBACK | HOST_D11_COPY => {
+                let draw = presenter_frame(mut view, g, event, false, false, true, false)
+                if draw is .Err(reason) { return .Err(reason.clone()) }
+                let copy = if event == HOST_D11_COPY {
+                    d11_readback(mut g.d11, mut g.image.bytes, view.pixels)
+                } else { d3d_readback(mut g.d3d, mut g.image.bytes, view.pixels) }
+                if copy is .Err(reason) { return .Err(reason.clone()) }
+            },
+            HOST_WRITE => {
+                stats.writes += g.win.output.len()
+                if stats.writes > 67108864 { return .Err("Guest stdout exceeded 64 MiB") }
+                if display_console {
+                    if !presenter_terminal(mut view) { return .Err("AppKit could not open a console") }
+                    if !console_write(mut view.terminals[0], g.win.output) { return .Ok(0) }
+                } else {
+                    std.sys.Stdio.write_out(g.win.output)?
+                }
+                g.win.output.clear()
+            },
+            HOST_WAIT => {
+                if settings.visible {
+                    let wait_start = std.perf.now_ns()
+                    let left = g.win.sleep_ms
+                    while left > 0 {
+                        let chunk = std.num.min(left, 16)
+                        let _ = Native.delay((chunk * 1000).to_u32())
+                        left -= chunk
+                        if !view.windows.is_empty() && !presenter_input(mut view, mut g.win) { return .Ok(0) }
+                    }
+                    stats.waited += std.perf.now_ns() - wait_start
+                } else {
+                    stats.virtual_ms += g.win.sleep_ms
+                }
+                if g.audio.pending != 0 {
+                    let live = if settings.fixed_millis is .Some(ms) { ms * 1000000 } else { std.perf.now_ns() - start }
+                    let tick = live.wrapping_add(stats.virtual_ms.wrapping_mul(1000000))
+                    let done = audio_poll(mut g.audio, mut g.image.bytes, g.image.permissions, tick)
+                    if done is .Err(reason) { return .Err(reason.clone()) }
+                }
+            },
+            _ => return .Err("Unknown host event $event")
+        }
+    }
+}
+
+priv fn launch_guest(move g: Guest, code: NativeCode, settings: RunOptions) -> u8 needs { Native, WindowKit, GpuKit, Dxmt, ConsoleKit, AudioKit, ControllerKit, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    g.audio.interactive = settings.visible && !settings.mute
+    defer audio_close(mut g.audio)
+    g.d11.dxmt = !settings.dxmt.is_empty()
+    let view = Presenter {
+        spatial: settings.spatial, queued: settings.queued, trace_present: settings.statistics,
+        dxmt: settings.dxmt.clone()
+    }
+    defer presenter_close(mut view)
+    let stats = SessionStats {}
+    let start = std.perf.now_ns()
+    let outcome = run_guest(mut g, code, settings, mut view, mut stats, start)?
+    if !presenter_drain(mut view) {
+        std.sys.Stdio.eprintln("A Metal command failed to complete")
+        return 7
+    }
+    let elapsed = std.perf.now_ns() - start
+    if settings.statistics {
+        presenter_stats(view)
+        if settings.visible { std.sys.Stdio.eprintln("spatial=${view.spatial}") }
+        let first = if view.frames == 0 { 0 } else { view.first_ns - start }
+        std.sys.Stdio.eprintln("instructions=${stats.instructions} host_events=${stats.events} stdout_bytes=${stats.writes} frames=${view.frames} width=${view.width} height=${view.height}")
+        std.sys.Stdio.eprintln("run_ns=$elapsed first_frame_ns=$first dispatch_ns=${stats.cpu_ns} sleep_ns=${stats.waited} draw_ns=${view.draw_ns} present_ns=${view.display_ns}")
+        if !view.devices.is_empty() || !view.shaders.is_empty() {
+            let gpu = if !view.shaders.is_empty() { view.shaders[0].surface } else { view.devices[0] }
+            std.sys.Stdio.eprintln("gpu_samples=${gpu.gpu_samples} gpu_ns=${gpu.gpu_ns} encode_ns=${gpu.encode_ns} submit_ns=${gpu.submit_ns} wait_ns=${gpu.wait_ns} readback_ns=${gpu.readback_ns}")
+        }
+    }
+    match outcome {
+        .Ok(status) => {
+            if !settings.snapshot.is_empty() && view.frames < settings.stop_after {
+                std.sys.Stdio.eprintln("Guest exited before the requested frame")
+                return 8
+            }
+            if settings.statistics { std.sys.Stdio.eprintln("guest_status=$status") }
+            (status & 255).to_u8()
+        },
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("ArmArc stopped: $reason")
+            if g.unsupported_service && valid_launch_token(settings.launch_token) {
+                std.sys.Stdio.eprintln("ARMARC_COMPAT_V1=${settings.launch_token}")
+            }
+            124
+        }
+    }
+}

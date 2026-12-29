@@ -1,0 +1,170 @@
+namespace runtime
+
+/// Metadata for an AMD64 PE32+ image. Entry is an RVA. Code starts at the
+/// entry point and excludes file padding, virtual zero fill and other sections.
+/// Only ordinary import descriptors are listed, without resolving DLLs.
+pub struct PeImage {
+    pub entry: u64
+    pub base: u64
+    pub code: Vec<u8>
+    pub sections: u64
+    pub imports: Vec<str>
+    pub subsystem: u64
+}
+
+// Header windows are checked before reading. Widen all 32-bit file offsets
+// and lengths to u64 before addition, including untrusted section lengths.
+priv fn pe16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256
+}
+
+priv fn pe32(data: [u8], at: u64) -> u64 {
+    pe16(data, at) + pe16(data, at + 2) * 65536
+}
+
+@derive(Copy)
+priv struct PeSection {
+    rva: u64
+    size: u64
+    raw: u64
+    bytes: u64
+    executable: bool
+    readable: bool
+    writable: bool
+}
+
+// Reject ambiguous mappings and truncated file data before attempting RVA lookup.
+priv fn pe_sections(data: [u8], table: u64, count: u64, headers: u64, image: u64) -> Option<Vec<PeSection>> {
+    let items: Vec<PeSection> = []
+    for i in 0..count {
+        let at = table + 40 * i
+        let virtual_size = pe32(data, at + 8)
+        let rva = pe32(data, at + 12)
+        let bytes = pe32(data, at + 16)
+        let raw = pe32(data, at + 20)
+        let size = if virtual_size == 0 { bytes } else { virtual_size }
+        if rva + size > image || (size > 0 && rva < headers) {
+            return .None
+        }
+        if bytes > 0 && (raw < headers || raw + bytes > data.len()) {
+            return .None
+        }
+        for old in items {
+            if size > 0 && old.size > 0 && rva < old.rva + old.size && old.rva < rva + size {
+                return .None
+            }
+            if bytes > 0 && old.bytes > 0 && raw < old.raw + old.bytes && old.raw < raw + bytes {
+                return .None
+            }
+        }
+        let flags = pe32(data, at + 36)
+        let executable = (flags & 0x20000000) != 0
+        let readable = (flags & 0x40000000) != 0
+        let writable = (flags & 0x80000000) != 0
+        items.push(PeSection { rva, size, raw, bytes, executable, readable, writable })
+    }
+    .Some(items)
+}
+
+@derive(Copy)
+priv struct PeSpan {
+    start: u64
+    end: u64
+}
+
+priv fn pe_span(items: [PeSection], rva: u64, code: bool) -> Option<PeSpan> {
+    for item in items {
+        let backed = std.num.min(item.size, item.bytes)
+        if rva >= item.rva && rva < item.rva + backed && (!code || item.executable) {
+            return .Some(PeSpan { start: item.raw + (rva - item.rva), end: item.raw + backed })
+        }
+    }
+    .None
+}
+
+// Bound retained names and descriptor scans independently of input size.
+priv fn pe_imports(data: [u8], items: [PeSection], directory: u64, size: u64) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    if directory == 0 && size == 0 { return .Some(names) }
+    let .Some(table) = pe_span(items, directory, false) else { return .None }
+    let end = table.start + size
+    if end > table.end { return .None }
+    let at = table.start
+    while at + 20 <= end {
+        let rva = pe32(data, at + 12)
+        if rva == 0 {
+            for byte in data[at..at + 20] {
+                if byte != 0 { return .None }
+            }
+            return .Some(names)
+        }
+        if names.len() >= 4096 { return .None }
+        let .Some(name) = pe_span(items, rva, false) else { return .None }
+        let limit = std.num.min(name.end, name.start + 261)
+        let stop = data.find_byte(name.start, limit, 0)
+        if stop == limit || stop == name.start { return .None }
+        for byte in data[name.start..stop] {
+            if byte < 32 || byte > 126 { return .None }
+        }
+        names.push(std.text.from_utf8_lossy(data[name.start..stop]))
+        at += 20
+    }
+    .None
+}
+
+priv struct PeHeaders {
+    opt: u64
+    base: u64
+    entry: u64
+    count: u64
+    items: Vec<PeSection>
+}
+
+priv fn pe_headers(data: [u8]) -> Option<PeHeaders> {
+    if data.len() < 64 || pe16(data, 0) != 0x5a4d { return .None }
+    let nt = pe32(data, 60)
+    let opt = nt + 24
+    if nt < 64 || opt > data.len() || pe32(data, nt) != 0x4550 || pe16(data, nt + 4) != 0x8664 {
+        return .None
+    }
+    let sections = pe16(data, nt + 6)
+    let length = pe16(data, nt + 20)
+    let table = opt + length
+    if sections == 0 || sections > 96 || length < 112 || table > data.len() || pe16(data, opt) != 0x20b {
+        return .None
+    }
+    let image = pe32(data, opt + 56)
+    let headers = pe32(data, opt + 60)
+    let count = pe32(data, opt + 108)
+    if table + sections * 40 > headers || headers > data.len() || headers > image || 112 + count * 8 > length {
+        return .None
+    }
+    let entry = pe32(data, opt + 16)
+    let base = pe32(data, opt + 24) + pe32(data, opt + 28) * 0x100000000
+    if base > std.u64.MAX - image { return .None }
+    let .Some(items) = pe_sections(data, table, sections, headers, image) else { return .None }
+    .Some(PeHeaders { opt, base, entry, count, items })
+}
+
+/// Read an executable entry and ordinary imports, without loading or running
+/// the image. Caps code at 16 MiB, DLL descriptors at 4096 and names at 260
+/// printable ASCII bytes. Each directory must fit in one file-backed section.
+/// This checks the fields needed for inspection, not Windows loader eligibility.
+pub fn parse_pe(data: [u8]) -> Option<PeImage> {
+    let .Some(header) = pe_headers(data) else { return .None }
+    let opt = header.opt
+    let entry = header.entry
+    let base = header.base
+    let count = header.count
+    let sections = header.items.len()
+    let subsystem = pe16(data, opt + 68)
+    let .Some(span) = pe_span(header.items, entry, true) else { return .None }
+    let directory = if count >= 2 { pe32(data, opt + 120) } else { 0 }
+    let size = if count >= 2 { pe32(data, opt + 124) } else { 0 }
+    let .Some(imports) = pe_imports(data, header.items, directory, size) else { return .None }
+    let end = std.num.min(span.end, span.start + 16777216)
+    let bytes = std.bytes.Bytes.with_capacity(end - span.start)
+    bytes.push_bytes(data[span.start..end])
+    let code = bytes.into_vec()
+    .Some(PeImage { entry, base, code, sections, imports, subsystem })
+}

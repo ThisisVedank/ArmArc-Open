@@ -1,0 +1,199 @@
+namespace engine
+
+test "D11 rejects bad Win64 frames and output aliases before publishing a device" {
+    let t = d11t_rig()
+    t.r[4] += 8
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.r[4] = D11T_BASE + 65536 - 88
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.r[4] = D11T_BASE + D11T_SP
+    t.p[2] = 1
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.p[2] = 3
+    t.m.put_u64_le(D11T_SP + 96, d11t_out(1) + 5)
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.m.put_u64_le(D11T_SP + 96, D11T_BASE + D11T_DESC + 8)
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.m.put_u64_le(D11T_SP + 96, D11T_BASE + 65532)
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.m.put_u64_le(D11T_SP + 96, std.u64.MAX - 2)
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    assert t.s.width == 0 && d11t_obj(t, 0) == 0 && d11t_obj(t, 1) == 0 && d11t_obj(t, 2) == 0
+    t.m.put_u64_le(D11T_SP + 96, 0)
+    assert d11t_send(mut t, XD11_GATE).is_ok() && d11t_obj(t, 3) == 0
+    assert d11t_method(mut t, 1, 40, [d11t_out(3)]).is_ok()
+    assert d11t_obj(t, 3) != 0 && d11t_method(mut t, 3, 112, []).is_ok()
+}
+
+test "D11 rejects unsupported swap descriptors and invalid feature levels" {
+    let t = d11t_rig()
+    for field in [0u64, 4, 16, 20, 24, 28, 32, 36, 40, 60, 64] {
+        let old = std.bytes.load_u32_le(t.m, D11T_DESC + field)
+        t.m.put_u32_le(D11T_DESC + field, 0xffffffff)
+        assert d11t_send(mut t, XD11_GATE).is_err()
+        t.m.put_u32_le(D11T_DESC + field, old)
+    }
+    t.r[9] = 2 // debug layer
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.r[9] = 0x20
+    t.m.put_u32_le(0x1050, 0x9100)
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    t.m.put_u64_le(D11T_SP + 40, 0)
+    t.m.put_u64_le(D11T_SP + 48, 0)
+    t.r[2] = 5
+    assert d11t_send(mut t, XD11_GATE).is_ok()
+    assert d11t_obj(t, 2) == 0xb000
+    assert d11t_send(mut t, XD11_GATE).is_err()
+    assert d11t_method(mut t, 1, 38, []).is_ok() && t.r[0] == 0x20
+}
+
+test "D11 validates interface IDs, object lifetimes and dispatch tokens" {
+    let t = d11t_rig()
+    assert d11t_views(mut t)
+    let ctx = d11t_obj(t, 3)
+    let view = d11t_obj(t, 5)
+    let bad = D11T_BASE + 0x1060
+    assert d11t_method(mut t, 3, 0, [bad, d11t_out(7)]).is_ok()
+    assert t.r[0] == 0x80004002 && d11t_obj(t, 7) == 0
+    t.m.put_u64_le(0x1098, 0x46000000000000c0)
+    assert d11t_method(mut t, 3, 0, [D11T_BASE + 0x1090, d11t_out(7)]).is_ok()
+    assert t.r[0] == 0 && d11t_obj(t, 7) == ctx
+    assert d11t_method(mut t, 3, 1, []).is_ok() && t.r[0] == 3
+    assert d11t_method(mut t, 7, 2, []).is_ok() && t.r[0] == 2
+    assert d11t_method(mut t, 7, 2, []).is_ok() && t.r[0] == 1
+    let vt = d11_u64(t.m, ctx - D11T_BASE)
+    let token = d11_u64(t.m, vt - D11T_BASE + 8)
+    t.r[1] = view
+    assert d11t_send(mut t, token).is_err()
+    t.r[1] = ctx + 8
+    assert d11t_send(mut t, token).is_err()
+    t.r[1] = ctx
+    assert d11t_send(mut t, token + 1).is_err()
+    assert d11t_send(mut t, std.u64.MAX).is_err()
+    assert d11t_method(mut t, 3, 12, []).is_err() // DrawIndexed
+    assert d11t_method(mut t, 3, 2, []).is_ok() && t.r[0] == 0
+    assert d11t_method(mut t, 3, 1, []).is_err()
+}
+
+test "D11 refuses missing pages, protected output writes and nested staging copies" {
+    let t = d11t_rig()
+    assert d11t_views(mut t) && d11t_stage(mut t)
+    let stage = d11t_obj(t, 6)
+    let back = d11t_obj(t, 4)
+    assert d11t_method(mut t, 4, 10, [D11T_BASE + 65536]).is_err()
+    assert d11t_method(mut t, 6, 10, [D11T_BASE + 65536 + 4096]).is_err()
+    assert d11t_method(mut t, 3, 47, [back, stage]).is_err()
+    assert d11t_clear(mut t).is_ok()
+    t.p[18] = 3
+    assert d11t_method(mut t, 3, 47, [stage, back]).is_err()
+    t.p[18] = 0
+    assert d11t_method(mut t, 3, 47, [stage, back]).is_err()
+    t.p[18] = 1
+    assert d11t_method(mut t, 3, 47, [stage, back]).ok() == .Some(2)
+    assert d11t_method(mut t, 3, 47, [stage, back]).is_err()
+    let pixels: Vec<u8> = Vec.filled(64 * 48 * 4, 5)
+    let small: Vec<u8> = Vec.filled(4096, 0)
+    assert d11_readback(mut t.s, mut small, pixels).is_err()
+    assert d11_readback(mut t.s, mut t.m, pixels).is_ok()
+}
+
+test "D11 BGRA staging preserves channel order and only permits matching read-only textures" {
+    let t = d11t_rig()
+    t.m.put_u32_le(D11T_DESC + 16, 87)
+    assert d11t_views(mut t)
+    assert d11t_method(mut t, 4, 10, [D11T_BASE + 0x1800]).is_ok()
+    assert d11_uint(t.m, 0x1810) == 87 && d11_uint(t.m, 0x1820) == 0x20
+    assert d11t_method(mut t, 1, 5, [D11T_BASE + 0x1800, 0, d11t_out(6)]).is_err()
+    assert d11t_stage(mut t) && !d11t_stage(mut t)
+    let stage = d11t_obj(t, 6)
+    let back = d11t_obj(t, 4)
+    assert d11t_clear(mut t).is_ok()
+    assert d11t_method(mut t, 3, 47, [stage, back]).ok() == .Some(2)
+    let pixels: Vec<u8> = Vec.filled(64 * 48 * 4, 0)
+    pixels.put_u32_le(0, 0x12345678)
+    assert d11_readback(mut t.s, mut t.m, pixels).is_ok()
+    assert d11t_method(mut t, 3, 14, [stage, 0, 2, 0, D11T_BASE + 0x1a00]).is_err()
+    assert d11t_method(mut t, 3, 14, [stage, 0, 1, 1, D11T_BASE + 0x1a00]).is_err()
+    assert d11t_method(mut t, 3, 14, [stage, 0, 1, 0, D11T_BASE + 0x1a00]).is_ok()
+    assert d11_uint(t.m, d11_u64(t.m, 0x1a00) - D11T_BASE) == 0x12345678
+}
+
+test "D11 rejects invalid raster state and never consumes a partial frame on error" {
+    let t = d11t_rig()
+    assert d11t_views(mut t)
+    assert d11t_method(mut t, 3, 33, [2, d11t_out(5), 0]).is_err()
+    assert d11t_method(mut t, 3, 33, [1, d11t_out(4), 0]).is_err()
+    assert d11t_method(mut t, 3, 33, [1, d11t_out(5), 1]).is_err()
+    assert d11t_method(mut t, 3, 44, [1, D11T_BASE + 0x1c00]).is_err()
+    assert d11t_method(mut t, 3, 24, [5]).is_err()
+    assert d11t_method(mut t, 3, 13, [3, 0]).is_err()
+    assert d11t_clear(mut t).is_ok()
+    t.m.put_u32_le(0x1900, 0x7fc00000)
+    assert d11t_clear(mut t).is_err() && t.s.clear[0] == 0.0
+    assert d11t_method(mut t, 0, 8, [0, 1]).is_err()
+    assert d11t_method(mut t, 0, 8, [2, 0]).is_err()
+    assert d11t_method(mut t, 0, 8, [1, 0]).ok() == .Some(1)
+}
+
+test "D11 validates null outputs without allocating a live resource" {
+    let t = d11t_rig()
+    assert d11t_views(mut t)
+    let back = d11t_obj(t, 4)
+    assert d11t_method(mut t, 1, 9, [back, 0, 0]).is_ok() && t.r[0] == 1
+    assert d11t_stage(mut t)
+    assert d11t_method(mut t, 1, 5, [D11T_BASE + 0x1800, 0, 0]).is_ok() && t.r[0] == 1
+    t.m.put_u32_le(0x3000, 96)
+    t.m.put_u32_le(0x3004, 1)
+    t.m.put_u32_le(0x3008, 1)
+    t.m.put_u64_le(0x3020, D11T_BASE + 0x7000)
+    assert d11t_method(mut t, 1, 3, [D11T_BASE + 0x3000, D11T_BASE + 0x3020, 0]).is_ok() && t.r[0] == 1
+    assert t.s.refs[D11_RTV] == 1 && t.s.refs[D11_READ] == 1 && t.s.refs[D11_VB] == 0
+    t.m.put_u32_le(0x3008, 2)
+    assert d11t_method(mut t, 1, 3, [D11T_BASE + 0x3000, D11T_BASE + 0x3020, 0]).is_err()
+}
+
+test "D11 caps immutable buffers and recycles unbound allocations" {
+    let t = d11t_rig()
+    assert d11t_views(mut t)
+    assert d11t_buffer(mut t, 32, 0, false)
+    let args = [D11T_BASE + 0x3000, D11T_BASE + 0x3020, d11t_out(12)]
+    assert d11t_method(mut t, 11, 2, []).is_ok() && t.r[0] == 1
+    for i in 0..3 {
+        assert d11t_method(mut t, 1, 3, args).is_ok()
+        assert d11t_obj(t, 12) != d11t_obj(t, 11)
+    }
+    assert d11t_method(mut t, 1, 3, args).is_err()
+    assert d11t_method(mut t, 3, 110, []).is_ok()
+    assert d11t_method(mut t, 1, 3, args).is_ok()
+    assert d11t_obj(t, 12) == d11t_obj(t, 11)
+    assert d11t_method(mut t, 12, 7, [D11T_BASE + 0x3200]).is_ok()
+    assert d11_uint(t.m, 0x3200) == 1
+    assert d11t_method(mut t, 12, 10, [D11T_BASE + 0x3200]).is_ok()
+    assert d11_uint(t.m, 0x3200) == 192 && d11_uint(t.m, 0x3204) == 1
+}
+
+test "D11 limits staging size independently of rendering dimensions" {
+    let t = d11t_rig()
+    t.m.put_u32_le(D11T_DESC, 512)
+    t.m.put_u32_le(D11T_DESC + 4, 513)
+    assert d11t_views(mut t)
+    assert !d11t_stage(mut t) && d11t_obj(t, 6) == 0
+    assert d11t_clear(mut t).is_ok()
+    assert d11t_method(mut t, 0, 8, [0, 0]).ok() == .Some(1)
+}
+
+test "D11 rejects disabled, truncated and writable COM pages" {
+    let t = d11t_rig()
+    for mode in [0u8, 3, 5] {
+        t.p[16] = mode
+        assert d11t_send(mut t, XD11_GATE).is_err() && d11t_obj(t, 0) == 0
+    }
+    t.p[16] = 1
+    assert d11t_send(mut t, XD11_GATE).is_ok()
+    assert d11_init(mut t.m, D11T_BASE + 1, D11T_BASE + 1 + 4096).is_err()
+    assert d11_init(mut t.m, D11T_BASE, D11T_BASE + 65536 + 4096).is_err()
+    assert d11_init(mut t.m, D11T_BASE, D11T_BASE - 4096).is_err()
+    assert d11_init(mut t.m, XD11_GATE, XD11_GATE).is_err()
+    t.m.resize_u8(t.m.len() - 1, 0)
+    assert d11t_method(mut t, 0, 2, []).is_err()
+}

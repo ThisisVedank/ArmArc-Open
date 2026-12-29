@@ -1,0 +1,53 @@
+namespace engine
+
+// Compare immediate-count expansions against the separately checked CL
+// path, with a deliberately wrong count register on the immediate path.
+priv fn am_shift_load(mut s: str, width: u64, count: u64, double: bool) {
+    let mask = std.u64.MAX >> (64 - width * 8)
+    let left = 0x952a1d17651da57bu64 & mask
+    let right = 0x235a9c0d1e737e81u64 & mask
+    s.push("    ldr x0, =$left\n    mov x25, #2245\n")
+    if double { s.push("    ldr x1, =$right\n    mov x2, #$count\n") }
+    else { s.push("    mov x1, #$count\n") }
+}
+
+priv fn am_shift_suite(mut s: str) {
+    let id: u64 = 50
+    for width in [1u64, 2, 4, 8] {
+        let arg = XArg { tag:1, reg:0, width }
+        let cl = XArg { tag:1, reg:1, width:1 }
+        let mask: u64 = if width == 8 { 63 } else { 31 }
+        for k in ["shl", "shr", "sar", "rol", "ror", "shld", "shrd"] {
+            let double = k == "shld" || k == "shrd"
+            if double && width == 1 { continue }
+            s.push("    mov w20, #$id\n")
+            id += 1
+            let dynamic = XIns {
+                pc:0, size:1, kind:k.clone(), dst:arg,
+                src:if double { arg } else { cl }, aux:if double { cl } else { XArg {} }
+            }
+            assert !arm_uses_immediate(dynamic)
+            for n in [0u64, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255] {
+                let imm = XArg { tag:2, width:1, value:n }
+                let fixed = dynamic.clone()
+                if double { fixed.aux = imm } else { fixed.src = imm }
+                assert arm_uses_immediate(fixed)
+                for flags in [0u64, AM_CF | AM_OF, AM_ALL] {
+                    am_shift_load(mut s, width, n, double)
+                    assert arm_math_mask(mut s, dynamic, flags)
+                    s.push("    mov x9, x0\n    mov x10, x25\n")
+                    am_shift_load(mut s, width, 3, double)
+                    let body = ""
+                    assert arm_math_mask(mut body, fixed, flags)
+                    if (n & mask) == 0 { assert body.is_empty() }
+                    assert !body.contains("cbz") && !body.contains("b.ne")
+                    s.push(body)
+                    if width < 8 {
+                        s.push("    ubfx x0, x0, #0, #${width * 8}\n    ubfx x9, x9, #0, #${width * 8}\n")
+                    }
+                    s.push("    cmp x9, x0\n    b.ne Lfailed\n    cmp x10, x25\n    b.ne Lfailed\n")
+                }
+            }
+        }
+    }
+}

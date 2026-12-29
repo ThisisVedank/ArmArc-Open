@@ -1,0 +1,133 @@
+namespace hostcompare
+
+priv struct Work {
+    name: str
+    flag: str
+    expected: str
+    sha256: str
+}
+
+priv fn workloads() -> Vec<Work> {
+    [
+        Work {
+            name: "prism", flag: "--verify", expected: "9c3442bc\n78fca687\nf7cbb476\n06df4996\n",
+            sha256: "9e3fdec5d7095b9497887e53be3ca3a0911049b191b84165ea474cd9bb3d1135"
+        },
+        Work {
+            name: "aster", flag: "--logic", expected: "ASTER a8c51f2f\n",
+            sha256: "88516a99c94ef0911f12eb9e858f9e68b72afbd9c22ffea722b9ca748bf21136"
+        }
+    ]
+}
+
+priv fn digest(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn macho(bytes: [u8], x86: bool) -> bool {
+    let cpu: u32 = if x86 { 0x01000007 } else { 0x0100000c }
+    bytes.len() >= 32 && std.bytes.load_u32_le(bytes, 0) == 0xfeedfacf && std.bytes.load_u32_le(bytes, 4) == cpu
+}
+
+// Record the executable slices that actually ran, including the engine copy.
+// An Intel build must be single-architecture so the OS cannot prefer arm64.
+priv fn manifest(base: str, games: [Work], rosetta: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = ["armarc-engine", "compare"]
+    let hashes = ""
+    for game in games {
+        let path = "${game.name}.exe"
+        let pe = std.sys.Fs.read_regular_bounded_nofollow("$base/$path", 1048576)?
+        let tags = std.sys.Fs.read_regular_bounded_nofollow("$base/${game.name}.txt", 4096)?
+        if digest(pe) != game.sha256 || !std.bytes.eq(tags, game.expected) { fail std.sys.io(.Invalid, path) }
+        hashes.push("${game.sha256}  $path\n${digest(tags)}  ${game.name}.txt\n")
+        files.push("${game.name}-arm64")
+        if rosetta { files.push("${game.name}-x86_64") }
+    }
+    for file in files {
+        let content = std.sys.Fs.read_regular_bounded_nofollow("$base/$file", 33554432)?
+        if !macho(content, file.ends_with("-x86_64")) { fail std.sys.io(.Invalid, file) }
+        hashes.push("${digest(content)}  $file\n")
+    }
+    let sources: Vec<str> = ["run.sh", "compiler.txt"]
+    for folder in ["validation/host/guest", "validation/host/runner", "games/aster", "games/skyline"] {
+        for entry in std.sys.Fs.list("$base/$folder")? {
+            let name = entry.name
+            if name.ends_with(".c") || name.ends_with(".h") || name.ends_with(".blood") ||
+                name.ends_with(".def") || name.ends_with(".sh") { sources.push("$folder/$name") }
+        }
+    }
+    sources.sort()
+    for file in sources {
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$base/$file", 1048576)?
+        hashes.push("${digest(data)}  $file\n")
+    }
+    hashes
+}
+
+priv fn probe(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = 10000000000
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != .Code(0) || out.stdout.is_empty() { fail std.sys.io(.Invalid, program) }
+    std.mem.take(mut out.stdout)
+}
+
+priv fn description(base: str, opt: Options) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let info = "repeat_trials=${opt.trials} rosetta=${opt.rosetta} ARMARC_OPT=1 ARMARC_STATS=1\n"
+    for work in workloads() { info.push("${work.name}.exe ${work.flag} scripted_steps=120\n") }
+    info.push(probe("/usr/bin/sw_vers", [])?)
+    info.push(probe("/usr/sbin/sysctl", ["machdep.cpu.brand_string", "hw.memsize", "hw.logicalcpu"])?)
+    info.push(probe("/usr/bin/clang", ["--version"])?)
+    info.push("SDK ")
+    info.push(probe("/usr/bin/xcrun", ["--show-sdk-build-version"])?)
+    info.push(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow("$base/compiler.txt", 4096)?))
+    info
+}
+
+priv struct Sample {
+    name: str
+    route: str
+    round: u64
+    position: u64
+    wall: u64
+    metrics: Counters
+    tag: str
+}
+
+priv fn matches(status: std.sys.Exit, got: [u8], expected: str) -> bool {
+    status == .Code(0) && std.bytes.eq(got, expected)
+}
+
+priv fn measure(base: str, game: Work, route: str, round: u64, position: u64) -> Option<Sample>
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let engine = route == "armarc"
+    let program = if engine { "$base/armarc-engine" } else { "$base/${game.name}-$route" }
+    let cmd = std.sys.command(program)
+    cmd.cwd = base.clone()
+    cmd.args = if engine { ["run", "${game.name}.exe", game.flag.clone()] } else { [game.flag.clone()] }
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C",
+        "ARMARC_OPT=1", "ARMARC_STATS=1", "ARMARC_NATIVE_CACHE=$base/cache"
+    ])
+    cmd.timeout_ns = 60000000000
+    let commands: Vec<std.sys.Command> = [move cmd]
+    let start = std.perf.now_ns()
+    let batch = std.sys.run_capture_batch(commands, 1)?
+    let wall = std.perf.now_ns() - start
+    let out = batch[0]
+    let text = std.text.from_utf8_lossy(out.stderr)
+    let label = "${game.name} $route round $round"
+    if out.spawn.is_some() || out.truncated || out.timed_out || !matches(out.status, out.stdout, game.expected) {
+        std.sys.Stdio.eprintln("Rejected $label. Exit ${out.status}, stdout SHA-256 ${digest(out.stdout)}. $text")
+        return .None
+    }
+    let .Some(metrics) = counters(text, engine, round == 0, wall, out.stdout.len()) else {
+        std.sys.Stdio.eprintln("Rejected $label. Unexpected time, cache state or guest status. $text")
+        return .None
+    }
+    .Some(Sample {
+        name: game.name.clone(), route: route.clone(), round, position, wall,
+        metrics: move metrics, tag: digest(out.stdout)
+    })
+}

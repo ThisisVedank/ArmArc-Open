@@ -1,0 +1,238 @@
+namespace engine
+
+// Windows GDI handles are opaque values. Reusing a guest heap location
+// does not revive an old bitmap or memory DC handle.
+priv const WIN_STOCK_BITMAP: u64 = 0x40001
+priv const WIN_DC_LIMIT: u64 = 128
+priv const WIN_BITMAP_LIMIT: u64 = 256
+
+@derive(Copy)
+priv struct WinMemoryDC {
+    handle: u64
+    selected: u64 = WIN_STOCK_BITMAP
+}
+
+@derive(Copy)
+priv struct WinBitmap {
+    handle: u64 = 0
+    bits: u64 = 0
+    width: u64
+    height: u64
+    stride: u64
+    channels: u64
+    top_down: bool
+}
+
+priv fn win_dc_index(win: WinState, handle: u64) -> Option<u64> {
+    for i in 0..win.dcs.len() {
+        if win.dcs[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn win_bitmap_index(win: WinState, handle: u64) -> Option<u64> {
+    for i in 0..win.bitmaps.len() {
+        if win.bitmaps[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn win_selected(win: WinState, dc: u64) -> Option<WinBitmap> {
+    let .Some(i) = win_dc_index(win, dc) else { return .None }
+    let .Some(j) = win_bitmap_index(win, win.dcs[i].selected) else { return .None }
+    .Some(win.bitmaps[j])
+}
+
+priv fn win_active_dc(win: WinState, handle: u64) -> bool {
+    if handle == WIN_DC { return win.open && (win.dc_refs > 0 || win.paint.active) }
+    win_dc_index(win, handle).is_some()
+}
+
+// Invalid GDI handles return failure rather than faulting the guest.
+priv fn win_gdi_status(mut regs: [u64], value: u64) -> Result<u64, str> {
+    regs[0] = value
+    .Ok(0)
+}
+
+priv fn win_dc_ops(mut win: WinState, name: str, mut regs: [u64]) -> Result<u64, str> {
+    let handle = regs[1]
+    if name == "CreateCompatibleDC" {
+        if (handle != 0 && !win_active_dc(win, handle)) || win.dcs.len() >= WIN_DC_LIMIT || win.next_handle >= 0xffffffff {
+            return win_gdi_status(mut regs, 0)
+        }
+        let token = win.next_handle
+        win.next_handle += 1
+        win.dcs.push(WinMemoryDC { handle: token })
+        return win_gdi_status(mut regs, token)
+    }
+    if name == "DeleteObject" {
+        if win_brush_index(win, handle) is .Some(index) {
+            let _ = win.brushes.try_remove(index)
+            return win_gdi_status(mut regs, 1)
+        }
+        let .Some(i) = win_bitmap_index(win, handle) else { return win_gdi_status(mut regs, 0) }
+        for dc in win.dcs {
+            if dc.selected == handle { return win_gdi_status(mut regs, 0) }
+        }
+        let address = win.bitmaps[i].bits
+        if !win_release(mut win, address, true) { return .Err("Inconsistent GDI allocation") }
+        let _ = win.bitmaps.try_remove(i)
+        return win_gdi_status(mut regs, 1)
+    }
+    let .Some(i) = win_dc_index(win, handle) else { return win_gdi_status(mut regs, 0) }
+    if name == "DeleteDC" {
+        let _ = win.dcs.try_remove(i)
+        return win_gdi_status(mut regs, 1)
+    }
+    let previous = win.dcs[i].selected
+    let next = regs[2]
+    if next != WIN_STOCK_BITMAP {
+        if win_bitmap_index(win, next).is_none() { return win_gdi_status(mut regs, 0) }
+        for dc in win.dcs {
+            if dc.handle != handle && dc.selected == next { return win_gdi_status(mut regs, 0) }
+        }
+    }
+    win.dcs[i].selected = next
+    win_gdi_status(mut regs, previous)
+}
+
+priv fn win_new_bitmap(mut win: WinState, mut regs: [u64], mut memory: [u8], perms: [u8], dib: bool) -> Result<u64, str> {
+    let base = regs[XBASE]
+    let hdc = regs[1]
+    let output: u64 = 0
+    let bitmap = if dib {
+        let .Some(ptr) = win_span(base, memory.len(), perms, regs[9], 8, 2) else {
+            return .Err("Invalid CreateDIBSection output pointer")
+        }
+        output = ptr
+        if (regs[8] & WIN_MASK) != 0 || win_arg(regs, memory, 4) != 0 || (win_arg(regs, memory, 5) & WIN_MASK) != 0 {
+            return .Err("CreateDIBSection requires RGB colors and no file mapping")
+        }
+        match win_read_bitmap(base, memory, perms, regs[2]) {
+            .Ok(info) => info,
+            .Err(error) => return .Err(error.clone()),
+        }
+    } else {
+        let width = regs[2] & WIN_MASK
+        let height = regs[8] & WIN_MASK
+        if !win_dimensions(width, height) { return win_gdi_status(mut regs, 0) }
+        let format = if hdc == WIN_DC { 4u64 } else {
+            let .Some(selected) = win_selected(win, hdc) else { return win_gdi_status(mut regs, 0) }
+            selected.channels
+        }
+        WinBitmap { width, height, stride: (width * format + 3) / 4 * 4, channels: format, top_down: true }
+    }
+    if dib { win_put64(mut memory, output, 0) }
+    if (hdc != 0 && !win_active_dc(win, hdc)) || win.bitmaps.len() >= WIN_BITMAP_LIMIT || win.next_handle >= 0xffffffff {
+        return win_gdi_status(mut regs, 0)
+    }
+    let size = bitmap.stride * bitmap.height
+    let address = win_allocate(mut win, base, mut memory, perms, size, true)
+    if address == 0 { return win_gdi_status(mut regs, 0) }
+    let .Some(i) = win_live_index(win, address) else { return .Err("Missing GDI allocation") }
+    win.allocations[i].gdi = true
+    bitmap.bits = address
+    bitmap.handle = win.next_handle
+    win.next_handle += 1
+    if dib { win_put64(mut memory, output, address) }
+    win.bitmaps.push(bitmap)
+    win_gdi_status(mut regs, bitmap.handle)
+}
+
+// Fast path for a same-format SRCCOPY between disjoint buffers. Rows
+// can run in opposite directions and may include unaligned 24-bit pixels.
+priv fn win_copy_dib(mut memory: [u8], start: u64, dest: WinBitmap, blit: WinBlit, width: u64) -> bool {
+    if dest.channels != blit.channels || blit.dw != blit.sw || blit.dh != blit.sh { return false }
+    if blit.x < 0 || blit.y < 0 || blit.x.to_u64() + blit.dw > dest.width || blit.y.to_u64() + blit.dh > dest.height { return false }
+    let low = blit.start + blit.sy * blit.stride + blit.sx * blit.channels
+    let high = low + (blit.sh - 1) * blit.stride + width
+    if low < start + dest.height * dest.stride && high > start { return false }
+    for y in 0..blit.sh {
+        let src = win_row(blit, y)
+        let dy = blit.y.to_u64() + y
+        let row = if dest.top_down { dy } else { dest.height - dy - 1 }
+        let dst = start + row * dest.stride + blit.x.to_u64() * dest.channels
+        for i in 0..width { memory[dst + i] = memory[src + i] }
+    }
+    true
+}
+
+priv fn win_blit_memory(mut memory: [u8], start: u64, dest: WinBitmap, blit: WinBlit) {
+    let stride = blit.sw * blit.channels
+    if win_copy_dib(mut memory, start, dest, blit, stride) { return }
+    // A snapshot also handles overlapping regions of the same bitmap.
+    let snapshot: Vec<u8> = Vec.with_capacity(blit.sh * stride)
+    for row in 0..blit.sh {
+        let src = win_row(blit, row)
+        snapshot.push_bytes(memory[src..src + stride])
+    }
+    let cols: Vec<u64> = Vec.filled(dest.width, std.u64.MAX)
+    for x in 0..dest.width {
+        if win_sample(x, dest.width, dest.width, blit.x, blit.dw, blit.sw) is .Some(sx) {
+            cols[x] = sx * blit.channels
+        }
+    }
+    for y in 0..dest.height {
+        let .Some(sy) = win_sample(y, dest.height, dest.height, blit.y, blit.dh, blit.sh) else { continue }
+        let row = if dest.top_down { y } else { dest.height - y - 1 }
+        let at = start + row * dest.stride
+        for x in 0..dest.width {
+            if cols[x] == std.u64.MAX { continue }
+            let src = sy * stride + cols[x]
+            let out = at + x * dest.channels
+            memory[out] = snapshot[src]
+            memory[out + 1] = snapshot[src + 1]
+            memory[out + 2] = snapshot[src + 2]
+            if dest.channels == 4 {
+                memory[out + 3] = if blit.channels == 4 { snapshot[src + 3] } else { 0 }
+            }
+        }
+    }
+}
+
+// Read a deselected bitmap as a whole DIB. The header-only form reports
+// positive height and the native bit depth of the backing pixels.
+priv fn win_get_dib(mut regs: [u64], mut memory: [u8], perms: [u8], win: WinState) -> Result<u64,str> {
+    if !win_active_dc(win, regs[1]) { return win_gdi_status(mut regs, 0) }
+    let .Some(i) = win_bitmap_index(win, regs[2]) else { return win_gdi_status(mut regs, 0) }
+    let bitmap = win.bitmaps[i]
+    for dc in win.dcs {
+        if dc.selected == bitmap.handle { return win_gdi_status(mut regs, 0) }
+    }
+    let base = regs[XBASE]
+    let bits = win_arg(regs, memory, 4)
+    let info = win_arg(regs, memory, 5)
+    if (win_arg(regs, memory, 6) & WIN_MASK) != 0 { return .Err("GetDIBits requires DIB_RGB_COLORS") }
+    let .Some(at) = win_span(base, memory.len(), perms, info, 40, 3) else { return .Err("Invalid GetDIBits header") }
+    if std.bytes.load_u32_le(memory, at) != 40 { return .Err("GetDIBits requires BITMAPINFOHEADER") }
+    if bits == 0 {
+        if std.bytes.load_u16_le(memory, at + 14) != 0 { return .Err("GetDIBits format queries require zero bit count") }
+        win_put32(mut memory, at + 4, bitmap.width)
+        win_put32(mut memory, at + 8, bitmap.height)
+        win_put32(mut memory, at + 12, 1 | (bitmap.channels * 8 << 16u64))
+        win_put32(mut memory, at + 16, 0)
+        win_put32(mut memory, at + 20, bitmap.stride * bitmap.height)
+        win_put64(mut memory, at + 24, 0)
+        win_put64(mut memory, at + 32, 0)
+        return win_gdi_status(mut regs, 1)
+    }
+    let dest = match win_read_bitmap(base, memory, perms, info) {
+        .Ok(data) => data,
+        .Err(reason) => return .Err(reason.clone())
+    }
+    if dest.width != bitmap.width || dest.height != bitmap.height || (regs[8] & WIN_MASK) != 0 || (regs[9] & WIN_MASK) < dest.height {
+        return .Err("GetDIBits requires a full bitmap starting at scan line zero")
+    }
+    let size = dest.stride * dest.height
+    let .Some(target) = win_span(base, memory.len(), perms, bits, size, 2) else { return .Err("Invalid GetDIBits destination") }
+    let .Some(start) = win_span(base, memory.len(), perms, bitmap.bits, bitmap.stride * bitmap.height, 1) else {
+        return .Err("Invalid GetDIBits source")
+    }
+    let blit = WinBlit {
+        start, stride: bitmap.stride, channels: bitmap.channels, top_down: bitmap.top_down,
+        x: 0, y: 0, dw: dest.width, dh: dest.height, sx: 0, sy: 0, sw: bitmap.width, sh: bitmap.height
+    }
+    win_blit_memory(mut memory, target, dest, blit)
+    win_put32(mut memory, at + 20, size)
+    win_gdi_status(mut regs, dest.height)
+}

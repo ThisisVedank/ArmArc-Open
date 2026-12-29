@@ -1,0 +1,132 @@
+namespace engine
+
+// Counted loops expose both the checked vector path and its scalar bailout.
+// RAX indexes elements, RCX bounds the scan, RDX holds the loaded element
+// or the temporary address and RBX supplies the register fill value.
+priv fn ir_streams(mut bytes: Vec<u8>, mut roots: Vec<u64>, mut specs: Vec<IrSpec>) {
+    for w in [1u64, 2, 4, 8] {
+        let scale = match w { 1 => 0u8, 2 => 0x40u8, 4 => 0x80u8, _ => 0xc0u8 }
+        let wide: u8 = if w == 1 { 0 } else { 1 }
+        for mode in 0..8 {
+            let kind = mode % 4
+            let code: Vec<u8> = []
+            if kind == 1 {
+                ir_prefix(mut code, w)
+                code.push_bytes([0x8a + wide, 0x54, scale + 6, 0])
+            } else if kind == 2 {
+                code.push_bytes([0x48, 0x8d, 0x54, scale + 7, 0xf8])
+            }
+            ir_prefix(mut code, w)
+            match kind {
+                0 => code.push_bytes([0x88 + wide, 0x5c, scale + 7, 0]),
+                1 => code.push_bytes([0x88 + wide, 0x54, scale + 7, 0]),
+                2 => code.push_bytes([0x88 + wide, 0x5a, 8]),
+                _ => {
+                    code.push_bytes([0xc6 + wide, 0x44, scale + 7, 0, 0x91])
+                    if w >= 2 { code.push(0x5a) }
+                    if w >= 4 { code.push_bytes([0xe1, 0xa2]) }
+                }
+            }
+            if mode >= 4 { code.push(0x48) }
+            code.push_bytes([0xff, 0xc0])
+            if mode >= 4 { code.push(0x48) }
+            if kind == 3 { code.push_bytes([0x83, 0xf8, 67]) }
+            else { code.push_bytes([0x39, if mode % 2 == 0 { 0xc8 } else { 0xc1 }]) }
+            code.push(0x75)
+            let back = (255 - code.len()).to_u8()
+            code.push(back)
+            ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"stream", width:w, mode, trials:32 }, code)
+        }
+    }
+}
+
+priv fn ir_stream_length(trial: u64) -> u64 {
+    let sizes = [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+    if trial < sizes.len() { sizes[trial] } else { 17 }
+}
+
+priv fn ir_stream_state(mut r: [u64], data: u64, spec: IrSpec, trial: u64) {
+    let w = spec.width
+    let count = ir_stream_length(trial)
+    let start = if spec.mode % 4 == 3 { 67 - count } else { trial % 4 }
+    r[0] = start
+    r[1] = start + count
+    if spec.mode < 4 { r[1] |= 0xbad00000000 }
+    let src = data + 4096 - 3 * w
+    let dst = data + 2048 + trial % 8
+    match trial {
+        17 => dst = src,
+        18 => dst = src + 1,
+        19 => dst = src - 1,
+        20 => dst = src + w,
+        21 => dst = src - w,
+        22 => dst = data + 8192 - 3 * w,
+        23 => src = data + 8192 - 2 * w,
+        24 => dst = data + 12288,
+        25 => src = data + 12288,
+        26 => dst = data + 4096 - 1,
+        27 => dst = IR_BASE,
+        28 => src = IR_BASE - 1,
+        29 => r[0] |= 0x100000000,
+        30 => dst = data + IR_DATA_BYTES - 1,
+        31 => dst = data + 8191,
+        _ => {}
+    }
+    r[6] = src - start * w
+    r[7] = dst - start * w
+}
+
+// End each successful loop with XCHG [base + index * scale - 3*scale],
+// choosing either the base or index as the register to overwrite. Use all
+// 16 bases, including RSP, and independently vary the size and SIB scale.
+priv fn ir_alias_tail(mut code: Vec<u8>, variant: u64) {
+    let base = (variant % 16).to_u8()
+    let index = (base + 9) % 16
+    if index == 4 { index = 12 } // RSP cannot be a SIB index
+    let reg = if variant < 16 { base } else { index }
+    let shift = (variant % 4).to_u8()
+    let width = 1u64 << ((variant / 4) % 4)
+    if base == 4 { code.push_bytes([0x49, 0x89, 0xe3]) } // save RSP in R11
+    code.push_bytes([0x48 + base / 8, 0x89, 0xf8 + base % 8]) // MOV base,RDI
+    code.push_bytes([0x40 + index / 8, 0xb8 + index % 8, 3, 0, 0, 0])
+    if width == 2 { code.push(0x66) }
+    let rex: u8 = if width == 8 { 0x48 } else { 0x40 }
+    code.push(rex + reg / 8 * 4 + index / 8 * 2 + base / 8)
+    code.push(if width == 1 { 0x86 } else { 0x87 })
+    code.push(0x44 + reg % 8 * 8)
+    code.push(shift * 64 + index % 8 * 8 + base % 8)
+    code.push(0u8.wrapping_sub(3u8 << shift))
+    if base == 4 { code.push_bytes([0x4c, 0x89, 0xdc]) }
+}
+
+// Keep 13 different GPRs in play while crossing backedges, memory checks,
+// CL and XMM transfers. RSP, RDI and R14 retain their structural roles.
+priv fn ir_pressure(mut bytes: Vec<u8>, mut roots: Vec<u64>, mut specs: Vec<IrSpec>, seed: u64) {
+    let lanes = [0u8, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 15]
+    let alu = [0x00u8, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x86, 0x88]
+    let widths = [1u64, 2, 4, 8]
+    let n = seed
+    for variant in 0..32 {
+        let code: Vec<u8> = [0x41, 0xbe, 3, 0, 0, 0]
+        let top = code.len()
+        for j in 0..26 {
+            n = n * 48271 % 2147483647
+            let a = lanes[(variant + j) % lanes.len()]
+            let b = if j % 7 == 0 { a } else { lanes[(n / 113) % lanes.len()] }
+            let w = widths[(n / 13) % widths.len()]
+            let wide: u8 = if w == 1 { 0 } else { 1 }
+            if w == 2 { code.push(0x66) }
+            let rex: u8 = if w == 8 { 0x48 } else { 0x40 }
+            code.push(rex + (a / 8) + (b / 8) * 4)
+            code.push_bytes([alu[n % alu.len()] + wide, 0xc0 + b % 8 * 8 + a % 8])
+            if j == 6 { code.push_bytes([0x66, 0x4d, 0x0f, 0x6e, 0xd2, 0x4c, 0x89, 0x17]) }
+            if j == 12 { code.push_bytes([0x49, 0xd3, 0xe0, 0x4c, 0x87, 0x4f, 3]) }
+            if j == 18 { code.push_bytes([0x66, 0x4d, 0x0f, 0x7e, 0xd3, 0x4c, 0x13, 0x67, 1]) }
+        }
+        code.push_bytes([0x41, 0xff, 0xce, 0x0f, 0x85, 0, 0, 0, 0])
+        code.put_u32_le(code.len() - 4, (0x100000000 - (code.len() - top)).to_u32())
+        code.push_bytes([0x48, 0x39, 0xd8, 0x0f, 0x92, 0xc4, 0x4c, 0x11, 0xe8])
+        ir_alias_tail(mut code, variant)
+        ir_add(mut bytes, mut roots, mut specs, IrSpec { name:"pressure", mode:variant, trials:24 }, code)
+    }
+}

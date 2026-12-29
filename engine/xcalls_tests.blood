@@ -1,0 +1,286 @@
+namespace engine
+
+priv const XCT_CODE: u64 = 8192
+priv const XCT_IAT: u64 = 4096
+
+priv fn xct_image(base: u64) -> XModule {
+    let m = XModule {
+        base, entry: base, bytes: Vec.filled(12288, 0xcc), permissions: [5,1,5],
+        imports: [XImport { dll: "user32.dll", name: "RegisterClassA", slot: base + XCT_IAT }]
+    }
+    m.bytes[XCT_CODE] = 0xc3
+    m
+}
+
+priv fn xct_put(mut m: XModule, at: u64, code: [u8]) {
+    for i in 0..code.len() { m.bytes[at + i] = code[i] }
+}
+
+priv fn xct_rel(mut m: XModule, at: u64, target: u64) {
+    m.bytes.put_u32_le(at, target.wrapping_sub(at + 4).to_u32())
+}
+
+priv fn xct_call(mut m: XModule, at: u64) {
+    xct_put(mut m, at, [0xff,0x15,0,0,0,0,0xc3])
+    xct_rel(mut m, at + 2, XCT_IAT)
+}
+
+priv fn xct_setup(mut m: XModule, at: u64, procedure: u64) {
+    // lea rax, [rip+procedure] / mov [rcx+8], rax / call [rip+slot] / ret
+    xct_put(mut m, at, [0x48,0x8d,0x05,0,0,0,0,0x48,0x89,0x41,8])
+    xct_rel(mut m, at + 3, procedure)
+    xct_call(mut m, at + 11)
+}
+
+priv fn xct_lift(m: XModule) -> Result<XGraph, str> {
+    let terminal: Set<u64> = Set.new()
+    let initial = xlift(m.bytes, m.permissions, m.base, [m.entry])?
+    xcallback_graph(m, terminal, move initial)
+}
+
+priv fn xct_has(m: XModule, rva: u64) -> bool {
+    let .Ok(g) = xct_lift(m) else {
+        assert false
+        return false
+    }
+    let pc = m.base + rva
+    g.blocks.contains(pc) && g.pcmap.contains(pc) && g.flags.len() == g.ops.len()
+}
+
+test "xcalls finds a Win64 window procedure only through a class registration import" {
+    let m = xct_image(0x140000000)
+    xct_setup(mut m, 0, XCT_CODE)
+    for name in ["RegisterClassA","RegisterClassW","RegisterClassExA","RegisterClassExW"] {
+        m.imports[0].name = name.clone()
+        assert xct_has(m, XCT_CODE)
+    }
+    m.imports[0].name = "UnregisterClassA"
+    assert !xct_has(m, XCT_CODE)
+    m.imports[0].name = "RegisterClassA"
+    m.imports[0].slot += 8
+    assert !xct_has(m, XCT_CODE)
+    m.imports[0].slot -= 8
+    m.imports[0].dll = "example.dll"
+    assert !xct_has(m, XCT_CODE)
+    m.imports.clear()
+    assert !xct_has(m, XCT_CODE)
+}
+
+test "xcalls traces stack addresses, register copies and a register IAT call" {
+    let m = xct_image(0x140000000)
+    xct_setup(mut m, 0, XCT_CODE)
+    // mov r10,rax / mov [rsp+0xa8],r10 / mov [rsp+0xe0],rdi
+    // lea rcx,[rsp+0xa0] / mov r9,[rip+slot] / call r9 / ret
+    xct_put(mut m, 7, [
+        0x49,0x89,0xc2, 0x4c,0x89,0x94,0x24,0xa8,0,0,0,
+        0x48,0x89,0xbc,0x24,0xe0,0,0,0, 0x48,0x8d,0x8c,0x24,0xa0,0,0,0,
+        0x4c,0x8b,0x0d,0,0,0,0, 0x41,0xff,0xd1, 0xc3
+    ])
+    xct_rel(mut m, 37, XCT_IAT)
+    assert xct_has(m, XCT_CODE)
+    xct_rel(mut m, 37, XCT_IAT + 8)
+    assert !xct_has(m, XCT_CODE)
+}
+
+test "xcalls supports a direct import thunk and a tail call" {
+    let m = xct_image(0x140000000)
+    xct_setup(mut m, 0, XCT_CODE)
+    xct_put(mut m, 11, [0xe8,0,0,0,0,0xc3])
+    xct_rel(mut m, 12, 256)
+    xct_put(mut m, 256, [0xff,0x25,0,0,0,0])
+    xct_rel(mut m, 258, XCT_IAT)
+    assert xct_has(m, XCT_CODE)
+    xct_setup(mut m, 0, XCT_CODE)
+    m.bytes[12] = 0x25
+    assert xct_has(m, XCT_CODE)
+}
+
+test "xcalls requires a full pointer write for immediate class procedures" {
+    let m = xct_image(0x400000)
+    // mov qword ptr [rcx+8], imm32
+    xct_put(mut m, 0, [0x48,0xc7,0x41,8,0,0,0,0])
+    m.bytes.put_u32_le(4, (m.base + XCT_CODE).to_u32())
+    xct_call(mut m, 8)
+    assert xct_has(m, XCT_CODE)
+    // mov eax, imm32 / mov [rcx+8], rax
+    xct_put(mut m, 0, [0xb8,0,0,0,0,0x48,0x89,0x41,8])
+    m.bytes.put_u32_le(1, (m.base + XCT_CODE).to_u32())
+    xct_call(mut m, 9)
+    assert xct_has(m, XCT_CODE)
+    let high = xct_image(0x140000000)
+    xct_put(mut high, 0, [0x48,0xb8,0,0,0,0,0,0,0,0,0x48,0x89,0x41,8])
+    high.bytes.put_u64_le(2, high.base + XCT_CODE)
+    xct_call(mut high, 14)
+    assert xct_has(high, XCT_CODE)
+    high.bytes[13] = 16
+    assert !xct_has(high, XCT_CODE)
+}
+
+test "xcalls rejects ambiguous stores, register clobbers and references outside the block" {
+    let m = xct_image(0x140000000)
+    xct_setup(mut m, 0, XCT_CODE)
+    // Overwrite half of the stored pointer.
+    xct_put(mut m, 11, [0x89,0x51,12])
+    xct_call(mut m, 14)
+    assert !xct_has(m, XCT_CODE)
+    // A store through an unrelated base could alias the field.
+    xct_put(mut m, 11, [0x89,0x52,8])
+    assert !xct_has(m, XCT_CODE)
+    // Overwrite AH before the eight-byte store.
+    xct_put(mut m, 7, [0xb4,0x10,0x48,0x89,0x41,8])
+    xct_call(mut m, 13)
+    assert !xct_has(m, XCT_CODE)
+    // An incoming branch divides setup into two separate basic blocks.
+    xct_put(mut m, 7, [0xeb,0])
+    assert !xct_has(m, XCT_CODE)
+    xct_setup(mut m, 0, XCT_CODE)
+    for i in 11..80 { m.bytes[i] = 0x90 }
+    xct_call(mut m, 80)
+    assert !xct_has(m, XCT_CODE)
+}
+
+test "xcalls refuses unmapped, writable, unsupported and overlapping callback code" {
+    let m = xct_image(0x140000000)
+    xct_setup(mut m, 0, XCT_CODE)
+    for flags in [0u8,1,3,7] {
+        m.permissions[2] = flags
+        assert xct_lift(m).is_err()
+    }
+    m.permissions[2] = 5
+    xct_put(mut m, XCT_CODE, [0x0f,0x0b])
+    assert xct_lift(m).is_err()
+    // The callback's direct branch enters the middle of the original LEA.
+    xct_put(mut m, XCT_CODE, [0xe9,0,0,0,0])
+    xct_rel(mut m, XCT_CODE + 1, 1)
+    assert xct_lift(m).is_err()
+    xct_setup(mut m, 0, 1)
+    assert xct_lift(m).is_err()
+    xct_setup(mut m, 0, 12288)
+    assert xct_lift(m).is_err()
+}
+
+test "xcalls preserves terminal import slots and all previous graph roots" {
+    let m = xct_image(0x140000000)
+    xct_setup(mut m, 0, XCT_CODE)
+    m.bytes[512] = 0xc3
+    xct_put(mut m, XCT_CODE, [0xff,0x15,0,0,0,0,0x0f,0x0b])
+    xct_rel(mut m, XCT_CODE + 2, XCT_IAT + 8)
+    assert xct_lift(m).is_err()
+    let terminal: Set<u64> = Set.new()
+    assert terminal.insert(m.base + XCT_IAT + 8)
+    let .Ok(initial) = xlift_bound(m.bytes, m.permissions, m.base, [m.entry, m.base + 512], terminal) else {
+        assert false
+        return
+    }
+    let .Ok(g) = xcallback_graph(m, terminal, move initial) else {
+        assert false
+        return
+    }
+    assert g.blocks.contains(m.base + 512) && g.blocks.contains(m.base + XCT_CODE)
+    assert !g.pcmap.contains(m.base + XCT_CODE + 6)
+}
+
+test "xcalls deduplicates procedures and bounds newly discovered code" {
+    let m = xct_image(0x140000000)
+    for i in 0..65 { xct_setup(mut m, i * 17, XCT_CODE) }
+    assert xct_has(m, XCT_CODE)
+    for i in 0..65 {
+        xct_setup(mut m, i * 17, XCT_CODE + i)
+        m.bytes[XCT_CODE + i] = 0xc3
+    }
+    assert xct_lift(m).is_err()
+    let nested = xct_image(0x140000000)
+    xct_setup(mut nested, 0, XCT_CODE)
+    xct_setup(mut nested, XCT_CODE, XCT_CODE + 32)
+    nested.bytes[XCT_CODE + 32] = 0xc3
+    assert xct_has(nested, XCT_CODE + 32)
+    for i in 1..4 { xct_setup(mut nested, XCT_CODE + 32 * i, XCT_CODE + 32 * i + 32) }
+    assert xct_lift(nested).is_err()
+}
+
+test "xcalls reads only the exact, immutable, aligned window class field" {
+    let m = xct_image(0x140000000)
+    let object = XCT_IAT + 128
+    // lea rcx,[rip+class] / call [rip+slot]
+    xct_put(mut m, 0, [0x48,0x8d,0x0d,0,0,0,0])
+    xct_rel(mut m, 3, object)
+    xct_call(mut m, 7)
+    m.bytes.put_u64_le(object + 8, m.base + XCT_CODE)
+    assert xct_has(m, XCT_CODE)
+    m.permissions[1] = 3
+    assert !xct_has(m, XCT_CODE)
+    m.permissions[1] = 1
+    xct_rel(mut m, 3, object + 1)
+    m.bytes.put_u64_le(object + 9, m.base + XCT_CODE)
+    assert !xct_has(m, XCT_CODE)
+    // A class that straddles the executable page must not be read.
+    xct_rel(mut m, 3, XCT_CODE - 16)
+    m.bytes.put_u64_le(XCT_CODE - 8, m.base + XCT_CODE)
+    assert !xct_has(m, XCT_CODE)
+    let low = xct_image(0x400000)
+    xct_put(mut low, 0, [0xb9,0,0,0,0])
+    low.bytes.put_u32_le(1, (low.base + object).to_u32())
+    low.bytes.put_u64_le(object + 8, low.base + XCT_CODE)
+    xct_call(mut low, 5)
+    assert xct_has(low, XCT_CODE)
+}
+
+test "xcalls permits an explicit field store to a writable global class" {
+    let m = xct_image(0x140000000)
+    m.permissions[1] = 3
+    let object = XCT_IAT + 128
+    // lea rax,[rip+procedure] / mov [rip+class+8],rax / lea rcx,[rip+class]
+    xct_setup(mut m, 0, XCT_CODE)
+    xct_put(mut m, 7, [0x48,0x89,0x05,0,0,0,0, 0x48,0x8d,0x0d,0,0,0,0])
+    xct_rel(mut m, 10, object + 8)
+    xct_rel(mut m, 17, object)
+    xct_call(mut m, 21)
+    assert xct_has(m, XCT_CODE)
+    xct_rel(mut m, 10, object + 16)
+    assert !xct_has(m, XCT_CODE)
+}
+
+priv fn xct_audit(m: XModule, rva: u64) -> Result<str, str> {
+    if rva >= m.bytes.len() { return .Err("Expected a window procedure RVA inside this PE") }
+    let pc = m.base + rva
+    let terminal: Set<u64> = Set.new()
+    for f in m.imports {
+        if f.dll == "kernel32.dll" && f.name == "ExitProcess" { let _ = terminal.insert(f.slot) }
+    }
+    let first = xlift_bound(m.bytes, m.permissions, m.base, [m.entry], terminal)?
+    if first.blocks.contains(pc) { return .Err("Requested address is already a block before callback discovery") }
+    let before = first.ops.len()
+    let graph = xcallback_graph(m, terminal, move first)?
+    if !graph.blocks.contains(pc) || !graph.pcmap.contains(pc) {
+        return .Err("Expected callback ${xlift_address(pc)} was not discovered")
+    }
+    .Ok("Window procedure ${xlift_address(pc)}, $before instructions before discovery, ${graph.ops.len()} after.")
+}
+
+test "xcalls validates a specified callback in a local PE without guest execution" {
+    provide { std.sys.Host } {
+        let m = xct_image(0x140000000)
+        xct_setup(mut m, 0, XCT_CODE)
+        let rva = XCT_CODE
+        if std.sys.Env.var("ARMARC_XCALL_PE") is .Some(path) {
+            let file = std.sys.Fs.read_regular_bounded(path, 268435456)?
+            match move xload(file.view_of()) {
+                .Ok(image) => m = move image,
+                .Err(reason) => {
+                    std.sys.Stdio.eprintln(reason)
+                    assert false
+                    return
+                }
+            }
+            let raw = std.sys.Env.var("ARMARC_XCALL_RVA") ?? ""
+            rva = std.num.parse_u64(raw) ?? std.u64.MAX
+        }
+        match xct_audit(m, rva) {
+            .Ok(report) => std.sys.Stdio.write_out("$report\n")?,
+            .Err(reason) => {
+                std.sys.Stdio.eprintln(reason)
+                assert false
+            }
+        }
+    }
+}

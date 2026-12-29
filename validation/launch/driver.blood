@@ -1,0 +1,127 @@
+namespace library
+
+// In these cases the hidden test window follows the interactive retry path.
+// Record the actual prompt before returning the scripted choice.
+priv fn scripted_retry() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    args.len() == 1 && (args[0] == "accept" || args[0] == "cancel")
+}
+
+priv fn scripted_confirm(state: Library) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !scripted_retry() { return true }
+    let info = launch_dialog(state)
+    assert info.first == "Cancel"
+    if state.route == .Native {
+        assert info.second == "Play" && !prior_failure(state)
+        return true
+    }
+    assert info.second == "Start with Wine" && prior_failure(state)
+    assert info.body.contains("Unsaved progress will be lost")
+    let args = std.os.args()
+    let marker = "${state.root}/${args[0]}.prompt"
+    assert !(std.sys.Fs.exists(marker) ?? true)
+    assert !(try std.sys.Fs.write_atomic(marker, info.body)).is_err()
+    args[0] == "accept"
+}
+
+// This file supplies the entry point only in a private build of the library.
+// The test imports one known fixture. No user catalogue or settings are read.
+priv fn exercise(session: Session, root: str, scenario: str) -> u8
+    needs { Kit, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = "$root/guest.exe"
+    if scenario == "restored" || scenario == "new-game" || scenario == "new-engine" {
+        // A new process reads the named-module failure from disk. Neither a
+        // changed game nor a changed engine should inherit that decision.
+        let saved = Store { path: "$root/named.json" }
+        let loaded = restore(mut saved, root)
+        assert saved.warning.is_empty() && loaded.games.len() == 3 && loaded.games[2].path == path
+        select_game(mut loaded, 2)
+        assert check_game(session, mut loaded)
+        assert loaded.native.ok && loaded.wine.ok && ready(loaded)
+        assert prior_failure(loaded) == (scenario == "restored")
+        assert loaded.route == if scenario == "restored" { Route.Wine } else { Route.Native }
+        return 0
+    }
+    let store = Store { path: "$root/$scenario.json" }
+    let state = catalogue(root, [path.clone()])
+    select_game(mut state, 2)
+    assert launch_command(state).is_none()
+    assert check_game(session, mut state)
+    if !ready(state) || !state.native.ok || !state.wine.ok || state.route != .Native {
+        std.sys.Stdio.eprintln("Unexpected inspection result\n${state.native.detail}\n${state.wine.detail}")
+        return 1
+    }
+    let screen = draw_window(session.window, state)
+    if scenario == "swap" {
+        let old = std.sys.Fs.read_regular_bounded_nofollow(path, 8192)?
+        let replacement = std.sys.Fs.read_regular_bounded_nofollow("$root/exit124.exe", 8192)?
+        assert old.len() == replacement.len() && !std.bytes.eq(old, replacement)
+        std.sys.Fs.write_atomic(path, replacement)?
+    }
+    if scenario == "lost" {
+        assert interact(session, mut store, mut state, mut screen, .Select(.Wine))
+        assert state.route == .Wine && ready(state)
+        std.sys.Fs.rename("$root/loader", "$root/unavailable")?
+    }
+    assert interact(session, mut store, mut state, mut screen, .Play)
+    std.sys.Stdio.write_out("$scenario first Play\n${state.last}\n")?
+    assert !Kit.visible(session.window)
+    if scripted_retry() {
+        assert std.sys.Fs.exists("$root/$scenario.prompt")?
+        assert state.route == .Wine && prior_failure(state)
+        if scenario == "accept" { assert state.last.contains("entered test loader") }
+        else { assert state.last.contains("status 124") }
+        return 0
+    }
+    if scenario == "lost" {
+        assert !state.wine.ok && state.last.contains("unavailable")
+        return 0
+    }
+    if scenario == "swap" {
+        // One click must never authorize the new guest. The driver checks the
+        // process log here, before permitting the second click.
+        assert state.last.contains("changed") && ready(state)
+        assert !std.sys.Fs.exists("$root/launches")?
+        assert interact(session, mut store, mut state, mut screen, .Play)
+    }
+    assert state.last.contains("status 124")
+    assert !state.last.contains("ARMARC_COMPAT_V1=")
+    let expected = if scenario == "named" { Route.Wine } else { Route.Native }
+    assert state.route == expected
+    assert interact(session, mut store, mut state, mut screen, .Recheck)
+    assert check_game(session, mut state)
+    assert ready(state) && state.route == expected
+    if scenario == "named" {
+        // A known failure keeps the manual override. Only an explicit second
+        // launch may enter the compatibility process.
+        assert std.bytes.eq(std.sys.Fs.read("$root/launches")?, "play\n")
+        assert interact(session, mut store, mut state, mut screen, .Select(.Native))
+        assert ready(state) && state.route == .Native
+        assert interact(session, mut store, mut state, mut screen, .Select(.Wine))
+        assert interact(session, mut store, mut state, mut screen, .Play)
+        assert state.last.contains("entered test loader")
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    match args[0] {
+        "swap" | "exit124" | "named" | "lost" | "restored" | "new-game" | "new-engine" | "cancel" | "accept" => {}
+        _ => return 2
+    }
+    let .Some(root) = installation_root() else { return 2 }
+    if (std.sys.Env.var("ARMARC_WINE") ?? "") != "$root/loader" { return 2 }
+    provide { Kit } {
+        let pool = Kit.push()
+        defer Kit.pop(pool)
+        let app = Kit.application(Kit.named(c"NSApplication"))
+        let _ = Kit.policy(app, 1)
+        Kit.launch(app)
+        let win = create_window()
+        defer Kit.release(win)
+        let session = Session { app, window: win, mode: ns("kCFRunLoopDefaultMode"), hidden: true }
+        exercise(session, root, args[0])?
+    }
+}

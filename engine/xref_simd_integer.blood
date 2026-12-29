@@ -1,0 +1,39 @@
+namespace engine
+
+priv fn xr_shuffle_words(word: u64, control: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..4 {
+        let source = (control >> (2 * i)) & 3
+        out |= ((word >> (16 * source)) & 0xffff) << (16 * i)
+    }
+    out
+}
+
+priv fn xr_interleave_bytes(a: u64, b: u64) -> XrPair {
+    let result = XrPair { low: 0, high: 0 }
+    for i in 0..8 {
+        let x = (a >> (8 * i)) & 255
+        let y = (b >> (8 * i)) & 255
+        let pair = (x | (y << 8)) << (16 * (i % 4))
+        if i < 4 { result.low |= pair }
+        else { result.high |= pair }
+    }
+    result
+}
+
+// Reduce 128 bits to 64 by saturating signed dwords to words, or signed
+// words to bytes. Values outside the range clamp before truncation.
+priv fn xr_pack_signed(input: XrPair, bytes: u64) -> u64 {
+    let high: i64 = if bytes == 2 { 32767 } else { 127 }
+    let low: i64 = -high - 1
+    let out: u64 = 0
+    let count = 8 / bytes
+    for i in 0..count {
+        let half = if i < count / 2 { input.low } else { input.high }
+        let raw = (half >> ((16 * bytes * i) % 64)) & xr_mask(2 * bytes)
+        let signed = xr_extend(raw, 2 * bytes).to_i64()
+        let clamped = if signed < low { low } else if signed > high { high } else { signed }
+        out |= (clamped.to_u64() & xr_mask(bytes)) << (8 * bytes * i)
+    }
+    out
+}

@@ -1,0 +1,116 @@
+namespace library
+
+priv fn suggested_name(title: str) -> str {
+    let name = title.trim()
+    if name.is_empty() || name.starts_with(".") || name.contains(":") || name.contains("/")
+        || name.contains("\\") || name.contains("\"") {
+        return "Game.app"
+    }
+    if name.ends_with(".app") { return name.clone() }
+    "$name.app"
+}
+
+priv fn save_panel(title: str) -> Obj needs { Kit } {
+    let panel = Kit.save_panel(Kit.named(c"NSSavePanel"))
+    Kit.title(panel, ns("Export Mac app"))
+    Kit.prompt(panel, ns("Export"))
+    Kit.message(panel, ns("Choose a new .app name. ArmArc copies one trusted EXE into a local Apple Silicon app. Games that need additional files may not work."))
+    Kit.new_dirs(panel, true)
+    Kit.allowed(panel, Kit.array(Kit.named(c"NSArray"), ns("app")))
+    Kit.other_types(panel, false)
+    Kit.hide_extension(panel, false)
+    Kit.save_name(panel, ns(suggested_name(title)))
+    panel
+}
+
+priv fn choose_destination(title: str) -> Option<str> needs { Kit } {
+    let panel = save_panel(title)
+    if Kit.modal(panel) != 1 { return .None }
+    let .Some(url) = Kit.file_url(panel) else { return .None }
+    let .Some(path) = Kit.file_path(url) else { return .None }
+    .Some(native_text(path))
+}
+
+// This early check also rejects dangling links. The engine owns the final
+// exclusive creation, including if a name is taken while compiling.
+priv fn destination_issue(path: str) -> Option<str> needs { std.sys.Fs } {
+    let file = std.path.file_name(path) ?? ""
+    if !safe_path(path) || file.starts_with(".") || !file.ends_with(".app") || file.contains("\\") || file.contains("\"")
+        || path.contains("/../") || path.contains("/./") || path.contains("//") {
+        return .Some("Choose a new app name ending in .app.")
+    }
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { .. } => return .Some("ArmArc could not check that location. Choose another folder.")
+    }
+    .Some("That name is already in use. Choose a new name or another folder. ArmArc never replaces an existing file or app.")
+}
+
+priv fn prepare_export(state: Library, destination: str) -> Result<std.sys.Command, str>
+    needs { std.sys.Fs, std.sys.Env } {
+    if !state.native.ok || state.phase == .Playing || state.phase == .Exporting {
+        return .Err("This game must pass the native ARM64 check before export.")
+    }
+    let source = state.games[state.index].path
+    if !executable_path(source) { return .Err("Choose a valid Windows executable.") }
+    if destination_issue(destination) is .Some(issue) { return .Err(issue.clone()) }
+    let cmd = engine_command(state.root, .Native)
+    cmd.args = ["export", source.clone(), destination.clone()]
+    let env = child_env(.Native, false, false)
+    if !state.inspected.is_empty() { env.push("ARMARC_EXPECTED_SHA256=${state.inspected}") }
+    if std.sys.Env.var("ARMARC_NATIVE_CACHE") is .Some(cache) { env.push("ARMARC_NATIVE_CACHE=$cache") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 300000000000
+    .Ok(move cmd)
+}
+
+priv fn exported_bundle(path: str) -> bool needs { std.sys.Fs } {
+    for folder in [path.clone(), "$path/Contents", "$path/Contents/MacOS"] {
+        let .Ok(info) = try std.sys.Fs.lstat(folder) else { return false }
+        if info.kind != .Dir { return false }
+    }
+    for file in ["Info.plist", "MacOS/ArmArcGame"] {
+        let .Ok(info) = try std.sys.Fs.lstat("$path/Contents/$file") else { return false }
+        if info.kind != .File || info.len == 0 { return false }
+    }
+    true
+}
+
+priv fn dispatch_export(session: Session, mut state: Library, mut screen: Screen, command: std.sys.Command)
+    -> Job needs { Kit, std.sys.Process } {
+    let previous = state.route
+    let previous_phase = state.phase
+    state.route = .Native
+    state.phase = .Exporting
+    redraw(session, mut screen, state)
+    let result = run_job(session, command, .Export)
+    state.route = previous
+    state.phase = previous_phase
+    move result
+}
+
+priv fn export_game(session: Session, mut state: Library, mut screen: Screen) -> bool
+    needs { Kit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let game = state.games[state.index]
+    let .Some(destination) = choose_destination(game.title) else { return true }
+    let prepared = prepare_export(state, destination)
+    if prepared is .Err(issue) {
+        notice("Cannot export this app", issue)
+        return true
+    }
+    let message = "Only export an EXE you trust and have permission to copy. The app includes the EXE and native runtime. It omits the asset folder and library settings.\n\nFrom\n${display_path(game.path)}\n\nTo\n${display_path(destination)}"
+    if !alert(Dialog { header: "Export ${game.title} for this Mac?", body: move message,
+        first: "Cancel", second: "Export" }) { return true }
+    let .Ok(command) = move prepared else { return true }
+    let result = dispatch_export(session, mut state, mut screen, command)
+    if result.quit { return false }
+    if !result.check.ok {
+        notice("Export failed", short(result.check.detail, 1100))
+    } else if !exported_bundle(destination) {
+        notice("Export could not be verified", "ArmArc could not find the completed app at ${display_path(destination)}.")
+    } else if alert(Dialog { header: "Mac app exported", body: display_path(destination),
+        first: "Done", second: "Show in Finder" }) {
+        reveal_file(destination)
+    }
+    true
+}

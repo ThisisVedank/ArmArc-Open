@@ -1,0 +1,323 @@
+namespace engine
+
+test "win32 spans check all mapped pages and handle wrap" {
+    let permissions: Vec<u8> = [3, 1, 3]
+    assert win_span(0x1000, 12288, permissions, 0x1ffc, 8, 1) == .Some(4092)
+    assert win_span(0x1000, 12288, permissions, 0x1ffc, 8, 2).is_none()
+    assert win_span(0x1000, 12288, permissions, 0x1ffc, 4104, 2).is_none()
+    assert win_span(0x1000, 12288, permissions, 0x4000, 1, 1).is_none()
+    assert win_span(0x1000, 12288, permissions, std.u64.MAX, 2, 1).is_none()
+    let bytes: Vec<u8> = Vec.filled(12, 0)
+    win_put32(mut bytes, 0, 0xabcdef00)
+    win_put64(mut bytes, 4, 0x89abcdef01234567)
+    assert std.bytes.load_u32_le(bytes, 0) == 0xabcdef00
+    assert std.bytes.load_u64_le(bytes, 4) == 0x89abcdef01234567
+}
+
+priv const WT_BASE: u64 = 0x140000000
+priv const WT_RETURN: u64 = WT_BASE + 0x7fd8
+priv const WT_RSP: u64 = WT_RETURN - 128
+
+priv struct WinFixture {
+    state: WinState
+    regs: Vec<u64>
+    bytes: Vec<u8>
+    perms: Vec<u8>
+}
+
+priv fn win_fixture() -> WinFixture fails { std.NotFound } {
+    let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+    regs[XBASE] = WT_BASE
+    regs[4] = WT_RETURN
+    let bytes: Vec<u8> = Vec.filled(32768, 0)
+    let perms: Vec<u8> = [0, 3, 3, 3, 3, 3, 0, 3]
+    let state = win_init(mut regs, mut bytes, perms, WT_BASE + 0x5000, WT_BASE + 0x6000, "demo.exe --verify").value()?
+    regs[4] = WT_RSP
+    WinFixture {state: move state, regs: move regs, bytes: move bytes, perms: move perms}
+}
+
+priv fn win_invoke(mut f: WinFixture, dll: str, name: str) -> Result<u64, str> {
+    win_call(mut f.state, dll, name, mut f.regs, mut f.bytes, f.perms)
+}
+
+priv fn win_test_arg(mut f: WinFixture, i: u64, value: u64) {
+    f.bytes.put_u64_le(WT_RSP - WT_BASE + 8 + 8 * i, value)
+}
+
+test "win32 command lines point into guest memory and unknown DLL bindings fail" {
+    let f = win_fixture()?
+    assert win_supported("kernel32.dll", "GetCommandLineA")
+    assert !win_supported("user32.dll", "GetCommandLineA")
+    assert !win_supported("kernel32.dll", "WriteProcessMemory")
+    assert win_invoke(mut f, "kernel32.dll", "GetCommandLineA") == .Ok(0)
+    assert f.regs[0] == WT_BASE + 0x5000
+    assert win_text(WT_BASE, f.bytes, f.perms, f.regs[0]) == .Some("demo.exe --verify")
+    assert win_invoke(mut f, "kernel32.dll", "GetCommandLineW") == .Ok(0)
+    let at = f.regs[0] - WT_BASE
+    assert f.bytes.slice(at, at + 8) == [100, 0, 101, 0, 109, 0, 111, 0]
+    assert std.bytes.load_u16_le(f.bytes, at + 34) == 0
+    assert win_invoke(mut f, "other.dll", "GetCommandLineW").is_err()
+    assert win_init(mut f.regs, mut f.bytes, f.perms, WT_BASE + 0x5000, WT_BASE + 0x5010, "longer than a slot").is_err()
+    assert win_init(mut f.regs, mut f.bytes, f.perms, WT_BASE + 0x5000, WT_BASE + 0x6000, "embedded\0nul").is_err()
+}
+
+test "win32 permits qword-aligned tail calls but checks each actual stack access" {
+    let f = win_fixture()?
+    f.regs[1] = 14
+    for sp in [WT_RETURN - 4, WT_RETURN + 8, WT_BASE + 0x5000, WT_BASE + 0x6000] {
+        f.regs[4] = sp
+        assert win_invoke(mut f, "kernel32.dll", "ExitProcess").is_err()
+    }
+    assert f.state.exit_code == 0
+    f.regs[4] = WT_RETURN - 8
+    assert win_invoke(mut f, "kernel32.dll", "ExitProcess") == .Ok(2)
+    f.regs[4] = WT_RETURN
+    assert win_invoke(mut f, "kernel32.dll", "ExitProcess") == .Ok(2)
+    assert f.state.exit_code == 14
+    f.regs[1] = 1
+    f.regs[2] = WT_BASE + 0x1000
+    f.regs[8] = 4
+    f.regs[9] = 0
+    f.regs[4] = WT_RETURN - 40
+    assert win_invoke(mut f, "kernel32.dll", "WriteFile").is_err()
+    f.regs[4] = WT_RETURN - 48
+    assert win_invoke(mut f, "kernel32.dll", "WriteFile") == .Ok(4)
+    assert f.state.output == [0,0,0,0]
+}
+
+test "win32 WriteFile validates the whole transfer before mutation" {
+    let f = win_fixture()?
+    f.regs[1] = 0xfffffffffffffff5
+    assert win_invoke(mut f, "kernel32.dll", "GetStdHandle") == .Ok(0)
+    assert f.regs[0] == 1
+    f.regs[1] = f.regs[0]
+    f.regs[2] = WT_BASE + 0x1ffe
+    f.regs[8] = 4
+    f.regs[9] = f.regs[2]
+    f.bytes.put_u32_le(0x1ffe, 0x004800ff)
+    win_test_arg(mut f, 4, 1)
+    assert win_invoke(mut f, "kernel32.dll", "WriteFile").is_err()
+    win_test_arg(mut f, 4, 0)
+    f.perms[2] = 1
+    assert win_invoke(mut f, "kernel32.dll", "WriteFile").is_err()
+    assert f.state.output.is_empty()
+    assert std.bytes.load_u32_le(f.bytes, 0x1ffe) == 0x004800ff
+    f.perms[2] = 3
+    assert win_invoke(mut f, "kernel32.dll", "WriteFile") == .Ok(4)
+    assert f.state.output == [255, 0, 72, 0]
+    assert std.bytes.load_u32_le(f.bytes, 0x1ffe) == 4
+    assert f.regs[0] == 1
+    f.regs[2] = std.u64.MAX
+    assert win_invoke(mut f, "kernel32.dll", "WriteFile").is_err()
+    assert f.state.output == [255, 0, 72, 0]
+}
+
+priv fn win_test_open(mut f: WinFixture, width: u64, height: u64) -> bool {
+    f.bytes.copy_from_str(0x1000, "STATIC", 0, 6)
+    f.bytes.copy_from_str(0x1010, "Tiny scene", 0, 10)
+    f.regs[2] = WT_BASE + 0x1000
+    f.regs[8] = WT_BASE + 0x1010
+    win_test_arg(mut f, 6, width)
+    win_test_arg(mut f, 7, height)
+    if win_invoke(mut f, "user32.dll", "CreateWindowExA") != .Ok(0) { return false }
+    f.regs[1] = f.regs[0]
+    if win_invoke(mut f, "user32.dll", "GetDC") != .Ok(0) { return false }
+    f.regs[0] == WIN_DC
+}
+
+priv fn win_test_bmp(mut f: WinFixture, width: u64, height: u64, bits: u16) {
+    let at: u64 = 0x1100
+    f.bytes.put_u32_le(at, 40)
+    f.bytes.put_u32_le(at + 4, width.to_u32())
+    f.bytes.put_u32_le(at + 8, height.to_u32())
+    f.bytes.put_u16_le(at + 12, 1)
+    f.bytes.put_u16_le(at + 14, bits)
+    f.regs[1] = WIN_DC
+    f.regs[2] = 0
+    f.regs[8] = 0
+    f.regs[9] = f.state.client_width
+    let ch = f.state.client_height
+    win_test_arg(mut f, 4, ch)
+    win_test_arg(mut f, 5, 0)
+    win_test_arg(mut f, 6, 0)
+    win_test_arg(mut f, 7, width)
+    win_test_arg(mut f, 8, if height > 0x7fffffff { 4294967296 - height } else { height })
+    win_test_arg(mut f, 9, WT_BASE + 0x2000)
+    win_test_arg(mut f, 10, WT_BASE + at)
+    win_test_arg(mut f, 11, 0)
+    win_test_arg(mut f, 12, 0x00cc0020)
+}
+
+test "win32 STATIC client size, DC lifetime and input edges" {
+    let f = win_fixture()?
+    assert win_test_open(mut f, 1200, 675)
+    assert f.state.title == "Tiny scene"
+    assert win_invoke(mut f, "user32.dll", "IsWindow") == .Ok(0)
+    assert f.regs[0] == 1
+    f.regs[2] = WT_BASE + 0x2000
+    assert win_invoke(mut f, "user32.dll", "GetClientRect") == .Ok(0)
+    assert std.bytes.load_u64_le(f.bytes, 0x2000) == 0
+    assert std.bytes.load_u32_le(f.bytes, 0x2008) == 1200
+    assert std.bytes.load_u32_le(f.bytes, 0x200c) == 675
+    f.regs[2] = WIN_DC
+    assert win_invoke(mut f, "user32.dll", "ReleaseDC") == .Ok(0)
+    assert win_invoke(mut f, "user32.dll", "ReleaseDC").is_err()
+    assert win_invoke(mut f, "user32.dll", "DestroyWindow") == .Ok(0)
+    assert win_invoke(mut f, "user32.dll", "IsWindow") == .Ok(0)
+    assert f.regs[0] == 0
+    f.regs[1] = 37
+    f.state.keys[37] = 1
+    assert win_invoke(mut f, "user32.dll", "GetAsyncKeyState") == .Ok(0)
+    assert f.regs[0] == 0x8001
+    assert win_invoke(mut f, "user32.dll", "GetAsyncKeyState") == .Ok(0)
+    assert f.regs[0] == 0x8000
+    f.state.keys[37] = 0
+    assert win_invoke(mut f, "user32.dll", "GetAsyncKeyState") == .Ok(0)
+    assert f.regs[0] == 0
+}
+
+test "win32 StretchDIBits preserves top-down BGR and the original guest bytes" {
+    let f = win_fixture()?
+    assert win_test_open(mut f, 6, 6)
+    win_test_bmp(mut f, 2, 0xfffffffe, 32)
+    f.bytes.put_u64_le(0x2000, 0x0807060504030201)
+    f.bytes.put_u64_le(0x2008, 0x100f0e0d0c0b0a09)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits") == .Ok(1)
+    assert f.regs[0] == 2 && f.state.frames == 1
+    assert f.state.width == 2 && f.state.height == 2
+    assert f.state.pixels == [1,2,3,255,5,6,7,255,9,10,11,255,13,14,15,255]
+    assert std.bytes.load_u64_le(f.bytes, 0x2000) == 0x0807060504030201
+    f.bytes.put_u32_le(0x2000, 0x11223344)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits") == .Ok(1)
+    assert f.state.frames == 2 && f.state.pixels[0] == 0x44
+}
+
+test "win32 StretchDIBits handles DWORD row padding and bottom-up source order" {
+    let f = win_fixture()?
+    assert win_test_open(mut f, 2, 2)
+    win_test_bmp(mut f, 2, 2, 24)
+    f.bytes.put_u64_le(0x2000, 0xcccc060504030201)
+    f.bytes.put_u64_le(0x2008, 0xffff0c0b0a090807)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits") == .Ok(1)
+    assert f.state.pixels == [7,8,9,255,10,11,12,255,1,2,3,255,4,5,6,255]
+    win_test_bmp(mut f, 2, 2, 32)
+    f.bytes.put_u64_le(0x2000, 0x0807060504030201)
+    f.bytes.put_u64_le(0x2008, 0x100f0e0d0c0b0a09)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits") == .Ok(1)
+    assert f.state.pixels == [9,10,11,255,13,14,15,255,1,2,3,255,5,6,7,255]
+}
+
+test "win32 StretchDIBits clips negative destinations and scales source crops" {
+    let f = win_fixture()?
+    assert win_test_open(mut f, 4, 1)
+    win_test_bmp(mut f, 3, 0xffffffff, 32)
+    f.bytes.put_u32_le(0x2000, 0x101010)
+    f.bytes.put_u32_le(0x2004, 0x202020)
+    f.bytes.put_u32_le(0x2008, 0x303030)
+    f.regs[2] = 0xffffffff
+    f.regs[9] = 4
+    win_test_arg(mut f, 5, 1)
+    win_test_arg(mut f, 7, 2)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits") == .Ok(1)
+    assert f.state.width == 4 && f.state.height == 1
+    assert f.state.pixels == [32,32,32,255,48,48,48,255,48,48,48,255,0,0,0,255]
+}
+
+test "win32 malformed blits cannot alter the previous display" {
+    let f = win_fixture()?
+    assert win_test_open(mut f, 2, 2)
+    win_test_bmp(mut f, 2, 0xfffffffe, 32)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits") == .Ok(1)
+    let snapshot = f.state.pixels.clone()
+    win_test_arg(mut f, 9, WT_BASE + 0x5ff8)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits").is_err()
+    win_test_arg(mut f, 9, WT_BASE + 0x2000)
+    win_test_arg(mut f, 10, std.u64.MAX - 8)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits").is_err()
+    win_test_arg(mut f, 10, WT_BASE + 0x1100)
+    win_test_arg(mut f, 7, 3)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits").is_err()
+    win_test_arg(mut f, 7, 2)
+    for height in [0u32, 0x80000000, 8193] {
+        f.bytes.put_u32_le(0x1108, height)
+        assert win_invoke(mut f, "gdi32.dll", "StretchDIBits").is_err()
+    }
+    f.bytes.put_u32_le(0x1108, 2)
+    f.bytes.put_u16_le(0x110e, 16)
+    assert win_invoke(mut f, "gdi32.dll", "StretchDIBits").is_err()
+    assert f.state.frames == 1 && f.state.pixels == snapshot
+}
+
+test "win32 clocks distinguish physical nanoseconds from wrapping milliseconds" {
+    let f = win_fixture()?
+    f.state.elapsed_ns = 4321098765432100
+    f.state.millis = f.state.elapsed_ns / 1000000
+    f.regs[1] = WT_BASE + 0x1ffc
+    assert win_invoke(mut f, "kernel32.dll", "QueryPerformanceFrequency") == .Ok(0)
+    assert std.bytes.load_u64_le(f.bytes, 0x1ffc) == 1000000000
+    assert win_invoke(mut f, "kernel32.dll", "QueryPerformanceCounter") == .Ok(0)
+    assert std.bytes.load_u64_le(f.bytes, 0x1ffc) == f.state.elapsed_ns
+    assert win_invoke(mut f, "kernel32.dll", "GetTickCount64") == .Ok(0)
+    assert f.regs[0] == f.state.millis
+    assert win_invoke(mut f, "kernel32.dll", "GetTickCount") == .Ok(0)
+    assert f.regs[0] == (f.state.millis & WIN_MASK)
+    assert win_invoke(mut f, "winmm.dll", "timeGetTime") == .Ok(0)
+    assert f.regs[0] == (f.state.millis & WIN_MASK)
+    f.regs[1] = 16
+    assert win_invoke(mut f, "kernel32.dll", "Sleep") == .Ok(3)
+    assert f.state.sleep_ms == 16
+    f.regs[1] = 0xffffffff
+    assert win_invoke(mut f, "kernel32.dll", "Sleep").is_err()
+    assert f.state.sleep_ms == 16
+}
+
+test "win32 quit messages persist until PM_REMOVE" {
+    let f = win_fixture()?
+    f.regs[1] = 7
+    assert win_invoke(mut f, "user32.dll", "PostQuitMessage") == .Ok(0)
+    f.regs[1] = WT_BASE + 0x2000
+    assert win_invoke(mut f, "user32.dll", "PeekMessageA") == .Ok(0)
+    assert f.regs[0] == 1
+    assert std.bytes.load_u32_le(f.bytes, 0x2008) == 0x12
+    assert std.bytes.load_u64_le(f.bytes, 0x2010) == 7
+    win_test_arg(mut f, 4, 1)
+    assert win_invoke(mut f, "user32.dll", "PeekMessageA") == .Ok(0)
+    assert f.regs[0] == 1
+    assert win_invoke(mut f, "user32.dll", "PeekMessageA") == .Ok(0)
+    assert f.regs[0] == 0
+}
+
+test "win32 CreateWindowExW accepts BMP and supplementary characters in the title" {
+    let f = win_fixture()?
+    win_put_command(mut f.bytes, 0x1000, "sTaTiC")
+    win_put_command(mut f.bytes, 0x1010, "射撃 🪐")
+    f.regs[2] = WT_BASE + 0x1000
+    f.regs[8] = WT_BASE + 0x1010
+    win_test_arg(mut f, 6, 640)
+    win_test_arg(mut f, 7, 360)
+    assert win_invoke(mut f, "user32.dll", "CreateWindowExW") == .Ok(0)
+    assert f.regs[0] == WIN_HWND && f.state.open
+    assert f.state.client_width == 640 && f.state.client_height == 360
+    assert f.state.title == "射撃 🪐"
+}
+
+test "win32 wide strings reject broken surrogates and inaccessible code units" {
+    let f = win_fixture()?
+    win_put_command(mut f.bytes, 0x1000, "STATIC")
+    f.regs[2] = WT_BASE + 0x1000
+    f.regs[8] = WT_BASE + 0x1ffd
+    win_test_arg(mut f, 6, 640)
+    win_test_arg(mut f, 7, 360)
+    for invalid in [0xd800u16, 0xdfff] {
+        f.bytes.put_u16_le(0x1ffd, invalid)
+        assert win_invoke(mut f, "user32.dll", "CreateWindowExW").is_err()
+        assert !f.state.open
+    }
+    win_put_command(mut f.bytes, 0x1ffd, "A")
+    f.perms[2] = 0
+    assert win_invoke(mut f, "user32.dll", "CreateWindowExW").is_err()
+    assert !f.state.open
+    f.perms[2] = 1
+    assert win_invoke(mut f, "user32.dll", "CreateWindowExW") == .Ok(0)
+    assert f.state.title == "A"
+}

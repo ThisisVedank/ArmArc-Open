@@ -1,0 +1,129 @@
+namespace engine
+
+priv const AUDIO_MAX_PREPARED: u64 = 32
+priv const AUDIO_MAX_PENDING: u64 = 16
+
+priv fn audio_header(mut state: AudioState, name: str, regs: [u64], mut memory: [u8], perms: [u8], now_ns: u64) -> Result<u64, str> needs { AudioKit } {
+    let address = regs[2]
+    if (regs[8] & WIN_MASK) < 48 { return .Ok(AUDIO_BAD_PARAM) }
+    let .Some(at) = win_span(state.base, memory.len(), perms, address, 48, 3) else {
+        return .Err("Invalid $name WAVEHDR")
+    }
+    let index = state.headers.len()
+    for i in 0..state.headers.len() {
+        let other = state.headers[i].address
+        if address == other {
+            index = i
+            break
+        }
+        // Updating dwFlags must never overwrite a second prepared header.
+        if address <= other + 47 && other <= address + 47 { return .Ok(AUDIO_BAD_PARAM) }
+    }
+    let prepared = index < state.headers.len()
+    if name == "waveOutPrepareHeader" && prepared { return .Ok(0) }
+    if prepared && state.headers[index].end != 0 { return .Ok(AUDIO_PLAYING) }
+    let flags = std.bytes.load_u32_le(memory, at + 24).to_u64()
+    if name == "waveOutUnprepareHeader" {
+        if prepared {
+            let _ = state.headers.try_remove(index)
+            win_put32(mut memory, at + 24, flags & WHDR_DONE)
+        }
+        return .Ok(0)
+    }
+    if name == "waveOutWrite" && !prepared { return .Ok(AUDIO_UNPREPARED) }
+    if (flags & WHDR_LOOPS) != 0 { return .Ok(AUDIO_UNSUPPORTED) }
+
+    let spec = state.format
+    let data = std.bytes.load_u64_le(memory, at)
+    let length = std.bytes.load_u32_le(memory, at + 8).to_u64()
+    if length == 0 || length > spec.rate * spec.align || length % spec.align != 0 { return .Ok(AUDIO_BAD_PARAM) }
+    if prepared && (state.headers[index].data != data || length > state.headers[index].capacity) {
+        return .Ok(AUDIO_BAD_PARAM)
+    }
+    let .Some(start) = win_span(state.base, memory.len(), perms, data, length, 1) else {
+        return .Err("Unreadable $name PCM data")
+    }
+    if !prepared {
+        if state.headers.len() >= AUDIO_MAX_PREPARED { return .Ok(AUDIO_FULL) }
+        state.headers.push(WaveHeader { address, data, capacity: length })
+        win_put32(mut memory, at + 24, WHDR_PREPARED)
+        return .Ok(0)
+    }
+
+    let frames = length / spec.align
+    if state.pending >= AUDIO_MAX_PENDING || state.submitted - state.played + frames > spec.rate * 2 ||
+        state.submitted > std.u64.MAX - frames { return .Ok(AUDIO_FULL) }
+    if state.device is .Some(device) {
+        if !av_submit(device, spec, memory[start..start + length]) { return .Ok(AUDIO_NO_DRIVER) }
+    }
+    if state.pending == 0 {
+        state.epoch_ns = now_ns
+        state.origin = state.played
+        if !state.paused && state.device is .Some(device) { av_playback(device, false) }
+    }
+    state.submitted += frames
+    state.headers[index].end = state.submitted
+    state.headers[index].length = length
+    state.pending += 1
+    win_put32(mut memory, at + 24, WHDR_PREPARED | WHDR_INQUEUE)
+    .Ok(0)
+}
+
+// Check every due header before changing any flags. A callback on a
+// real-time audio thread never reads or writes the guest image.
+priv fn audio_finish(mut state: AudioState, mut memory: [u8], perms: [u8], frame: u64) -> Result<u64, str> {
+    for i in 0..state.headers.len() {
+        let h = state.headers[i]
+        if h.end == 0 || h.end > frame { continue }
+        let .Some(at) = win_span(state.base, memory.len(), perms, h.address, 48, 3) else {
+            return .Err("A queued WAVEHDR is no longer writable")
+        }
+        if std.bytes.load_u64_le(memory, at) != h.data ||
+            std.bytes.load_u32_le(memory, at + 8).to_u64() != h.length {
+            return .Err("A queued WAVEHDR was replaced during playback")
+        }
+    }
+    for i in 0..state.headers.len() {
+        let h = state.headers[i]
+        if h.end == 0 || h.end > frame { continue }
+        win_put32(mut memory, h.address - state.base + 24, WHDR_PREPARED | WHDR_DONE)
+        state.headers[i].end = 0
+        state.pending -= 1
+    }
+    state.played = frame
+    .Ok(0)
+}
+
+priv fn audio_reset(mut state: AudioState, mut memory: [u8], perms: [u8]) -> Result<u64, str> needs { AudioKit } {
+    let last = state.submitted
+    let complete = audio_finish(mut state, mut memory, perms, last)
+    if complete.is_err() { return complete }
+    if state.device is .Some(device) { av_stop(device) }
+    state.played = 0
+    state.submitted = 0
+    state.origin = 0
+    state.epoch_ns = 0
+    state.paused = false
+    .Ok(0)
+}
+
+pub fn audio_poll(mut state: AudioState, mut memory: [u8], perms: [u8], now_ns: u64) -> Result<u64, str> needs { AudioKit } {
+    if state.pending == 0 || state.paused { return .Ok(0) }
+    let elapsed = if state.device is .Some(device) {
+        if !AudioKit.running(device.graph) { return .Err("The macOS audio engine stopped") }
+        av_time(device)
+    } else {
+        if now_ns <= state.epoch_ns { return .Ok(0) }
+        let ns = now_ns - state.epoch_ns
+        let rate = state.format.rate
+        (ns / 1000000000) * rate + (ns % 1000000000) * rate / 1000000000
+    }
+    let frame = state.origin + std.num.min(elapsed, state.submitted - state.origin)
+    if frame <= state.played { return .Ok(0) }
+    let complete = audio_finish(mut state, mut memory, perms, frame)
+    if state.pending == 0 && state.device is .Some(device) {
+        // A fresh burst starts on a new player timeline after an underrun.
+        av_stop(device)
+    }
+    complete
+}

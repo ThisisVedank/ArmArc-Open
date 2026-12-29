@@ -1,0 +1,56 @@
+namespace verify
+
+// Number bottles 1 through 14 in reading order. Each pair selects a source
+// and a destination. These are ordinary inputs from the author's solution
+// for the first seed, with no game memory or saved position involved.
+priv fn route() -> str {
+    let clicks: Vec<u64> = [
+        3,13, 3,14, 4,13, 9,3, 9,14, 11,3, 8,11, 8,4, 8,9,
+        2,8, 5,8, 10,5, 10,9, 2,10, 13,2, 5,13, 6,13, 14,5,
+        9,14, 1,9, 1,6, 1,10, 6,1, 6,9, 6,8, 10,6, 12,10,
+        12,6, 12,1, 9,12, 5,9, 4,5, 4,14, 3,4, 2,3, 2,10,
+        7,2, 7,5, 7,13, 2,7, 11,7, 11,9, 10,11
+    ]
+    let text = ""
+    let f: u64 = 1
+    for bottle in clicks {
+        let x = 57 + (bottle - 1) % 7 * 114
+        let y = 87 + (bottle - 1) / 7 * 400
+        text.push("$f\t$x\t$y\t0\n${f + 2}\t$x\t$y\t1\n${f + 3}\t$x\t$y\t0\n")
+        f += 4
+    }
+    text
+}
+
+priv fn won(data: [u8]) -> bool {
+    if !valid_image(data) { return false }
+    // The last position of the upstream solution has 12 uniform bottles.
+    // Bottles 2 and 10 are empty. Every other pixel must be an outline,
+    // dark background or the green success border.
+    let final: Vec<u64> = [
+        0x2f4f4f, EMPTY, RED, 0x00ffff, 0x0000ff, 0x4b0082, 0xf0f8ff,
+        0x7fff00, 0x4682b4, EMPTY, 0x228b22, BROWN, 0xff00ff, 0xffd700
+    ]
+    for y in 0..800 {
+        for x in 0..800 {
+            let dx = x % 114
+            let dy = y % 400
+            let expected = if x < 10 || y < 10 || x >= 789 || y >= 789 { 0x00ff00 }
+                else if dx < 19 || dx > 95 || dy < 50 || dy > 350 { EMPTY }
+                else if dx == 19 || dx == 95 || (dy - 50) % 75 == 0 { 0xffffff }
+                else { final[y / 400 * 7 + x / 114] }
+            if color(data, x, y) != expected { return false }
+        }
+    }
+    true
+}
+
+priv fn victory() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow("victory.ppm", 1920100) else { return 2 }
+    if !won(data.view_of()) {
+        std.sys.Stdio.eprintln("Expected the solved first puzzle and a green victory border.")
+        return 3
+    }
+    std.sys.Stdio.write_out("PASS 43 pours, all 640,000 pixels match the solved board.\n") catch { std.sys.IoError { .. } => return 4 }
+    0
+}

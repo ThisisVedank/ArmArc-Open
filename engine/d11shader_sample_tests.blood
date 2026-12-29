@@ -1,0 +1,203 @@
+namespace engine
+
+test "DXBC translates the sprite shader pair to packed vertices and one modulated texture sample" {
+    provide { std.sys.Host } {
+        let vertex = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let pixel = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let .Ok(vs) = d11_translate(vertex, true) else {
+            assert false
+            return
+        }
+        let .Ok(ps) = d11_translate(pixel, false) else {
+            assert false
+            return
+        }
+        assert !vs.textured && ps.textured
+        assert vs.inputs.len() == 3 && vs.inputs[0].name == "POSITION" && vs.inputs[1].name == "COLOR"
+        assert vs.inputs[2].name == "TEXCOORD" && vs.inputs[2].mask == 3
+        assert vs.outputs[2].mask == 3 && ps.inputs[2].mask == 3
+        let .Ok(msl) = d11_link(vs, ps) else {
+            assert false
+            return
+        }
+        assert msl.contains("packed_float2 uv;")
+        assert d11_layout_matches(msl, 40, true)
+        assert !d11_layout_matches(msl, 32, true)
+        assert !d11_layout_matches(msl, 40, false)
+        assert !d11_layout_matches(msl, 48, true)
+        assert msl.contains("texture2d<float> t0 [[texture(0)]]")
+        assert msl.contains("sampler s0 [[sampler(0)]]")
+        assert msl.contains("t0.sample(s0, (v2.xyxx).xy).xyzw")
+        assert msl.contains("o0 = r0.xyzw * v1.xyzw;")
+    }
+}
+
+// Small independent pixel-shader tails. The shared test assembler adds a
+// COLOR0 input, the render target declaration and the final return.
+priv fn d11_case_sample() -> Vec<u64> {
+    [
+        0x04001858, 0x00107001, 0, 0x5555,  // dcl_resource_texture2d t0
+        0x0300005a, 0x00106000, 0,          // dcl_sampler s0
+        0x09000045, 0x001020f2, 0,          // sample o0
+        0x00101046, 1,                      // v1.xyxx
+        0x00107e46, 0, 0x00106000, 0        // t0.xyzw, s0
+    ]
+}
+
+test "DXBC requires the correct texture and sampler declarations before a pixel sample" {
+    let tail = d11_case_sample()
+    assert d11_translate(d11_case_shader(false, tail), false).is_ok()
+    assert d11_translate(d11_case_shader(false, tail[4..]), false).is_err()
+    assert d11_translate(d11_case_shader(false, tail[7..]), false).is_err()
+    let missing = tail.slice(0, 4)
+    for i in 7..tail.len() { missing.push(tail[i]) }
+    assert d11_translate(d11_case_shader(false, missing), false).is_err()
+    for first in [0u64, 4] {
+        let stop: u64 = if first == 0 { 4 } else { 7 }
+        let duplicate = tail.slice(first, stop)
+        let late = tail.clone()
+        for i in first..stop { late.push(tail[i]) }
+        for word in tail { duplicate.push(word) }
+        assert d11_translate(d11_case_shader(false, duplicate), false).is_err()
+        assert d11_translate(d11_case_shader(false, late), false).is_err()
+    }
+    // Wrong dimensions, comparison samplers, indirect or non-zero slots,
+    // incompatible result channels, invalid operand types and swizzles.
+    let positions = [0u64, 0, 1, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 10, 12, 12, 12, 13, 14, 15]
+    let invalid = [
+        0x04001058u64, 0x04002058, 0x00106001, 0x00907001, 1, 0x5554,
+        0x0300085a, 0x00106001, 1, 0x08000045, 0x0a000045, 0x09002045, 0x09000048,
+        0x00107e46, 0x001070f2, 0x80107e46, 0x00907e46, 1, 0x00107000, 1
+    ]
+    for i in 0..positions.len() {
+        let malformed = tail.clone()
+        malformed[positions[i]] = invalid[i]
+        assert d11_translate(d11_case_shader(false, malformed), false).is_err()
+    }
+    // Place the declaration before any VS executable code.
+    let vs = d11_case_passthrough(true)
+    let at = d11_u32(vs, 40) + 16
+    for i in 0..4 { vs.put_u32_le(at + i * 4, tail[i].to_u32()) }
+    let .Err(reason) = d11_translate(vs, true) else { assert false
+        return }
+    assert reason.contains("Only pixel shaders")
+}
+
+test "DXBC validates sample coordinates independently of result masks" {
+    let code: Vec<u64> = [
+        0x04001858, 0x00107001, 0, 0x5555, 0x0300005a, 0x00106000, 0,
+        0x02000068, 1,
+        0x05000036, 0x00100012, 0, 0x00101006, 1,  // mov r0.x, v1.xxxx
+        0x09000045, 0x00102012, 0, 0x00100046, 0, 0x00107e46, 0, 0x00106000, 0,
+        0x05000036, 0x001020e2, 0, 0x00101e46, 1   // mov o0.yzw, v1.xyzw
+    ]
+    assert d11_translate(d11_case_shader(false, code), false).is_err()
+    code[17] = 0x00100006 // r0.xxxx supplies both initialized coordinates
+    let .Ok(ps) = d11_translate(d11_case_shader(false, code), false) else {
+        assert false
+        return
+    }
+    assert ps.msl.contains("o0.x = (t0.sample(s0, (r0.xxxx).xy).xyzw).x;")
+}
+
+test "DXBC accepts typed SM5 sample metadata only when it matches float4 Texture2D" {
+    let plain = d11_case_sample()
+    let tail = plain.slice(0, 7)
+    tail[1] = 0x00107000
+    tail.push(0x8b000045)
+    tail.push(0x800000c2)
+    tail.push(0x00155543)
+    for i in 8..plain.len() { tail.push(plain[i]) }
+    let .Ok(a) = d11_translate(d11_case_shader(false, plain), false) else {
+        assert false
+        return
+    }
+    let bytes = d11_case_shader(false, tail)
+    let .Ok(b) = d11_translate(bytes, false) else {
+        assert false
+        return
+    }
+    assert a.textured && b.textured && a.msl == b.msl
+    bytes.put_u32_le(d11_u32(bytes, 40) + 8, 0x40)
+    assert d11_translate(bytes, false).is_err()
+    for bad in [0x000000c2u64, 0x80000102, 0x80000001, 0x800008c2] {
+        tail[8] = bad
+        assert d11_translate(d11_case_shader(false, tail), false).is_err()
+    }
+    tail[8] = 0x800000c2
+    for bad in [0x00155503u64, 0x80155543, 0x00555543] {
+        tail[9] = bad
+        assert d11_translate(d11_case_shader(false, tail), false).is_err()
+    }
+    tail[7] = 0x82000045
+    assert d11_translate(d11_case_shader(false, tail), false).is_err()
+}
+
+test "DXBC requires compatible UV varyings but keeps vertex format separate from sampling" {
+    provide { std.sys.Host } {
+        let vertex = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let pixel = std.sys.Fs.read_regular_bounded("../validation/d11sprite/pixel.dxbc", 4096)?
+        let .Ok(sprite_vs) = d11_translate(vertex, true) else { assert false
+            return }
+        let .Ok(sprite_ps) = d11_translate(pixel, false) else { assert false
+            return }
+        let .Ok(color_vs) = d11_translate(d11_case_passthrough(true), true) else { assert false
+            return }
+        assert d11_link(color_vs, sprite_ps).is_err()
+        let declarations = d11_case_sample().slice(0, 7)
+        for word in [0x05000036u64, 0x001020f2, 0, 0x00101e46, 1] { declarations.push(word) }
+        let .Ok(plain) = d11_translate(d11_case_shader(false, declarations), false) else { assert false
+            return }
+        assert !plain.textured
+        let .Ok(color_only) = d11_link(sprite_vs, plain) else { assert false
+            return }
+        assert color_only.contains("packed_float2 uv;") && !color_only.contains("[[texture(0)]]")
+        assert d11_layout_matches(color_only, 40, false)
+        assert !d11_layout_matches(color_only, 40, true)
+        let .Ok(computed) = d11_translate(d11_case_shader(false, d11_case_sample()), false) else { assert false
+            return }
+        let .Ok(no_uv) = d11_link(color_vs, computed) else { assert false
+            return }
+        assert !no_uv.contains("packed_float2 uv;") && no_uv.contains("[[texture(0)]]")
+        assert d11_layout_matches(no_uv, 32, true)
+        assert !d11_layout_matches(no_uv, 40, true)
+        let .Ok(ordinary) = d11_link(color_vs, plain) else { assert false
+            return }
+        assert d11_layout_matches(ordinary, 32, false)
+        assert !d11_layout_matches(ordinary, 32, true)
+    }
+}
+
+test "DXBC validates two-lane UV signatures and canonicalizes reordered vertex attributes" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_regular_bounded("../validation/d11sprite/vertex.dxbc", 4096)?
+        let vertex = data.into_vec()
+        let parts = d11_container(vertex)?
+        let first = parts.input.start + 8
+        let uv = first + 48
+        for bad in [0x0f03u32, 0x030f, 0x0103, 0x0307, 0x030c, 0x10000303] {
+            let bytes = vertex.clone()
+            bytes.put_u32_le(uv + 20, bad)
+            assert d11_translate(bytes, true).is_err()
+        }
+        for bad in [0x0003u32, 0x0c0f, 0x0f0f, 0x0803, 0x0c0c] {
+            let bytes = vertex.clone()
+            bytes.put_u32_le(parts.output.start + 8 + 48 + 20, bad)
+            assert d11_translate(bytes, true).is_err()
+        }
+        let swapped = vertex.clone()
+        for i in 0..24 {
+            swapped[first + i] = vertex[uv + i]
+            swapped[uv + i] = vertex[first + i]
+        }
+        let .Ok(vs) = d11_translate(swapped, true) else { assert false
+            return }
+        assert vs.inputs[0].name == "POSITION" && vs.inputs[0].reg == 0
+        assert vs.inputs[1].name == "COLOR" && vs.inputs[1].reg == 1
+        assert vs.inputs[2].name == "TEXCOORD" && vs.inputs[2].reg == 2
+        let not_color = vertex.clone()
+        not_color.put_u32_le(first + 24, d11_u32(vertex, uv).to_u32())
+        not_color.put_u32_le(first + 24 + 20, 0x0303)
+        assert d11_translate(not_color, true).is_err()
+    }
+}

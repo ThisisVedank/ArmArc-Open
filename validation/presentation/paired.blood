@@ -1,0 +1,47 @@
+namespace presentation
+
+priv fn median(mut a: Vec<u64>) -> u64 {
+    a.sort()
+    let n = a.len()
+    let lo = a[(n - 1) / 2]
+    lo + (a[n / 2] - lo) / 2
+}
+
+// Reuse the original paired bootstrap seed. Index matched pairs together.
+// Extremely small or missing denominators have no meaningful ratio.
+priv fn ratios(a: [u64], b: [u64]) -> str {
+    let n = a.len()
+    let ratio: Vec<u64> = []
+    for i in 0..n {
+        if a[i] == 0 || b[i] > std.u64.MAX / 1000000 { return "NA\tNA\tNA" }
+        ratio.push(b[i] * 1000000 / a[i])
+    }
+    let seed: u64 = 671923
+    let estimates: Vec<u64> = []
+    let sample: Vec<u64> = Vec.filled(n, 0)
+    for _ in 0..20000 {
+        for j in 0..n {
+            seed = (seed * 48271) % 2147483647
+            sample[j] = ratio[(seed - 1) * n / 2147483646]
+        }
+        estimates.push(median(mut sample))
+    }
+    estimates.sort()
+    "${median(mut ratio)}\t${estimates[499]}\t${estimates[19499]}"
+}
+
+priv fn summary(standard: [Sample], queued: [Sample]) -> str {
+    let report = "metric\tpairs\tstandard_median\tqueued_median\tqueued_over_standard_ppm\tci95_low_ppm\tci95_high_ppm\n"
+    let names = labels()
+    for metric in 0..names.len() {
+        let a: Vec<u64> = []
+        let b: Vec<u64> = []
+        for i in 0..standard.len() {
+            a.push(standard[i].values[metric])
+            b.push(queued[i].values[metric])
+        }
+        let paired = ratios(a,b)
+        report.push("${names[metric]}\t${a.len()}\t${median(mut a)}\t${median(mut b)}\t$paired\n")
+    }
+    report
+}

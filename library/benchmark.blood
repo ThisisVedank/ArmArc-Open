@@ -1,0 +1,210 @@
+namespace library
+
+// One cold and one warm pass per translation come before six balanced pairs.
+// Each step launches a new headless process, never a selected library item.
+priv const BENCH_PAIRS: u64 = 6
+priv const BENCH_TOTAL: u64 = 4 * (BENCH_PAIRS + 2)
+priv const BENCH_TIMEOUT: u64 = 60000000000
+
+@derive(Copy, Eq)
+priv enum BenchPhase { Ready, Running, Done, Cancelled, Failed }
+
+priv struct BenchSeries {
+    eager: Vec<u64> = []
+    optimized: Vec<u64> = []
+    eager_bytes: u64 = 0
+    optimized_bytes: u64 = 0
+    static_count: u64 = 0
+}
+
+priv struct Benchmark {
+    open: bool = false
+    phase: BenchPhase = .Ready
+    completed: u64 = 0
+    prism: BenchSeries = BenchSeries {}
+    aster: BenchSeries = BenchSeries {}
+    error: str = ""
+}
+
+priv struct BenchWork {
+    title: str
+    path: str
+    file: str
+    sha256: str
+    flag: str
+    expected: str
+    instructions: u64
+    events: u64
+}
+
+priv fn bench_work(aster: bool) -> BenchWork {
+    if aster {
+        return BenchWork {
+            title: "Aster", path: ASTER_KEY, file: "aster.exe", flag: "--logic",
+            sha256: "88516a99c94ef0911f12eb9e858f9e68b72afbd9c22ffea722b9ca748bf21136",
+            expected: "ASTER a8c51f2f\n", instructions: 38979475, events: 7
+        }
+    }
+    BenchWork {
+        title: "Prism Run", path: PRISM_KEY, file: "prism.exe", flag: "--verify",
+        sha256: "9e3fdec5d7095b9497887e53be3ca3a0911049b191b84165ea474cd9bb3d1135",
+        expected: "9c3442bc\n78fca687\nf7cbb476\n06df4996\n", instructions: 165483566, events: 10
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BenchPass { Build, Warmup, Timed }
+
+@derive(Copy)
+priv struct BenchStep {
+    aster: bool
+    optimized: bool
+    pass: BenchPass
+    pair: u64
+}
+
+// Counterbalance which game goes first. Within each game alternate E/O and
+// O/E, with the two games starting in opposite orders on every round.
+priv fn bench_step(index: u64) -> BenchStep {
+    let round = index / 4
+    let aster = (index % 4 >= 2) != ((round / 2) % 2 == 1)
+    let optimized = (index % 2 == 1) != (aster != (round % 2 == 1))
+    let pass = if round == 0 { BenchPass.Build } else if round == 1 { BenchPass.Warmup } else { BenchPass.Timed }
+    BenchStep { aster, optimized, pass, pair: if round < 2 { 0 } else { round - 1 } }
+}
+
+@derive(Copy)
+priv struct BenchTiming {
+    run_ns: u64
+    asm_bytes: u64
+    static_count: u64
+}
+
+// Parse stderr separately from stdout. The guest's full exit code is an
+// engine counter. The OS exit status on its own keeps only the low byte.
+priv fn bench_read(step: BenchStep, code: std.sys.Exit, stdout: [u8], stderr: [u8]) -> Result<BenchTiming, str> {
+    let work = bench_work(step.aster)
+    if code != .Code(0) {
+        let note = short(display_text(std.text.from_utf8_lossy(stderr)), 650)
+        return .Err("The native engine stopped ($code).\n$note")
+    }
+    if !std.bytes.eq(stdout, work.expected) { return .Err("The game's output did not match its reference.") }
+    let .Ok(text) = try std.text.from_utf8_slice(stderr) else { return .Err("The engine returned unreadable counters.") }
+    let stats: Map<str, u64> = Map.new()
+    let cache = ""
+    for token in std.text.split_whitespace(text) {
+        let parts = token.split("=")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+            return .Err("The engine returned an incomplete counter.")
+        }
+        if parts[0] == "cache" {
+            if !cache.is_empty() { return .Err("The engine reported more than one cache state.") }
+            cache = parts[1].clone()
+        } else {
+            if stats.contains(parts[0]) { return .Err("Duplicate counter: ${parts[0]}.") }
+            let value: Option<u64> = try std.num.parse_u64(parts[1])
+            let .Some(n) = value else { return .Err("Invalid counter: ${parts[0]}.") }
+            stats.insert(parts[0].clone(), n)
+        }
+    }
+    let expected_cache = if step.pass == .Build { "miss" } else { "hit" }
+    if cache != expected_cache { return .Err("The engine did not report the expected cache $expected_cache.") }
+    if stats.lookup("instructions") != .Some(work.instructions) || stats.lookup("host_events") != .Some(work.events)
+        || stats.lookup("stdout_bytes") != .Some(work.expected.len()) {
+        return .Err("The work counters did not match the built-in game.")
+    }
+    for key in ["frames", "width", "height", "first_frame_ns", "sleep_ns", "draw_ns", "present_ns", "guest_status"] {
+        if stats.lookup(key) != .Some(0) { return .Err("Expected $key to be zero.") }
+    }
+    for key in ["load_ns", "emit_ns", "cache_ns", "run_ns", "setup_ns", "dispatch_ns", "asm_bytes", "instructions_static"] {
+        if (stats.get(key) ?? 0) == 0 { return .Err("Missing or empty counter: $key.") }
+    }
+    if stats.len() != 19 { return .Err("The native engine reported unexpected counters.") }
+    let run = stats.get("run_ns") ?? 0
+    if run > BENCH_TIMEOUT || (stats.get("dispatch_ns") ?? 0) > run {
+        return .Err("The execution times were inconsistent.")
+    }
+    .Ok(BenchTiming { run_ns: run, asm_bytes: stats.get("asm_bytes") ?? 0,
+        static_count: stats.get("instructions_static") ?? 0 })
+}
+
+priv fn bench_accept(mut series: BenchSeries, step: BenchStep, value: BenchTiming) -> bool {
+    if series.static_count == 0 { series.static_count = value.static_count }
+    if series.static_count != value.static_count { return false }
+    if step.pass == .Build {
+        if step.optimized { series.optimized_bytes = value.asm_bytes } else { series.eager_bytes = value.asm_bytes }
+        // An engine ignoring ARMARC_OPT would measure the same program twice.
+        return series.eager_bytes != series.optimized_bytes
+    }
+    let size = if step.optimized { series.optimized_bytes } else { series.eager_bytes }
+    if size != value.asm_bytes { return false }
+    if step.pass == .Timed {
+        if step.optimized { series.optimized.push(value.run_ns) } else { series.eager.push(value.run_ns) }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct BenchRange { low: u64, median: u64, high: u64 }
+
+priv fn bench_range(values: Vec<u64>) -> BenchRange {
+    let times = values.clone()
+    times.sort()
+    let n = times.len()
+    let low_middle = times[(n - 1) / 2]
+    let median = low_middle + (times[n / 2] - low_middle) / 2
+    BenchRange { low: times[0], median, high: times[n - 1] }
+}
+
+priv struct BenchSummary {
+    eager: BenchRange
+    optimized: BenchRange
+    wins: u64 = 0
+    losses: u64 = 0
+    ties: u64 = 0
+}
+
+priv fn bench_summary(series: BenchSeries) -> Option<BenchSummary> {
+    if series.eager.len() != BENCH_PAIRS || series.optimized.len() != BENCH_PAIRS { return .None }
+    let result = BenchSummary { eager: bench_range(series.eager), optimized: bench_range(series.optimized) }
+    for i in 0..BENCH_PAIRS {
+        if series.eager[i] == 0 || series.optimized[i] == 0
+            || series.eager[i] > BENCH_TIMEOUT || series.optimized[i] > BENCH_TIMEOUT { return .None }
+        if series.optimized[i] < series.eager[i] { result.wins += 1 }
+        else if series.optimized[i] > series.eager[i] { result.losses += 1 }
+        else { result.ties += 1 }
+    }
+    .Some(move result)
+}
+
+priv fn hundredths(value: u64) -> str {
+    let digits = value % 100
+    let prefix = if digits < 10 { "0" } else { "" }
+    "${value / 100}.$prefix$digits"
+}
+
+priv fn bench_ms(ns: u64) -> str {
+    if ns < 10000 { return "<0.01" }
+    hundredths((ns + 5000) / 10000)
+}
+
+priv fn bench_comparison(summary: BenchSummary) -> str {
+    let eager = summary.eager.median
+    let opt = summary.optimized.median
+    if eager == opt { return "Equal median times" }
+    if opt < eager {
+        let ratio = (eager * 100 + opt / 2) / opt
+        if ratio == 100 { return "Optimized is <1% faster" }
+        return "Optimized is ${hundredths(ratio)}× as fast"
+    }
+    let extra = ((opt - eager) * 100 + eager / 2) / eager
+    if extra == 0 { return "Optimized took <1% longer" }
+    "Optimized took $extra% longer"
+}
+
+priv fn bench_pairs(summary: BenchSummary) -> str {
+    let won = if summary.wins == 1 { "win" } else { "wins" }
+    let lost = if summary.losses == 1 { "loss" } else { "losses" }
+    let tied = if summary.ties == 1 { "tie" } else { "ties" }
+    "${summary.wins} $won   ·   ${summary.losses} $lost   ·   ${summary.ties} $tied"
+}

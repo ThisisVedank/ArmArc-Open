@@ -1,0 +1,81 @@
+namespace moonmoth
+
+// Two independent digests recorded on Windows. Never accept a tolerance
+// when comparing a live render with the WARP reference.
+priv const WARP: str = "82a0588ead5ad05e6120f0b71642f942924596a9f4dd1b06454a9b9d5fddbed7"
+priv const DEFAULT: str = "03551f5c1e0a858a58c6985e0b390e554ea78275986c7ff74a73194bb374d692"
+priv const FRAME_BYTES: u64 = 384 * 256 * 4
+priv const HEADER: str = "x,y0,y1,default_rgba,warp_rgba"
+
+priv struct Strip {
+    x: u64
+    channel: u64
+    warp: Vec<u8>
+}
+
+// The Windows report has one fixed-width record per vertical 16-pixel run.
+// Only one RGB component is one unit lower in the default-device image.
+priv fn strip(line: str) -> Option<Strip> {
+    let fields = line.split(",")
+    if fields.len() != 5 || fields[1] != "184" || fields[2] != "199" ||
+        fields[0].len() != 3 || fields[3].len() != 8 || fields[4].len() != 8 { return .None }
+    let x = std.num.parse_u64(fields[0]) ?? 0
+    if x < 208 || x >= 376 || (x >= 288 && x < 296) { return .None }
+    let .Ok(device) = try std.enc.hex_decode_vec(fields[3]) else { return .None }
+    let .Ok(warp) = try std.enc.hex_decode_vec(fields[4]) else { return .None }
+    let channel: u64 = 4
+    for c in 0..4 {
+        if device[c] == warp[c] { continue }
+        if c == 3 || channel != 4 || device[c].to_u64() + 1 != warp[c].to_u64() { return .None }
+        channel = c
+    }
+    if channel == 4 { return .None }
+    .Some(Strip { x, channel, warp: move warp })
+}
+
+priv fn reconstruct(mut frame: Vec<u8>, report: str) -> bool {
+    if frame.len() != FRAME_BYTES || !report.ends_with("\n") || report.contains("\r") { return false }
+    let rows = report.lines()
+    if rows.len() != 23 || rows[0] != HEADER { return false }
+    let previous: u64 = 0
+    let changed: [u64; 3] = [0, 0, 0]
+    for i in 1..rows.len() {
+        let .Some(run) = strip(rows[i]) else { return false }
+        if run.x <= previous { return false }
+        previous = run.x
+        for y in 184..=199 {
+            let at = 4 * (y * 384 + run.x)
+            if !std.bytes.eq(frame[at..at + 4], run.warp) { return false }
+            frame[at + run.channel] -= 1
+            changed[run.channel] += 1
+        }
+    }
+    changed[0] == 256 && changed[1] == 64 && changed[2] == 32
+}
+
+priv fn digest(frame: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(frame))
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("Usage: moonmoth WARP.rgba windows-default-delta.csv")
+        return 2
+    }
+    let frame = std.sys.Fs.read_regular_bounded_nofollow(args[0], FRAME_BYTES)?.into_vec()
+    if frame.len() != FRAME_BYTES || digest(frame) != WARP {
+        std.sys.Stdio.eprintln("The input differs from the full Windows WARP readback.")
+        return 3
+    }
+    let report = std.sys.Fs.read_regular_bounded_nofollow(args[1], 1024)?.to_str()?
+    if !reconstruct(mut frame, report) {
+        std.sys.Stdio.eprintln("Expected 22 ordered Windows delta runs matching the WARP pixels.")
+        return 4
+    }
+    if digest(frame) != DEFAULT {
+        std.sys.Stdio.eprintln("The reconstructed frame differs from the full Windows default readback.")
+        return 5
+    }
+    0
+}

@@ -1,0 +1,32 @@
+Package {
+    name: "capture"
+    version: "0.1.0"
+    entry: "capture.main"
+    caps: [.Stdio, .Env, .Fs]
+    ffi: Ffi {
+        symbols: [
+            "CGPreflightScreenCaptureAccess"
+            "CGWindowListCopyWindowInfo"
+            "CFArrayGetCount"
+            "CFArrayGetValueAtIndex"
+            "CFDictionaryGetValue"
+            "CFStringCreateWithCString"
+            "CFStringCompare"
+            "CFNumberGetValue"
+            "CFDataCreate"
+            "CFDataGetLength"
+            "CFDataGetBytes"
+            "CGImageSourceCreateWithData"
+            "CGImageSourceCreateImageAtIndex"
+            "CGImageGetWidth"
+            "CGImageGetHeight"
+            "CGImageGetBitsPerPixel"
+            "CGImageGetBitsPerComponent"
+            "CGImageGetBytesPerRow"
+            "CGImageGetDataProvider"
+            "CGDataProviderCopyData"
+            "CFRelease"
+        ]
+        macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "ImageIO"] }
+    }
+}

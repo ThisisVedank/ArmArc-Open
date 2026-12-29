@@ -1,0 +1,145 @@
+namespace capture
+
+@repr(transparent)
+@derive(Copy)
+priv struct Object { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct DataRange { start: u64, length: u64 }
+
+priv extern service Display {
+    fn has_access() -> bool = "CGPreflightScreenCaptureAccess"
+    fn visible_windows(options: u32, window: u32) -> Option<Object> = "CGWindowListCopyWindowInfo"
+    fn count(array: Object) -> u64 = "CFArrayGetCount"
+    fn item(array: Object, index: u64) -> Option<Object> = "CFArrayGetValueAtIndex"
+    fn get(dict: Object, key: Object) -> Option<Object> = "CFDictionaryGetValue"
+    fn strkey(alloc: Option<Object>, text: std.ffi.CStr, enc: u32) -> Option<Object> = "CFStringCreateWithCString"
+    fn compare(a: Object, b: Object, options: u64) -> i64 = "CFStringCompare"
+    fn number(num: Object, fmt: u64, @ptr mut result: [u64]) -> bool = "CFNumberGetValue"
+    fn data(alloc: Option<Object>, @ptr bytes: [u8], n: u64) -> Option<Object> = "CFDataCreate"
+    fn length(data: Object) -> u64 = "CFDataGetLength"
+    fn read(data: Object, move range: DataRange, @ptr mut bytes: [u8]) = "CFDataGetBytes"
+    fn from_png(data: Object, options: Option<Object>) -> Option<Object> = "CGImageSourceCreateWithData"
+    fn image(source: Object, index: u64, options: Option<Object>) -> Option<Object> = "CGImageSourceCreateImageAtIndex"
+    fn width(image: Object) -> u64 = "CGImageGetWidth"
+    fn height(image: Object) -> u64 = "CGImageGetHeight"
+    fn depth(image: Object) -> u64 = "CGImageGetBitsPerPixel"
+    fn component(image: Object) -> u64 = "CGImageGetBitsPerComponent"
+    fn stride(image: Object) -> u64 = "CGImageGetBytesPerRow"
+    fn pixels(image: Object) -> Option<Object> = "CGImageGetDataProvider"
+    fn copy(provider: Object) -> Option<Object> = "CGDataProviderCopyData"
+    fn release(obj: Object) = "CFRelease"
+}
+
+priv fn read_number(dict: Object, key: Object) -> Option<u64> needs { Display } {
+    let .Some(num) = Display.get(dict, key) else { return .None }
+    let buffer: Vec<u64> = [0]
+    if !Display.number(num, 4, mut buffer) { return .None }
+    .Some(buffer[0])
+}
+
+priv fn find_game(pid: u64) -> Option<u64> needs { Display } {
+    let .Some(owner) = Display.strkey(.None, c"kCGWindowOwnerPID", 0x08000100) else { return .None }
+    defer { Display.release(owner) }
+    let .Some(title) = Display.strkey(.None, c"kCGWindowName", 0x08000100) else { return .None }
+    defer { Display.release(title) }
+    let .Some(number) = Display.strkey(.None, c"kCGWindowNumber", 0x08000100) else { return .None }
+    defer { Display.release(number) }
+    let .Some(expected) = Display.strkey(.None, c"Fifteen", 0x08000100) else { return .None }
+    defer { Display.release(expected) }
+    let .Some(list) = Display.visible_windows(17, 0) else { return .None }
+    defer { Display.release(list) }
+    for i in 0..Display.count(list) {
+        let .Some(row) = Display.item(list, i) else { continue }
+        if (read_number(row, owner) ?? 0) != pid { continue }
+        let .Some(actual) = Display.get(row, title) else { continue }
+        if Display.compare(actual, expected, 0) == 0 { return read_number(row, number) }
+    }
+    .None
+}
+
+priv struct Bitmap {
+    width: u64
+    height: u64
+    stride: u64
+    bytes: Vec<u8>
+}
+
+priv fn read_frame(path: str) -> Option<Bitmap> needs { std.sys.Fs, Display } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 8388608) else { return .None }
+    if bytes.len() < 32 { return .None }
+    let .Some(data) = Display.data(.None, bytes.view_of(), bytes.len()) else { return .None }
+    defer { Display.release(data) }
+    let .Some(source) = Display.from_png(data, .None) else { return .None }
+    defer { Display.release(source) }
+    let .Some(image) = Display.image(source, 0, .None) else { return .None }
+    defer { Display.release(image) }
+    let width = Display.width(image)
+    let height = Display.height(image)
+    let stride = Display.stride(image)
+    if width < 64 || height < 64 || width > 2048 || height > 2048 { return .None }
+    if stride < width * 4 || stride > 16384 { return .None }
+    if Display.component(image) != 8 || Display.depth(image) != 32 { return .None }
+    let .Some(provider) = Display.pixels(image) else { return .None }
+    let .Some(pixel_data) = Display.copy(provider) else { return .None }
+    defer { Display.release(pixel_data) }
+    let count = height * stride
+    if Display.length(pixel_data) < count { return .None }
+    let output: Vec<u8> = Vec.filled(count, 0)
+    Display.read(pixel_data, DataRange { start: 0, length: count }, mut output)
+    .Some(Bitmap { width, height, stride, bytes: move output })
+}
+
+// Compare the two tile positions beside the gap. The status line and
+// window controls are outside this area. Ignore minor color rounding.
+priv fn delta(a: Bitmap, b: Bitmap) -> Option<u64> {
+    if a.width != b.width || a.height != b.height { return .None }
+    let changed: u64 = 0
+    for y in a.height * 65 / 100..a.height * 84 / 100 {
+        for x in a.width / 2..a.width * 9 / 10 {
+            for channel in 0..4 {
+                let left = a.bytes[a.stride * y + x * 4 + channel].to_u64()
+                let right = b.bytes[b.stride * y + x * 4 + channel].to_u64()
+                if left + 16 < right || right + 16 < left {
+                    changed += 1
+                    break
+                }
+            }
+        }
+    }
+    .Some(changed)
+}
+
+// Require a visible board change even on a high-density display. A few
+// stray pixels from window animation must not count as a moving tile.
+priv fn tile_changed(frame: Bitmap, changed: u64) -> bool {
+    let width = frame.width * 9 / 10 - frame.width / 2
+    let height = frame.height * 84 / 100 - frame.height * 65 / 100
+    changed * 100 >= width * height
+}
+
+priv fn check_play() -> u8 needs { std.sys.Fs, std.sys.Stdio, Display } {
+    let .Some(start) = read_frame("start.png") else { return 6 }
+    let .Some(solved) = read_frame("solved.png") else { return 6 }
+    let .Some(undo) = read_frame("undo.png") else { return 6 }
+    let .Some(changed) = delta(start, solved) else { return 7 }
+    let .Some(restored) = delta(start, undo) else { return 7 }
+    std.sys.Stdio.write_out("window=${start.width}x${start.height} tile_pixels_changed=$changed after_undo=$restored\n") catch { std.sys.IoError { .. } => return 5 }
+    if !tile_changed(start, changed) || restored != 0 { return 8 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { Display } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "verify" { return check_play() }
+        if !Display.has_access() { return 2 }
+        if args.is_empty() { return 0 }
+        let pid = std.num.parse_u64(args[0]) ?? 0
+        if pid == 0 { return 3 }
+        let .Some(id) = find_game(pid) else { return 4 }
+        std.sys.Stdio.write_out("$id\n") catch { std.sys.IoError { .. } => return 5 }
+        0
+    }
+}

@@ -1,0 +1,6 @@
+blood 0.0.25 (store vintage #e480e909)
+Apple M4 Pro
+ProductName:		macOS
+ProductVersion:		26.5.1
+BuildVersion:		25F80
+Sun Dec 27 19:31:18 UTC 2026

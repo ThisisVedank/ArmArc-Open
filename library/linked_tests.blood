@@ -1,0 +1,42 @@
+namespace library
+
+test "local links belong to exactly one imported game and disappear when it is removed" {
+    let a = "/Games/game.exe"
+    let b = "/Games/second.exe"
+    let app = "/Applications/Game's Mac Edition.app"
+    let entry = AppLink { exe: a.clone(), path: app.clone() }
+    let saved = saved_games([a.clone(), b])
+    saved.apps = [entry.clone()]
+    assert validate_list(saved).is_none()
+    let model = hydrate("/bundle", saved)
+    assert model.games[2].linked == app && model.games[3].linked.is_empty()
+    assert preferences(model, .Some(2)).apps.is_empty()
+    assert preferences(model, .Some(3)).apps.len() == 1
+    saved.apps.push(entry.clone())
+    assert validate_list(saved).is_some()
+    saved.apps = [AppLink { exe: "/unknown.exe", path: app.clone() }]
+    assert validate_list(saved).is_some()
+    saved.apps = [AppLink { exe: a.clone(), path: "relative.app" }]
+    assert validate_list(saved).is_some()
+}
+
+test "launching an attached app never passes the Windows file or arguments" {
+    provide { std.sys.MemFs } {
+        let model = catalogue("/app", ["/Games/name.exe"])
+        let store = Store { path: "db/library.json" }
+        let path = "/Local/With spaces ; Æ.app"
+        std.sys.Fs.make_dir_all("$path/Contents")?
+        std.sys.Fs.write_atomic("$path/Contents/Info.plist", "<plist/>")?
+        assert link_game_app(mut store, mut model, path).is_some()
+        select_game(mut model, 2)
+        assert link_game_app(mut store, mut model, path).is_none()
+        let again = restore(mut store, "/app")
+        select_game(mut again, 2)
+        let .Some(cmd) = linked_command(again) else { assert false; return }
+        assert cmd.program == "/usr/bin/open" && cmd.args.len() == 1 && cmd.args[0] == path
+        assert link_game_app(mut store, mut again, "/missing.app").is_some()
+        assert again.games[2].linked == path
+        assert link_game_app(mut store, mut again, "").is_none()
+        assert linked_command(again).is_none()
+    }
+}

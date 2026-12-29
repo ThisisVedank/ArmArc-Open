@@ -1,0 +1,177 @@
+namespace renderer
+
+// Only new/Create-owned Objective-C objects require explicit release.
+// Non-owning handles stay live through the autorelease pool.
+@repr(transparent)
+@derive(Copy)
+priv struct Object { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct Clear {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Region {
+    x: u64
+    y: u64
+    z: u64
+    width: u64
+    height: u64
+    depth: u64
+}
+
+priv extern service Metal {
+    fn push_pool() -> Object = "objc_autoreleasePoolPush"
+    fn pop_pool(pool: Object) = "objc_autoreleasePoolPop"
+    fn release(obj: Object) = "objc_release"
+    fn default_device() -> Option<Object> = "MTLCreateSystemDefaultDevice"
+    fn class_named(name: std.ffi.CStr) -> Option<Object> = "objc_getClass"
+    @objc("new") fn create(cls: Object) -> Option<Object>
+    @objc("stringWithUTF8String:") fn string(cls: Object, text: std.ffi.CStr) -> Option<Object>
+    @objc("name") fn name(obj: Object) -> Option<Object>
+    @objc("UTF8String") fn utf8(obj: Object) -> Option<std.ffi.CStr>
+    @objc("newCommandQueue") fn queue(device: Object) -> Option<Object>
+    @objc("newLibraryWithSource:options:error:")
+    fn library(device: Object, source: Object, options: Option<Object>, @ptr mut error: [u64]) -> Option<Object>
+    @objc("localizedDescription") fn describe(error: Object) -> Option<Object>
+    @objc("newFunctionWithName:") fn function(lib: Object, name: Object) -> Option<Object>
+    @objc("setVertexFunction:") fn set_vs(desc: Object, function: Object)
+    @objc("setFragmentFunction:") fn set_ps(desc: Object, function: Object)
+    @objc("colorAttachments") fn attachments(desc: Object) -> Option<Object>
+    @objc("objectAtIndexedSubscript:") fn at(array: Object, index: u64) -> Option<Object>
+    @objc("setPixelFormat:") fn format(desc: Object, format: u64)
+    @objc("newRenderPipelineStateWithDescriptor:error:")
+    fn pipeline(device: Object, desc: Object, @ptr mut error: [u64]) -> Option<Object>
+    @objc("setWidth:") fn width(desc: Object, width: u64)
+    @objc("setHeight:") fn height(desc: Object, height: u64)
+    @objc("setStorageMode:") fn storage(desc: Object, mode: u64)
+    @objc("setUsage:") fn usage(desc: Object, flags: u64)
+    @objc("newTextureWithDescriptor:") fn texture(device: Object, desc: Object) -> Option<Object>
+    @objc("setTexture:") fn set_texture(attachment: Object, texture: Object)
+    @objc("setLoadAction:") fn load(attachment: Object, action: u64)
+    @objc("setStoreAction:") fn store(attachment: Object, action: u64)
+    @objc("setClearColor:") fn clear(attachment: Object, move color: Clear)
+    @objc("commandBuffer") fn command_buffer(queue: Object) -> Option<Object>
+    @objc("renderCommandEncoderWithDescriptor:") fn render(command: Object, pass: Object) -> Option<Object>
+    @objc("setRenderPipelineState:") fn set_pipeline(encoder: Object, state: Object)
+    @objc("setVertexBytes:length:atIndex:")
+    fn set_vs_bytes(encoder: Object, @ptr data: [u32], length: u64, index: u64)
+    @objc("setFragmentBytes:length:atIndex:")
+    fn set_ps_bytes(encoder: Object, @ptr data: [u32], length: u64, index: u64)
+    @objc("drawPrimitives:vertexStart:vertexCount:")
+    fn draw(encoder: Object, primitive: u64, start: u64, count: u64)
+    @objc("endEncoding") fn end_encoding(encoder: Object)
+    @objc("commit") fn commit(command: Object)
+    @objc("waitUntilCompleted") fn wait(command: Object)
+    @objc("status") fn status(command: Object) -> u64
+    @objc("GPUStartTime") fn gpu_start(command: Object) -> f64
+    @objc("GPUEndTime") fn gpu_end(command: Object) -> f64
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    fn reset(texture: Object, move area: Region, level: u64, @ptr data: [u8], stride: u64)
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    fn read(texture: Object, @ptr mut data: [u8], stride: u64, move area: Region, level: u64)
+}
+
+priv const RGBA8_UNORM: u64 = 70
+priv const RENDER_TARGET: u64 = 4
+priv const SHARED: u64 = 0
+priv const CLEAR: u64 = 2
+priv const STORE: u64 = 1
+priv const TRIANGLES: u64 = 3
+priv const COMPLETED: u64 = 4
+
+@derive(Show)
+priv struct RenderError { step: str }
+
+priv fn require(obj: Option<Object>, step: str) -> Object fails { RenderError } {
+    let .Some(value) = obj else { fail RenderError { step: step.clone() } }
+    value
+}
+
+priv fn create_named(name: std.ffi.CStr) -> Object needs { Metal } fails { RenderError } {
+    let cls = require(Metal.class_named(name), "descriptor class")?
+    require(Metal.create(cls), "descriptor")?
+}
+
+priv fn string(text: std.ffi.CStr) -> Object needs { Metal } fails { RenderError } {
+    let cls = require(Metal.class_named(c"NSString"), "NSString")?
+    require(Metal.string(cls, text), "NSString stringWithUTF8String")?
+}
+
+priv fn text(obj: Object) -> str needs { Metal } {
+    let .Some(chars) = Metal.utf8(obj) else { return "unknown" }
+    chars.to_str() ?? "unknown"
+}
+
+priv fn detail(result: Option<Object>, error: u64, step: str) -> Object needs { Metal } fails { RenderError } {
+    if result is .Some(obj) { return obj }
+    if error != 0 {
+        if Metal.describe(Object { raw: error }) is .Some(desc) {
+            fail RenderError { step: "$step: ${text(desc)}" }
+        }
+    }
+    fail RenderError { step: step.clone() }
+}
+
+priv fn color0(desc: Object) -> Object needs { Metal } fails { RenderError } {
+    let slots = require(Metal.attachments(desc), "color attachments")?
+    require(Metal.at(slots, 0), "color attachment 0")?
+}
+
+priv fn shader_source() -> Object needs { Metal } fails { RenderError } {
+    let source = r#"#include <metal_stdlib>
+using namespace metal;
+
+vertex float4 vs(uint id [[vertex_id]], constant uint4 &r [[buffer(0)]]) {
+    constexpr float2 corner[6] = {{0,0}, {1,0}, {0,1}, {1,0}, {1,1}, {0,1}};
+    float2 xy = mix(float2(r.xy), float2(r.zw), corner[id]);
+    return float4(xy * float2(2.0/64.0, -2.0/32.0) + float2(-1,1), 0, 1);
+}
+
+fragment float4 ps(constant uint4 &rgba [[buffer(0)]]) {
+    return float4(rgba) / 255.0;
+}"#
+    provide { std.mem.Arena } {
+        let chars = std.ffi.CStr.from_str(source) catch {
+            std.Malformed { .. } => fail RenderError { step: "invalid shader source" }
+        }
+        string(chars)?
+    }
+}
+
+priv fn make_pipeline(device: Object) -> Object needs { Metal } fails { RenderError } {
+    let error = [0u64]
+    let source = shader_source()?
+    let result = Metal.library(device, source, .None, mut error)
+    let lib = detail(result, error[0], "Metal shader compilation")?
+    defer Metal.release(lib)
+    let vs = require(Metal.function(lib, string(c"vs")?), "vertex function")?
+    defer Metal.release(vs)
+    let ps = require(Metal.function(lib, string(c"ps")?), "fragment function")?
+    defer Metal.release(ps)
+    let desc = create_named(c"MTLRenderPipelineDescriptor")?
+    defer Metal.release(desc)
+    Metal.set_vs(desc, vs)
+    Metal.set_ps(desc, ps)
+    Metal.format(color0(desc)?, RGBA8_UNORM)
+    error[0] = 0
+    let state = Metal.pipeline(device, desc, mut error)
+    detail(state, error[0], "render pipeline")?
+}
+
+priv fn make_target(device: Object) -> Object needs { Metal } fails { RenderError } {
+    let desc = create_named(c"MTLTextureDescriptor")?
+    defer Metal.release(desc)
+    Metal.width(desc, WIDTH)
+    Metal.height(desc, HEIGHT)
+    Metal.storage(desc, SHARED)
+    Metal.usage(desc, RENDER_TARGET)
+    Metal.format(desc, RGBA8_UNORM)
+    require(Metal.texture(device, desc), "new render target")?
+}

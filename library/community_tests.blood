@@ -1,0 +1,67 @@
+namespace library
+
+test "community reports stay scoped to exact store IDs" {
+    assert community_hint("550") == "MacNative · Works · WineD3D"
+    assert community_hint("288470") == "MacNative · Works · DXVK + WineCX 24.0.7"
+    for unknown in ["", "0", "0550", "550 ", "steam/550", "Left 4 Dead 2", "1458058109", "999999999"] {
+        assert community_hint(unknown).is_empty()
+    }
+    assert community_store_hint("gog", "550").is_empty()
+    assert community_store_hint("gog", "1458058109") == "MacNative · Works · DXVK"
+    assert community_store_hint("gog", "2038522517") == "MacNative · Related edition only"
+    assert community_store_hint("gog", "1207658924") == "MacNative · Gameplay unverified"
+}
+
+test "community labels never forward unrecognized settings or statuses" {
+    let row = CommunityRow { store: "steam", id: "1", status: "works", graphics: "dxmt", engine: "--untrusted" }
+    assert community_label(row) == "MacNative · Works"
+    row.engine = ""
+    row.graphics = "custom"
+    assert community_label(row) == "MacNative · Works"
+    row.status = "broken"
+    assert community_label(row) == "MacNative · Reported broken"
+    row.status = "other"
+    assert community_label(row).is_empty()
+}
+
+@derive(std.Json)
+priv struct UpstreamGraphics {
+    graphics: str
+    engine: str = ""
+}
+
+@derive(std.Json)
+priv struct UpstreamReport {
+    store: str
+    id: str
+    status: str
+    config: UpstreamGraphics
+}
+
+@derive(std.Json)
+priv struct UpstreamDatabase {
+    schema: u64
+    games: Vec<UpstreamReport>
+}
+
+test "community projection matches the pinned MacNative source" {
+    provide { std.sys.Host } {
+        let source = "vendor/macnative/games.json"
+        if !std.sys.Fs.exists(source)? { source = "../vendor/macnative/games.json" }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(source, 1048576)?
+        let hash = std.crypto.Sha256.new()
+        hash.update(bytes.view_of())
+        assert std.enc.hex_32(hash.finish()) == "516b152976fd1c9889ac75d1c5d03a298a70ef93568b7fa161eb659223860b54"
+        let data = std.json.decode<UpstreamDatabase>(bytes.to_str()?)?
+        let rows = community_rows()
+        assert data.schema == 1 && rows.len() == data.games.len()
+        let ids: Set<str> = Set.new()
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let item = data.games[i]
+            assert ids.insert("${row.store}/${row.id}")
+            assert row.store == item.store && row.id == item.id && row.status == item.status
+            assert row.engine == item.config.engine && row.graphics == item.config.graphics
+        }
+    }
+}

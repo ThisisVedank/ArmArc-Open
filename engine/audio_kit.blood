@@ -1,0 +1,160 @@
+namespace engine
+
+// Objects in a device are retained by us. Buffers scheduled on the node
+// have their own PCM storage. The engine never sees a guest address.
+@repr(transparent)
+@derive(Copy)
+priv struct AudioObject { priv raw: u64 }
+
+@derive(Copy)
+priv struct AudioDevice {
+    graph: AudioObject
+    player: AudioObject
+    format: AudioObject
+    buffers: AudioObject
+}
+
+priv extern service AudioKit {
+    fn pool() -> AudioObject = "objc_autoreleasePoolPush"
+    fn drain(token: AudioObject) = "objc_autoreleasePoolPop"
+    fn retain(obj: AudioObject) -> AudioObject = "objc_retain"
+    fn release(obj: AudioObject) = "objc_release"
+    fn class_named(name: std.ffi.CStr) -> Option<AudioObject> = "objc_getClass"
+    @objc("new") fn create(cls: AudioObject) -> Option<AudioObject>
+    @objc("alloc") fn allocate(cls: AudioObject) -> Option<AudioObject>
+    @objc("initStandardFormatWithSampleRate:channels:")
+    fn format(obj: AudioObject, rate: f64, channels: u32) -> Option<AudioObject>
+    @objc("initWithPCMFormat:frameCapacity:")
+    fn buffer(obj: AudioObject, format: AudioObject, frames: u32) -> Option<AudioObject>
+    @objc("setFrameLength:") fn set_length(obj: AudioObject, frames: u32)
+    @objc("frameLength") fn length(obj: AudioObject) -> u32
+    @objc("floatChannelData")
+    fn planes(obj: AudioObject) -> Option<std.ffi.Ptr<std.ffi.MutPtr<f32>>>
+
+    fn addresses(@ptr mut dst: [u64], src: std.ffi.Ptr<std.ffi.MutPtr<f32>>, bytes: u64) -> u64 = "memmove"
+    fn copy(dst: u64, @ptr src: [f32], bytes: u64) -> u64 = "memcpy"
+    @objc("enableManualRenderingMode:format:maximumFrameCount:error:")
+    fn manual(graph: AudioObject, mode: i64, format: AudioObject, frames: u32, @ptr mut err: [u64]) -> bool
+    @objc("isInManualRenderingMode") fn is_manual(graph: AudioObject) -> bool
+    @objc("manualRenderingMode") fn mode(graph: AudioObject) -> i64
+    @objc("renderOffline:toBuffer:error:")
+    fn render(graph: AudioObject, frames: u32, buffer: AudioObject, @ptr mut err: [u64]) -> i64
+
+    @objc("outputNode") fn output(graph: AudioObject) -> Option<AudioObject>
+    @objc("outputFormatForBus:") fn output_format(node: AudioObject, bus: u64) -> Option<AudioObject>
+    @objc("sampleRate") fn rate(format: AudioObject) -> f64
+    @objc("channelCount") fn channels(format: AudioObject) -> u32
+    @objc("attachNode:") fn attach(graph: AudioObject, node: AudioObject)
+    @objc("mainMixerNode") fn mixer(graph: AudioObject) -> Option<AudioObject>
+    @objc("connect:to:format:") fn connect(graph: AudioObject, node: AudioObject, mixer: AudioObject, format: AudioObject)
+    @objc("startAndReturnError:") fn start(graph: AudioObject, @ptr mut err: [u64]) -> bool
+    @objc("isRunning") fn running(graph: AudioObject) -> bool
+    @objc("scheduleBuffer:completionHandler:") fn enqueue(node: AudioObject, buffer: AudioObject, handler: Option<AudioObject>)
+    @objc("stop") fn stop(obj: AudioObject)
+    @objc("play") fn play(node: AudioObject)
+    @objc("pause") fn pause(node: AudioObject)
+    @objc("lastRenderTime") fn time(node: AudioObject) -> Option<AudioObject>
+    @objc("playerTimeForNodeTime:") fn position(node: AudioObject, time: AudioObject) -> Option<AudioObject>
+    @objc("isSampleTimeValid") fn valid(time: AudioObject) -> bool
+    @objc("sampleTime") fn frames(time: AudioObject) -> i64
+}
+
+priv fn av_open(spec: WaveFormat, offline: bool) -> Option<AudioDevice> needs { AudioKit } {
+    let pool = AudioKit.pool()
+    defer AudioKit.drain(pool)
+    let .Some(engine_class) = AudioKit.class_named(c"AVAudioEngine") else { return .None }
+    let .Some(node_class) = AudioKit.class_named(c"AVAudioPlayerNode") else { return .None }
+    let .Some(format_class) = AudioKit.class_named(c"AVAudioFormat") else { return .None }
+    let .Some(buffers) = AudioKit.class_named(c"AVAudioPCMBuffer") else { return .None }
+    let .Some(graph) = AudioKit.create(engine_class) else { return .None }
+    defer AudioKit.release(graph)
+    let .Some(player) = AudioKit.create(node_class) else { return .None }
+    defer AudioKit.release(player)
+    let .Some(obj) = AudioKit.allocate(format_class) else { return .None }
+    let .Some(format) = AudioKit.format(obj, spec.rate.to_f64(), spec.channels.to_u32()) else { return .None }
+    defer AudioKit.release(format)
+    let error: Vec<u64> = [0]
+    if offline {
+        // Configure manual rendering before even requesting an I/O node.
+        // No failure here can fall back to a physical audio device.
+        if !AudioKit.manual(graph, 0, format, 4096, mut error) ||
+            !AudioKit.is_manual(graph) || AudioKit.mode(graph) != 0 { return .None }
+    } else {
+        let .Some(output) = AudioKit.output(graph) else { return .None }
+        let .Some(hw) = AudioKit.output_format(output, 0) else { return .None }
+        if AudioKit.rate(hw) <= 0.0 || AudioKit.channels(hw) == 0 { return .None }
+    }
+    AudioKit.attach(graph, player)
+    let .Some(mixer) = AudioKit.mixer(graph) else { return .None }
+    AudioKit.connect(graph, player, mixer, format)
+    if !AudioKit.start(graph, mut error) { return .None }
+    .Some(AudioDevice {
+        graph: AudioKit.retain(graph), player: AudioKit.retain(player),
+        format: AudioKit.retain(format), buffers
+    })
+}
+
+priv fn av_close(device: AudioDevice) needs { AudioKit } {
+    let pool = AudioKit.pool()
+    defer AudioKit.drain(pool)
+    AudioKit.stop(device.player)
+    AudioKit.stop(device.graph)
+    AudioKit.release(device.player)
+    AudioKit.release(device.format)
+    AudioKit.release(device.graph)
+}
+
+priv fn av_playback(device: AudioDevice, paused: bool) needs { AudioKit } {
+    let pool = AudioKit.pool()
+    defer AudioKit.drain(pool)
+    if paused { AudioKit.pause(device.player) } else { AudioKit.play(device.player) }
+}
+
+priv fn av_stop(device: AudioDevice) needs { AudioKit } {
+    let pool = AudioKit.pool()
+    defer AudioKit.drain(pool)
+    AudioKit.stop(device.player)
+}
+
+priv fn av_time(device: AudioDevice) -> u64 needs { AudioKit } {
+    let pool = AudioKit.pool()
+    defer AudioKit.drain(pool)
+    let .Some(time) = AudioKit.time(device.player) else { return 0 }
+    // Before the first render, lastRenderTime may be non-nil yet
+    // invalid. Passing that timestamp to playerTimeForNodeTime throws.
+    if !AudioKit.valid(time) { return 0 }
+    let .Some(pos) = AudioKit.position(device.player, time) else { return 0 }
+    if !AudioKit.valid(pos) { return 0 }
+    let n = AudioKit.frames(pos)
+    if n <= 0 { return 0 }
+    n.to_u64()
+}
+
+priv fn av_submit(device: AudioDevice, spec: WaveFormat, pcm: [u8]) -> bool needs { AudioKit } {
+    let pool = AudioKit.pool()
+    defer AudioKit.drain(pool)
+    let frames = pcm.len() / spec.align
+    if spec.channels == 0 || spec.channels > 2 || frames == 0 || frames > spec.rate || !AudioKit.running(device.graph) { return false }
+    let .Some(obj) = AudioKit.allocate(device.buffers) else { return false }
+    let .Some(buffer) = AudioKit.buffer(obj, device.format, frames.to_u32()) else { return false }
+    defer AudioKit.release(buffer)
+    AudioKit.set_length(buffer, frames.to_u32())
+    let .Some(planes) = AudioKit.planes(buffer) else { return false }
+    if AudioKit.channels(device.format).to_u64() != spec.channels { return false }
+    // Standard AVAudioFormat is Float32 planar. Each of the reported
+    // channels owns frameCapacity floats for this buffer's lifetime.
+    let ptrs: Vec<u64> = [0, 0]
+    let _ = AudioKit.addresses(mut ptrs, planes, spec.channels * 8)
+    let samples: Vec<f32> = Vec.filled(frames, 0.0)
+    for c in 0..spec.channels {
+        let plane = ptrs[c]
+        if plane == 0 { return false }
+        for i in 0..frames {
+            let at = i * spec.align + c * (spec.bits / 8)
+            samples[i] = audio_sample(pcm, at, spec.bits)
+        }
+        let _ = AudioKit.copy(plane, samples, frames * 4)
+    }
+    AudioKit.enqueue(device.player, buffer, .None)
+    true
+}

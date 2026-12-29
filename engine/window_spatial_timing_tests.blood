@@ -1,0 +1,73 @@
+namespace engine
+
+// Each mode finishes on the same source image regardless of batch length.
+// Time submission through completion, then compare to that mode's warmup.
+priv fn wfx_batch(mut win: ArcWindow, mut pixels: [u8], mut result: [u8], frames: u64, spatial: bool) -> u64 needs { WindowKit } fails { WFailure } {
+    if window_set_spatial(mut win, spatial) is .Err(reason) { fail WFailure { step: reason.clone() } }
+    let start = std.perf.now_ns()
+    for n in 0..frames {
+        let phase = frames - n - 1
+        pixels[0] = (phase % 256).to_u8()
+        pixels[pixels.len() - 2] = ((phase * 13) % 256).to_u8()
+        wupload(win, pixels, true)?
+    }
+    if !window_drain(win) { fail WFailure { step: "MetalFX benchmark command fault" } }
+    let elapsed = std.perf.now_ns() - start
+    wfx_capture(win, mut result)?
+    elapsed
+}
+
+priv fn wfx_bench(width: u64, height: u64, frames: u64, report: bool) needs { WindowKit, std.sys.Stdio } fails { std.sys.IoError, WFailure } {
+    let win = wopen("hidden", width, height, false, false, false)?
+    defer window_close(move win)
+    if !wfx_supported(win) {
+        if report { std.sys.Stdio.write_out("MetalFX spatial scaling unavailable on this device\n")? }
+        return
+    }
+    let pixels: Vec<u8> = Vec.filled(width * height * 4, 0)
+    for i in 0..width * height {
+        pixels[4 * i] = (i % 241).to_u8()
+        pixels[4 * i + 1] = ((i / width) % 183).to_u8()
+        pixels[4 * i + 2] = ((i / 17) % 113).to_u8()
+    }
+    let filtered: Vec<u8> = Vec.filled(pixels.len() * 4, 0)
+    let nearest: Vec<u8> = Vec.filled(filtered.len(), 0)
+    let result: Vec<u8> = Vec.filled(filtered.len(), 0)
+    let _ = wfx_batch(mut win, mut pixels, mut filtered, 8, true)?
+    let _ = wfx_batch(mut win, mut pixels, mut nearest, 8, false)?
+    if nearest == filtered { fail WFailure { step: "MetalFX and nearest references are identical" } }
+    let raw: Vec<u64> = []
+    let scaled: Vec<u64> = []
+    let pairs: u64 = if report { 11 } else { 2 }
+    for n in 0..pairs {
+        for order in 0..2 {
+            let spatial = order == n % 2
+            let elapsed = wfx_batch(mut win, mut pixels, mut result, frames, spatial)?
+            if spatial {
+                if result != filtered { fail WFailure { step: "MetalFX benchmark image mismatch" } }
+                scaled.push(elapsed)
+            } else {
+                if result != nearest { fail WFailure { step: "nearest benchmark image mismatch" } }
+                raw.push(elapsed)
+            }
+        }
+        if report { std.sys.Stdio.write_out("$width,$height,$frames,$n,${raw[n]},${scaled[n]}\n")? }
+    }
+    if report {
+        raw.sort()
+        scaled.sort()
+        std.sys.Stdio.write_out("input=${width}x$height output=${width * 2}x${height * 2} nearest_median_ns=${raw[5] / frames} metalfx_median_ns=${scaled[5] / frames}\n")?
+    }
+}
+
+test "window spatial timing checks both modes at the same output size" {
+    provide { WindowKit, std.sys.Host } {
+        if (std.sys.Env.var("ARMARC_WINDOW_SPATIAL_BENCH") ?? "") == "1" {
+            std.sys.Stdio.write_out("width,height,frames,pair,nearest_total_ns,metalfx_total_ns\n")?
+            wfx_bench(400, 225, 120, true)?
+            wfx_bench(1200, 675, 60, true)?
+        } else {
+            wfx_bench(64, 47, 7, false)?
+        }
+    }
+}

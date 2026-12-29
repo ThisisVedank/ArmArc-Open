@@ -1,0 +1,57 @@
+namespace replay
+
+priv fn fixture() -> str {
+    """
+Engine Version: FTE git-30-c781d13
+Setting windowed mode 640*480 Direct3D11
+D3D11 Feature level: 11_0
+Direct3D11 renderer initialized
+LibreQuake Version V0.09-beta
+Playing demo from demo1.dem.
+VERSION 1.09 SERVER (22264 CRC)
+Baseless Base Banter
+2026-12-28 16:01:25 4528 frames  38.1 seconds 118.9 fps
+"""
+}
+
+priv fn metal() -> str {
+    "fteqw64.exe d3d11.dll winemetal.dll\ninfo:  Using feature level D3D_FEATURE_LEVEL_11_0"
+}
+
+test "a complete rounded timedemo passes the requested graphics route only" {
+    let log = fixture()
+    assert result("dxmt", log, metal()) == "accepted level=11_0 frames=4528 seconds=38.1 internal_fps=118.9"
+    assert result("control", log, metal()).starts_with("reject=")
+    let old = log.replace("11_0", "9_3")
+    let base = "fteqw64.exe d3d11.dll wined3d.dll"
+    let control = "$base Using the Vulkan renderer for d3d10/11 applications."
+    assert result("control", old, control).starts_with("accepted ")
+    assert result("stock", old, base).starts_with("accepted ")
+    assert result("stock", old, control).starts_with("reject=")
+    assert result("control", old, base).starts_with("reject=")
+    assert result("native", log, metal()).starts_with("reject=")
+    let guest = "cache=hit\nframes=4528 width=640 height=480\nguest_status=0\n"
+    assert result("native", log, guest).starts_with("accepted ")
+    assert result("native", log, guest.replace("frames=4528", "frames=0")).starts_with("reject=")
+}
+
+test "a loaded library or completed guest cannot hide a graphics failure" {
+    let log = fixture()
+    let trace = metal()
+    for fault in ["GL_INVALID_FRAMEBUFFER_OPERATION", "Unloaded module winemetal.dll", "DXGI_ERROR_DEVICE_REMOVED"] {
+        assert result("dxmt", log, "$trace\n$fault").starts_with("reject=")
+    }
+    assert result("dxmt", log, "fteqw64.exe d3d11.dll winemetal.dll").starts_with("reject=")
+    assert result("dxmt", "$log\nVulkan renderer initialized", trace).starts_with("reject=")
+    assert result("dxmt", "$log\nD3D11 Feature level: 9_3", trace).starts_with("reject=")
+    assert result("dxmt", "$log\nPlaying demo from demo2.dem.", trace).starts_with("reject=")
+}
+
+test "reject wrong scene, truncation, inconsistent timings and repeated runs" {
+    let log = fixture()
+    for s in ["demo1.dem", "Baseless Base Banter", "4528", "11_0", "640*480", "38.1", "118.9"] {
+        assert result("dxmt", log.replace(s,"1"), metal()).starts_with("reject=")
+    }
+    assert result("dxmt", log.replace("38.1","18.1"), metal()).starts_with("reject=")
+    assert result("dxmt", "$log\n$log", metal()).starts_with("reject=")
+}

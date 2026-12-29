@@ -1,0 +1,205 @@
+namespace runtime
+
+// Host x19 points to 16 zero-extended guest-register slots. x20 is the
+// remaining budget, x21 the output count. No guest value is a native pointer.
+priv fn constant64(mut s: str, reg: u64, v: u64) {
+    s.push("    movz x$reg, #${v % 65536}\n")
+    let high = v / 65536
+    for n in [16u64, 32, 48] {
+        if high % 65536 != 0 { s.push("    movk x$reg, #${high % 65536}, lsl #$n\n") }
+        high /= 65536
+    }
+}
+
+// x0 = guest VA, x1 = nonzero size, x2 = write requested. Compare the
+// relative offset to length-size so that an overflowing end cannot pass.
+priv fn region_check(mut s: str, idx: u64, base: u64, length: u64, writable: bool) {
+    constant64(mut s, 3, base)
+    s.push("    subs x3, x0, x3\n    b.lo 1f\n")
+    constant64(mut s, 4, length)
+    s.push("    subs x4, x4, x1\n    b.lo 1f\n    cmp x3, x4\n    b.hi 1f\n")
+    if !writable { s.push("    cbnz x2, Lfault\n") }
+    s.push("    adrp x0, Ldata$idx@PAGE\n    add x0, x0, Ldata$idx@PAGEOFF\n    add x0, x0, x3\n    ret\n1:\n")
+}
+
+priv fn data_bytes(mut s: str, bytes: [u8]) {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if bytes[pos] == 0 {
+            let first = pos
+            while pos < bytes.len() && bytes[pos] == 0 { pos += 1 }
+            s.push("    .space ${pos - first}\n")
+        } else {
+            let end = std.num.min(pos + 24, bytes.len())
+            s.push("    .byte ${bytes[pos]}")
+            pos += 1
+            while pos < end {
+                s.push(",${bytes[pos]}")
+                pos += 1
+            }
+            s.push("\n")
+        }
+    }
+}
+
+priv fn memory_op(mut s: str, step: WideStep) {
+    let op = step.op
+    let write = op.kind == "store"
+    let base = if write { op.dst } else { op.src }
+    if base == 17 {
+        constant64(mut s, 0, (step.pc + op.size).wrapping_add(op.imm))
+    } else {
+        s.push("    ldr x0, [x19, #${base * 8}]\n")
+        constant64(mut s, 1, op.imm)
+        s.push("    add x0, x0, x1\n")
+    }
+    if op.kind == "lea" {
+        if op.width == 4 { s.push("    mov w0, w0\n") }
+        s.push("    str x0, [x19, #${op.dst * 8}]\n")
+        return
+    }
+    let tmp = if op.width == 8 { "x1" } else { "w1" }
+    let mode: u64 = if write { 1 } else { 0 }
+    s.push("    mov x1, #${op.width}\n    mov x2, #$mode\n    bl Lresolve\n")
+    if write {
+        s.push("    ldr x1, [x19, #${op.src * 8}]\n    str $tmp, [x0]\n")
+    } else {
+        s.push("    ldr $tmp, [x0]\n    str x1, [x19, #${op.dst * 8}]\n")
+    }
+}
+
+priv fn win_call(mut s: str, kind: str) {
+    // Before CALL, the caller reserves 32 home bytes plus the fifth argument.
+    let need: u64 = if kind == "WriteFile" { 40 } else { 32 }
+    s.push("    ldr x0, [x19, #32]\n    tst x0, #15\n    b.ne Lfault\n")
+    constant64(mut s, 1, STACK_BASE)
+    s.push("    subs x1, x0, x1\n    b.lo Lfault\n")
+    constant64(mut s, 2, STACK_SIZE - 40 - need)
+    s.push("    cmp x1, x2\n    b.hi Lfault\n")
+    if kind == "ExitProcess" {
+        s.push("    ldr w0, [x19, #8]\n    b Lfinish\n")
+    } else if kind == "GetStdHandle" {
+        s.push("    ldr w0, [x19, #8]\n    cmn w0, #11\n    b.ne Lfault\n    mov x0, #1\n    str x0, [x19]\n")
+    } else {
+        // Validate every guest argument before any externally visible write.
+        s.push(r#"    add x0, x0, #32
+    mov x1, #8
+    mov x2, #0
+    bl Lresolve
+    ldr x0, [x0]
+    cbnz x0, Lfault
+    ldr x0, [x19, #8]
+    cmp x0, #1
+    b.ne Lfault
+    ldr w23, [x19, #64]
+    cbz x23, Lfault
+    add x21, x21, x23
+    cmp x21, #16, lsl #12
+    b.hi Lfault
+    ldr x0, [x19, #16]
+    mov x1, x23
+    mov x2, #0
+    bl Lresolve
+    mov x22, x0
+    ldr x0, [x19, #72]
+    mov x1, #4
+    mov x2, #1
+    bl Lresolve
+    mov x24, x0
+2:
+    mov x0, #1
+    mov x1, x22
+    mov x2, x23
+    bl _write
+    cmp x0, #0
+    b.le Lfault
+    add x22, x22, x0
+    subs x23, x23, x0
+    b.ne 2b
+    ldr w0, [x19, #64]
+    str w0, [x24]
+    mov x0, #1
+    str x0, [x19]
+"#)
+    }
+}
+
+priv fn wide_math(mut s: str, op: WideOp) {
+    let r = if op.width == 4 { "w" } else { "x" }
+    let d = op.dst * 8
+    s.push("    ldr x0, [x19, #$d]\n")
+    if op.src == 16 { constant64(mut s, 1, op.imm) }
+    else { s.push("    ldr x1, [x19, #${op.src * 8}]\n") }
+    match op.kind {
+        "mov" => s.push("    mov ${r}0, ${r}1\n"),
+        "add" => s.push("    add ${r}0, ${r}0, ${r}1\n"),
+        "sub" => s.push("    sub ${r}0, ${r}0, ${r}1\n"),
+        "xor" => s.push("    eor ${r}0, ${r}0, ${r}1\n"),
+        "cmp" => { s.push("    cmp ${r}0, ${r}1\n")
+            return },
+        "test" => { s.push("    tst ${r}0, ${r}1\n")
+            return },
+        _ => s.push("    .error \"unsupported operation\"\n")
+    }
+    s.push("    str x0, [x19, #$d]\n")
+}
+
+pub fn emit_wide(steps: [WideStep], layout: Layout, budget: u64) -> str {
+    let s = r#".text
+.p2align 2
+.globl _main
+_main:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    sub sp, sp, #128
+    mov x19, sp
+    mov x21, xzr
+"#
+    for i in 0..8 { s.push("    stp xzr, xzr, [x19, #${i * 16}]\n") }
+    constant64(mut s, 20, budget)
+    constant64(mut s, 0, STACK_BASE + STACK_SIZE - 40)
+    s.push("    str x0, [x19, #32]\n")
+    for step in steps {
+        // Never charge a whole block containing a store or I/O. CBZ and
+        // non-flag-setting SUB preserve the result of an adjacent CMP/TEST.
+        s.push("Lstep${step.pc}:\n    cbz x20, Lfault\n    sub x20, x20, #1\n")
+        match step.op.kind {
+            "load" | "store" | "lea" => memory_op(mut s, step),
+            "GetStdHandle" | "WriteFile" | "ExitProcess" => win_call(mut s, step.op.kind),
+            "je" => s.push("    b.eq Lstep${step.target}\n"),
+            "jne" => s.push("    b.ne Lstep${step.target}\n"),
+            "jmp" => s.push("    b Lstep${step.target}\n"),
+            "nop" => s.push("    nop\n"),
+            "ret" => {
+                constant64(mut s, 0, STACK_BASE + STACK_SIZE - 40)
+                s.push("    ldr x1, [x19, #32]\n    cmp x0, x1\n    b.ne Lfault\n    ldr w0, [x19]\n    b Lfinish\n")
+            },
+            _ => wide_math(mut s, step.op)
+        }
+    }
+    s.push(r#"Lfault:
+    mov w0, #124
+Lfinish:
+    add sp, sp, #128
+    ldp x23, x24, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #64
+    ret
+Lresolve:
+"#)
+    region_check(mut s, 0, STACK_BASE, STACK_SIZE, true)
+    for i in 0..layout.regions.len() {
+        let segment = layout.regions[i]
+        region_check(mut s, i + 1, segment.start, segment.bytes.len(), segment.writable)
+    }
+    s.push("    b Lfault\n.data\n.p2align 4\nLdata0:\n    .space $STACK_SIZE\n")
+    for i in 0..layout.regions.len() {
+        s.push("Ldata${i + 1}:\n")
+        data_bytes(mut s, layout.regions[i].bytes)
+    }
+    s
+}

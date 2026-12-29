@@ -1,0 +1,17 @@
+namespace engine
+
+priv const D9_TRIANGLES: u64 = 65536
+priv const D9_VERTEX_BYTES: u64 = 20
+
+priv fn d9_vertex_ok(memory: [u8], at: u64) -> bool {
+    // Compare the magnitudes of little-endian IEEE-754 binary32 values.
+    // Bound |XYZ| to 2^48 and RHW to [2^-48, 2^48]. This keeps X, Y
+    // and Z finite when the Metal vertex shader divides them by RHW.
+    let xy = std.bytes.load_u64_le(memory, at)
+    let zw = std.bytes.load_u64_le(memory, at + 8)
+    let x = xy & 0x7fffffff
+    let y = (xy >> 32) & 0x7fffffff
+    let z = zw & 0x7fffffff
+    let w = zw >> 32
+    x <= 0x57800000 && y <= 0x57800000 && z <= 0x57800000 && w >= 0x27800000 && w <= 0x57800000
+}

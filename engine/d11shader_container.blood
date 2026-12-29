@@ -1,0 +1,154 @@
+namespace engine
+
+@derive(Copy)
+priv struct D11Part {
+    start: u64 = 0
+    end: u64 = 0
+}
+
+@derive(Copy)
+priv struct D11Parts {
+    input: D11Part = D11Part {}
+    output: D11Part = D11Part {}
+    code: D11Part = D11Part {}
+}
+
+priv fn d11_u32(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+// Validate every chunk range, including the metadata we do not interpret.
+// Offsets and sizes are u32 fields, widened to u64 before any arithmetic.
+priv fn d11_container(bytes: [u8]) -> D11Parts fails { D11Reject } {
+    if bytes.len() < 32 || bytes.len() > 1048576 || bytes.len() % 4 != 0 {
+        fail D11Reject { why: "Expected a word-aligned container of 32 to 1048576 bytes" }
+    }
+    if d11_u32(bytes, 0) != 0x43425844 || d11_u32(bytes, 20) != 1 || d11_u32(bytes, 24) != bytes.len() {
+        fail D11Reject { why: "Invalid container header or byte length" }
+    }
+    let count = d11_u32(bytes, 28)
+    let table_end = 32 + 4 * count
+    if count < 3 || count > 32 || table_end > bytes.len() {
+        fail D11Reject { why: "Invalid part count or offset table" }
+    }
+    let spans: Vec<D11Part> = []
+    let parts = D11Parts {}
+    for i in 0..count {
+        let at = d11_u32(bytes, 32 + i * 4)
+        if at % 4 != 0 || at < table_end || at + 8 > bytes.len() {
+            fail D11Reject { why: "Invalid offset for part $i" }
+        }
+        let size = d11_u32(bytes, at + 4)
+        let part = D11Part { start: at + 8, end: at + 8 + size }
+        if part.end > bytes.len() {
+            fail D11Reject { why: "Part $i exceeds the container" }
+        }
+        for old in spans {
+            if at < old.end && old.start < part.end {
+                fail D11Reject { why: "Overlapping parts at index $i" }
+            }
+        }
+        spans.push(D11Part { start: at, end: part.end })
+        let tag = std.text.from_utf8_lossy(bytes[at..at+4])
+        match tag {
+            "ISGN" => {
+                if parts.input.start != 0 { fail D11Reject { why: "Duplicate input signature" } }
+                parts.input = part
+            },
+            "OSGN" => {
+                if parts.output.start != 0 { fail D11Reject { why: "Duplicate output signature" } }
+                parts.output = part
+            },
+            "SHDR" | "SHEX" => {
+                if parts.code.start != 0 { fail D11Reject { why: "Multiple shader programs" } }
+                parts.code = part
+            },
+            "RDEF" | "STAT" | "SDBG" | "SPDB" | "PRIV" | "ILDN" => {},
+            _ => fail D11Reject { why: "Unsupported part at index $i" }
+        }
+    }
+    if parts.input.start == 0 || parts.output.start == 0 || parts.code.start == 0 {
+        fail D11Reject { why: "Expected ISGN, OSGN and one SHDR or SHEX program" }
+    }
+    parts
+}
+
+// Compare the bytes against an allowlist and return a fixed spelling.
+// Guest text never becomes an identifier or a snippet of Metal source.
+priv fn d11_name(bytes: [u8], at: u64) -> str fails { D11Reject } {
+    for name in ["POSITION", "COLOR", "TEXCOORD", "SV_POSITION", "SV_TARGET"] {
+        if at + name.len() >= bytes.len() || bytes[at + name.len()] != 0 { continue }
+        let matches = for i in 0..name.len() {
+            let c = bytes[at + i]
+            if c >= 97 && c <= 122 { c -= 32 }
+            if c != name.byte(i) { break false }
+        } else { true }
+        if matches { return name.clone() }
+    }
+    fail D11Reject { why: "Unsupported or unterminated semantic name" }
+}
+
+// ISGN and OSGN use 24-byte records after the 8-byte signature header.
+// Only TEXCOORD0 uses a float2. Other semantics are full float4 values.
+priv fn d11_signature(bytes: [u8], vertex: bool, input: bool) -> Vec<D11Semantic> fails { D11Reject } {
+    if bytes.len() < 8 || d11_u32(bytes, 4) != 8 {
+        fail D11Reject { why: "Invalid signature header" }
+    }
+    let count = d11_u32(bytes, 0)
+    let names = 8 + count * 24
+    if count > 3 || names > bytes.len() || (vertex && count < 2) || (!vertex && !input && count != 1) {
+        fail D11Reject { why: "Unsupported or truncated signature layout" }
+    }
+    let items: Vec<D11Semantic> = []
+    let position = count
+    let color = count
+    let uv = count
+    for i in 0..count {
+        let at = 8 + i * 24
+        let offset = d11_u32(bytes, at)
+        let index = d11_u32(bytes, at + 4)
+        let system = d11_u32(bytes, at + 8)
+        let format = d11_u32(bytes, at + 12)
+        let reg = d11_u32(bytes, at + 16)
+        let usage = d11_u32(bytes, at + 20)
+        if offset < names || offset >= bytes.len() || index != 0 || reg >= 32 || format != 3 {
+            fail D11Reject { why: "Expected a float signature at index zero in register 0 to 31" }
+        }
+        let name = d11_name(bytes, offset)?
+        let mask: u64 = if name == "TEXCOORD" { 3 } else { 15 }
+        // An input reports the components read. An output reports the
+        // components never written, so oN.xy has a high mask of 0xc.
+        let access = usage >> 8
+        if (usage & 255) != mask || (input && (access & mask) != access) || (!input && access != (15 ^ mask)) {
+            fail D11Reject { why: "Invalid signature component mask for $name" }
+        }
+        let allowed = if vertex && input {
+            (name == "POSITION" || name == "COLOR" || name == "TEXCOORD") && system == 0
+        } else if !vertex && !input {
+            name == "SV_TARGET" && reg == 0 && (system == 0 || system == 64)
+        } else {
+            ((name == "COLOR" || name == "TEXCOORD") && system == 0) || (name == "SV_POSITION" && system == 1)
+        }
+        if !allowed { fail D11Reject { why: "Semantic $name is incompatible with the shader stage" } }
+        for item in items {
+            if item.name == name || item.reg == reg {
+                fail D11Reject { why: "Repeated semantic or register" }
+            }
+        }
+        if name == "POSITION" || name == "SV_POSITION" { position = i }
+        if name == "COLOR" { color = i }
+        if name == "TEXCOORD" { uv = i }
+        items.push(D11Semantic { name: move name, index, reg, mask, system, read_mask: access })
+    }
+    if vertex && (position == count || color == count) {
+        fail D11Reject { why: "Vertex signatures require position and color" }
+    }
+    // The bridge consumes POSITION0, COLOR0, then optional TEXCOORD0.
+    // Preserve shader register indices when normalizing ISGN order.
+    if vertex && input && (position != 0 || color != 1) {
+        let ordered: Vec<D11Semantic> = [items[position].clone(), items[color].clone()]
+        if uv != count { ordered.push(items[uv].clone()) }
+        return move ordered
+    }
+    items
+}

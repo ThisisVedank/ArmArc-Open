@@ -1,0 +1,53 @@
+namespace world
+
+// The initial terrain is invariant in the short save/resume checks.
+// Longer simulations can change heights and check the entire map separately.
+priv fn parse(data: [u8]) -> Option<State> {
+    let .Some(s) = parse_world(data) else { return .None }
+    if digest(data[66133..131669]) != "c8c3294087aa3f8a2b54ef3e6cea2dbd35150ee165ff513a8e76524fb7a5e7d9" {
+        return .None
+    }
+    .Some(move s)
+}
+
+priv fn check(states: [State]) -> str {
+    if states.len() != 5 { return "reject=missing-save" }
+    let start = states[0]
+    if start.tick != 8780 || start.date != 0xade84 || start.fraction != 26 { return "reject=start" }
+    for i in 1..5 {
+        let s = states[i]
+        if s.tick != 9280 || s.date != 0xade8b || s.fraction != 8 { return "reject=progress" }
+        if (s.game == start.game) != (i <= 2) { return "reject=game-id" }
+        if s.tiles == start.tiles { return "reject=unchanged-map" }
+    }
+    if states[3].game == states[4].game { return "reject=duplicate-control" }
+    if states[1].tiles != states[2].tiles { return "reject=resume-repeat" }
+    if states[3].tiles != states[4].tiles { return "reject=control-repeat" }
+    let equal = states[1].tiles == states[3].tiles
+    "accepted resumed_ticks=500 resume_repeat=true control_repeat=true resumed_matches_continuous=$equal"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = std.os.args()
+    if files.len() == 3 && files[0] == "--graphics" {
+        let screen = std.sys.Fs.read_regular_bounded_nofollow(files[1], BMP_SIZE)?
+        let world = std.sys.Fs.read_regular_bounded_nofollow(files[2], BMP_SIZE)?
+        let report = pixels(screen.view_of(), world.view_of())
+        std.sys.Stdio.write_out("$report\n")?
+        return if report.starts_with("accepted ") { 0 } else { 1 }
+    }
+    if files.len() != 5 { return 2 }
+    let states: Vec<State> = []
+    for filename in files {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(filename, 2097152)?
+        let .Some(s) = parse(data.view_of()) else {
+            std.sys.Stdio.eprintln("Unrecognized OpenTTD save: $filename")
+            return 1
+        }
+        std.sys.Stdio.write_out("$filename tick=${s.tick} date=${s.date} fraction=${s.fraction} map=${s.tiles}\n")?
+        states.push(move s)
+    }
+    let result = check(states)
+    std.sys.Stdio.write_out("$result\n")?
+    if result.starts_with("accepted ") { 0 } else { 1 }
+}

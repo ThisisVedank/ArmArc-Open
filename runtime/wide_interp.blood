@@ -1,0 +1,144 @@
+namespace runtime
+
+priv const LOW_DWORD: u64 = 0xffffffff
+priv const ENTRY_RSP: u64 = STACK_BASE + STACK_SIZE - 40
+
+// Check the whole range before touching its first byte. A mapped section
+// may cross pages, but two adjacent sections cannot satisfy one access.
+priv fn mapped_slot(regions: [Region], va: u64, count: u64, write: bool) -> Option<u64> {
+    if count == 0 || count - 1 > std.u64.MAX - va { return .None }
+    for i in 0..regions.len() {
+        let r = regions[i]
+        if va >= r.start && count <= r.bytes.len() && va - r.start <= r.bytes.len() - count {
+            if write && !r.writable { return .None }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_word(regions: [Region], va: u64, width: u64) -> Option<u64> {
+    let .Some(i) = mapped_slot(regions, va, width, false) else { return .None }
+    let offset = va - regions[i].start
+    let result: u64 = 0
+    for n in 0..width {
+        result = result * 256 + regions[i].bytes[offset + width - n - 1].to_u64()
+    }
+    .Some(result)
+}
+
+priv fn put_word(mut regions: Vec<Region>, va: u64, width: u64, value: u64) -> bool {
+    let .Some(i) = mapped_slot(regions, va, width, true) else { return false }
+    let offset = va - regions[i].start
+    let remaining = value
+    for n in 0..width {
+        regions[i].bytes[offset + n] = (remaining % 256).to_u8()
+        remaining /= 256
+    }
+    true
+}
+
+priv fn valid_shadow(rsp: u64) -> bool {
+    rsp % 16 == 0 && rsp >= STACK_BASE && rsp <= ENTRY_RSP - 32
+}
+
+// RCX is the stdout handle. RDX, R8D, R9 describe the source, length
+// and bytes-written location. The fifth argument must be a null OVERLAPPED.
+priv fn write_console(regs: [u64], mut regions: Vec<Region>, mut output: Vec<u8>) -> bool {
+    let count = regs[8] & LOW_DWORD
+    if regs[4] > ENTRY_RSP - 40 || regs[1] != 1 || count == 0 || count > 65536 - output.len() { return false }
+    let .Some(async_ptr) = read_word(regions, regs[4] + 32, 8) else { return false }
+    if async_ptr != 0 { return false }
+    let .Some(i) = mapped_slot(regions, regs[2], count, false) else { return false }
+    if mapped_slot(regions, regs[9], 4, true).is_none() { return false }
+    let offset = regs[2] - regions[i].start
+    for j in 0..count { output.push(regions[i].bytes[offset + j]) }
+    put_word(mut regions, regs[9], 4, count)
+}
+
+priv fn run_wide(steps: [WideStep], layout: Layout, budget: u64, mut output: Vec<u8>) -> Option<u32> {
+    let regions = layout.regions.clone()
+    regions.push(Region { start: STACK_BASE, writable: true, bytes: Vec.filled(STACK_SIZE, 0) })
+    let regs: Vec<u64> = Vec.filled(16, 0)
+    regs[4] = ENTRY_RSP
+    let offsets: Map<u64, u64> = Map.new()
+    for i in 0..steps.len() { offsets.insert(steps[i].pc, i) }
+    let zero = false
+    let index: u64 = 0
+    let remaining = budget
+    while remaining > 0 && index < steps.len() {
+        remaining -= 1
+        let step = steps[index]
+        let op = step.op
+        let dst = op.dst
+        let src = op.src
+        if op.width != 4 && op.width != 8 { return .None }
+        let mask = if op.width == 4 { LOW_DWORD } else { std.u64.MAX }
+        let next = step.pc.wrapping_add(op.size)
+        match op.kind {
+            "ret" => {
+                if regs[4] != ENTRY_RSP { return .None }
+                return .Some((regs[0] & LOW_DWORD).to_u32())
+            },
+            "GetStdHandle" => {
+                if !valid_shadow(regs[4]) || (regs[1] & LOW_DWORD) != 0xfffffff5 { return .None }
+                regs[0] = 1
+            },
+            "WriteFile" => {
+                if !valid_shadow(regs[4]) || !write_console(regs, mut regions, mut output) { return .None }
+                regs[0] = 1
+            },
+            "ExitProcess" => {
+                if !valid_shadow(regs[4]) { return .None }
+                return .Some((regs[1] & LOW_DWORD).to_u32())
+            },
+            "jmp" | "je" | "jne" => {
+                if op.kind == "jmp" || (op.kind == "je") == zero {
+                    index = offsets.get(step.target) ?? steps.len()
+                    continue
+                }
+            },
+            "load" | "lea" => {
+                if dst >= 16 || (src >= 16 && src != 17) { return .None }
+                let base = if src == 17 { next } else { regs[src] }
+                let va = base.wrapping_add(op.imm)
+                if op.kind == "lea" {
+                    regs[dst] = va & mask
+                } else {
+                    let .Some(word) = read_word(regions, va, op.width) else { return .None }
+                    regs[dst] = word
+                }
+            },
+            "store" => {
+                if src >= 16 || (dst >= 16 && dst != 17) { return .None }
+                let base = if dst == 17 { next } else { regs[dst] }
+                if !put_word(mut regions, base.wrapping_add(op.imm), op.width, regs[src]) { return .None }
+            },
+            "nop" => {},
+            _ => {
+                if dst >= 16 || src > 16 { return .None }
+                let a = regs[dst] & mask
+                let b = (if src == 16 { op.imm } else { regs[src] }) & mask
+                match op.kind {
+                    "mov" => { regs[dst] = b },
+                    "add" => { regs[dst] = a.wrapping_add(b) & mask },
+                    "sub" => { regs[dst] = a.wrapping_sub(b) & mask },
+                    "xor" => { regs[dst] = a ^ b },
+                    "cmp" => { zero = a == b },
+                    "test" => { zero = (a & b) == 0 },
+                    _ => { return .None }
+                }
+            }
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Charge each operation before executing it so a later fault preserves
+/// stdout that the guest has already committed. No host calls run here.
+pub fn eval_wide(steps: [WideStep], layout: Layout, budget: u64) -> WideResult {
+    let output: Vec<u8> = []
+    let status = run_wide(steps, layout, budget, mut output)
+    WideResult { value: status ?? 124, output: move output, fault: status.is_none() }
+}

@@ -1,0 +1,126 @@
+namespace engine
+
+test "D3D9 rejects malformed batch metadata and nonfinite UV before touching the target" {
+    provide { GpuKit } {
+        let gpu = gpu9_prepare(6, 4)?
+        defer gpu9_close(move gpu)
+        let stream: Vec<u8> = []
+        tex9_quad(mut stream, 6, 4, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+        let pixels = tex9_pixels()
+        let b = [D9Batch { count: 6, textured: true, width: 2, height: 2 }]
+        let result: Vec<u8> = Vec.filled(6 * 4 * 4, 0xcd)
+        assert !gpu9_submit_batches(mut gpu, 0, stream, [], pixels)
+        assert !gpu9_draw_batches(mut gpu, 0, stream, b, pixels, mut result[0..95])
+        assert !gpu9_submit_batches(mut gpu, 0, stream, b, pixels[0..15])
+        assert !gpu9_submit_batches(mut gpu, 0, stream[0..167], b, pixels)
+        for field in 0..13 {
+            let bad = [D9Batch { count: 6, textured: true, width: 2, height: 2 }]
+            match field {
+                0 => { bad[0].first = std.u64.MAX },
+                1 => { bad[0].count = std.u64.MAX },
+                2 => { bad[0].count = 3 },
+                3 => { bad[0].texture = std.u64.MAX },
+                4 => { bad[0].width = std.u64.MAX },
+                5 => { bad[0].height = 0 },
+                6 => { bad[0].address_u = 2 },
+                7 => { bad[0].address_v = 4 },
+                8 => { bad[0].min_filter = 0 },
+                9 => { bad[0].mag_filter = 3 },
+                10 => { bad[0].color_op = 1 },
+                11 => { bad[0].alpha_op = 5 },
+                _ => { bad[0].blend = 5 }
+            }
+            assert !gpu9_draw_batches(mut gpu, 0, stream, bad, pixels, mut result)
+        }
+        for index in [20u64, 24, 160, 164] {
+            let before = std.bytes.load_u32_le(stream, index)
+            for bits in [0x47800001u32, 0xc7800001, 0x7f800000, 0xff800000, 0x7fc00000] {
+                stream.put_u32_le(index, bits)
+                assert !gpu9_draw_batches(mut gpu, 0, stream, b, pixels, mut result)
+            }
+            stream.put_u32_le(index, before)
+        }
+        assert !gpu.last_error.is_empty() && gpu.frames == 0
+        assert gpu.cache.images.is_empty() && gpu.cache.library.is_none()
+        for byte in result { assert byte == 0xcd }
+        assert gpu9_draw_batches(mut gpu, 0, stream, b, pixels, mut result)
+        assert gpu.last_error.is_empty() && gpu.frames == 1
+        assert std.bytes.load_u32_le(result, 0) == 0xff289ff1
+    }
+}
+
+test "D3D9 rejects aliasing snapshots, orphan bytes and oversized batch lists" {
+    let stream: Vec<u8> = []
+    tex9_quad(mut stream, 8, 8, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+    let data = tex9_pixels()
+    let b = [
+        D9Batch { count: 3, textured: true, width: 2, height: 2 },
+        D9Batch { first: 84, count: 3, textured: true, width: 2, height: 2 }
+    ]
+    assert (try gpu9_batch_indices(stream, b, data)).is_ok()
+    b[1].texture = 4
+    assert (try gpu9_batch_indices(stream, b, data)).is_err()
+    b[1].texture = 0
+    b[1].width = 1
+    b[1].height = 4
+    assert (try gpu9_batch_indices(stream, b, data)).is_err()
+    b[1].width = 2
+    b[1].height = 2
+    data.push(0)
+    assert (try gpu9_batch_indices(stream, b, data)).is_err()
+    assert (try gpu9_batch_indices(stream, b, data[..16])).is_ok()
+    b[1].textured = false
+    assert (try gpu9_batch_indices(stream[..144], b, data[..16])).is_err()
+    let huge: Vec<D9Batch> = []
+    let full: Vec<u8> = []
+    for n in 0..D9_MAX_BATCHES + 1 {
+        huge.push(D9Batch { first: n * 60, count: 3 })
+        for _ in 0..3 { gpu9_vertex(mut full, 0.0, 0.0, 1.0, 0) }
+    }
+    assert (try gpu9_batch_indices(full[..D9_MAX_BATCHES * 60], huge[..D9_MAX_BATCHES], [])).is_ok()
+    assert (try gpu9_batch_indices(full, huge, [])).is_err()
+}
+
+test "D3D9 grows only the retired upload slot for a maximum-size UV list" {
+    provide { GpuKit } {
+        let gpu = gpu9_prepare(1, 1)?
+        defer gpu9_close(move gpu)
+        let count = D9_TRIANGLES * 3
+        let data: Vec<u8> = Vec.filled(count * D9_UV_BYTES, 0)
+        for i in 0..count { data.put_u32_le(i * D9_UV_BYTES + 12, 0x3f800000) }
+        // Only the last triangle covers pixel zero, beyond the old buffer.
+        data.put_u32_le((count - 2) * D9_UV_BYTES, 0x40000000)
+        data.put_u32_le((count - 1) * D9_UV_BYTES + 4, 0x40000000)
+        let batches = [D9Batch { count, textured: true, width: 1, height: 1, color_op: 2 }]
+        let texture: [u8; 4] = [0x44, 0x55, 0xaa, 0x11]
+        let frame: [u8; 4] = [0, 0, 0, 0]
+        assert gpu9_draw_batches(mut gpu, 0, data, batches, texture, mut frame)
+        assert std.bytes.load_u32_le(frame, 0) == 0xffaa5544
+        assert gpu.capacities[0] == data.len()
+        assert gpu.capacities[1] == GPU9_LIMIT_BYTES && gpu.capacities[2] == GPU9_LIMIT_BYTES
+        batches[0].count += 3
+        data.resize_u8(data.len() + 3 * D9_UV_BYTES, 0)
+        assert !gpu9_submit_batches(mut gpu, 0, data, batches, texture)
+        assert gpu.frames == 1
+    }
+}
+
+test "D3D9 enforces per-image and aggregate snapshot limits before submission" {
+    let stream: Vec<u8> = []
+    let batches: Vec<D9Batch> = []
+    for index in 0..4 {
+        batches.push(D9Batch {
+            first: stream.len(), count: 6, textured: true, width: 4096, height: 256,
+            texture: index * D9_TEXTURE_PIXELS * 4
+        })
+        tex9_quad(mut stream, 2, 2, 0.0, 0.0, 1.0, 1.0, 0xffffffff)
+    }
+    let textures: Vec<u8> = Vec.filled(D9_TEXTURE_BYTES + 1, 0)
+    assert (try gpu9_batch_indices(stream, batches, textures[..D9_TEXTURE_BYTES])).is_ok()
+    assert (try gpu9_batch_indices(stream, batches, textures)).is_err()
+    batches[0].height += 1
+    assert (try gpu9_batch_indices(stream[..168], batches[..1], textures[..4096 * 257 * 4])).is_err()
+    batches[0].height = 1
+    batches[0].width = 4097
+    assert (try gpu9_batch_indices(stream[..168], batches[..1], textures[..4097 * 4])).is_err()
+}

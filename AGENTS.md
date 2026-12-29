@@ -1,0 +1,2 @@
+# ArmArc
+Use Blood 0.0.25 for all new runtime, UI and benchmark logic. Read .agents/skills/blood/SKILL.md. The local toolchain is .tools/blood. Shell is for build orchestration. Keep generated files and third-party binaries out of git. No per-game patches. Work only in assigned files in this shared checkout. Do not stage, commit, push, delegate, create issues or change git settings in parallel tasks. The integrating agent owns git, GitHub Issues, and release checks. Use GitHub Issues only.

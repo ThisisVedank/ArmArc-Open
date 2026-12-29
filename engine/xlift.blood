@@ -1,0 +1,149 @@
+namespace engine
+
+/// Instructions are sorted by absolute guest address. Every block start
+/// is present in pcmap. flags[i] describes the live flags after ops[i].
+pub struct XGraph {
+    pub ops: Vec<XIns>
+    pub pcmap: Map<u64, u64>
+    pub blocks: Set<u64>
+    pub flags: Vec<u64>
+}
+
+priv const XLIFT_MAX_OPS: u64 = 100000
+priv const XLIFT_ALL_FLAGS: u64 = 0x8c5
+
+priv fn xlift_address(pc: u64) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    bytes.push_u64_be(pc)
+    "0x${std.enc.hex_str(bytes.view_of())}"
+}
+
+priv fn xlift_executable(perms: [u8], page: u64) -> bool {
+    page < perms.len() && (perms[page] & 6) == 4
+}
+
+// Return at most 15 bytes. An instruction can span a page boundary only
+// when both pages are executable and neither is writable.
+priv fn xlift_size(perms: [u8], at: u64, remaining: u64) -> u64 {
+    let page = at / 4096
+    if !xlift_executable(perms, page) { return 0 }
+    let available = std.num.min(remaining, 15)
+    let in_page = 4096 - at % 4096
+    if in_page < available && !xlift_executable(perms, page + 1) { return in_page }
+    available
+}
+
+priv fn xlift_conditional(op: XIns) -> bool {
+    op.kind == "jcc" || op.kind == "loop"
+}
+
+priv fn xlift_ends(op: XIns) -> bool {
+    op.kind == "ret" || op.kind == "int3"
+}
+
+// The host services these instructions and reenters the guest at next.
+priv fn xlift_resumes(op: XIns) -> bool {
+    op.kind == "cpuid" || op.kind == "rdrand"
+}
+
+priv fn xlift_target(op: XIns) -> bool {
+    if op.dst.width != 8 { return false }
+    if op.dst.tag == 2 { return true }
+    !xlift_conditional(op) && (op.dst.tag == 1 || op.dst.tag == 3)
+}
+
+// The host identifies validated no-return imports using their read-only
+// IAT slot addresses. A register-indirect call can never qualify here.
+priv fn xlift_terminal_slot(op: XIns, slots: Set<u64>, perms: [u8], base: u64, limit: u64) -> bool {
+    if op.dst.tag != 3 || op.dst.reg != 17 || op.dst.index != 16 || op.dst.width != 8 {
+        return false
+    }
+    let slot = (op.pc + op.size).wrapping_add(op.dst.value)
+    if !slots.contains(slot) || slot < base || slot >= limit || limit - slot < 8 { return false }
+    let first = (slot - base) / 4096
+    let last = (slot - base + 7) / 4096
+    last < perms.len() && (perms[first] & 3) == 1 && (perms[last] & 3) == 1
+}
+
+// Linkers may route a direct CALL through a JMP [RIP+disp] import thunk.
+// Inspect one instruction only. Normal traversal still lifts the thunk.
+priv fn xlift_terminal(op: XIns, slots: Set<u64>, memory: [u8], perms: [u8], base: u64, limit: u64) -> bool {
+    if op.kind != "call" || slots.is_empty() { return false }
+    if op.dst.tag != 2 { return xlift_terminal_slot(op, slots, perms, base, limit) }
+    let pc = op.dst.value
+    if pc < base || pc >= limit { return false }
+    let at = pc - base
+    let length = xlift_size(perms, at, limit - pc)
+    if length == 0 { return false }
+    let .Some(jump) = xdecode(memory[at..at + length], pc) else { return false }
+    jump.kind == "jmp" && jump.pc == pc && jump.size > 0 && jump.size <= length &&
+        xlift_terminal_slot(jump, slots, perms, base, limit)
+}
+
+pub fn xlift(memory: [u8], perms: [u8], base: u64, roots: [u64]) -> Result<XGraph, str> {
+    let empty: Set<u64> = Set.new()
+    xlift_bound(memory, perms, base, roots, empty)
+}
+
+/// Visit only reachable code. A direct call has both a callee and a
+/// continuation. An indirect transfer resolves against the dispatcher.
+pub fn xlift_bound(memory: [u8], perms: [u8], base: u64, roots: [u64], terminal_slots: Set<u64>) -> Result<XGraph, str> {
+    if roots.is_empty() { return .Err("No x64 entry point") }
+    if memory.len() > std.u64.MAX - base { return .Err("Guest address space wraps") }
+    let limit = base + memory.len()
+    let todo: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let blocks: Set<u64> = Set.new()
+    let ops: Vec<XIns> = []
+    for pc in roots {
+        if blocks.insert(pc) { todo.push(pc) }
+        if blocks.len() > XLIFT_MAX_OPS { return .Err("Too many x64 entry points") }
+    }
+    while !todo.is_empty() {
+        let pc = todo.pop() ?? 0
+        if !seen.insert(pc) { continue }
+        if ops.len() >= XLIFT_MAX_OPS {
+            return .Err("At ${xlift_address(pc)}: more than $XLIFT_MAX_OPS reachable x64 instructions")
+        }
+        if pc < base || pc >= limit {
+            return .Err("At ${xlift_address(pc)}: outside guest memory")
+        }
+        let at = pc - base
+        let length = xlift_size(perms, at, limit - pc)
+        if length == 0 {
+            return .Err("At ${xlift_address(pc)}: missing, non-executable or writable code page")
+        }
+        let .Some(op) = xdecode(memory[at..at + length], pc) else {
+            let bytes = std.enc.hex_str(memory[at..at + length])
+            return .Err("At ${xlift_address(pc)}: unsupported or truncated x64 instruction ($bytes)")
+        }
+        if op.size == 0 || op.size > length || op.pc != pc {
+            return .Err("At ${xlift_address(pc)}: invalid x64 instruction span")
+        }
+        let next = pc + op.size
+        let transfer = op.kind == "jmp" || op.kind == "call" || xlift_conditional(op)
+        if transfer && !xlift_target(op) {
+            return .Err("At ${xlift_address(pc)}: invalid x64 transfer target")
+        }
+        if transfer && op.dst.tag == 2 {
+            let _ = blocks.insert(op.dst.value)
+            todo.push(op.dst.value)
+        }
+        if !xlift_ends(op) && op.kind != "jmp" && !xlift_terminal(op, terminal_slots, memory, perms, base, limit) {
+            if transfer || xlift_resumes(op) { let _ = blocks.insert(next) }
+            todo.push(next)
+        }
+        ops.push(move op)
+    }
+    ops.sort_by { a, b => a.pc.cmp(b.pc) }
+    let end = base
+    let pcmap: Map<u64, u64> = Map.new()
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if op.pc < end { return .Err("At ${xlift_address(op.pc)}: overlapping x64 instructions") }
+        end = op.pc + op.size
+        pcmap.insert(op.pc, i)
+    }
+    let flags = xlift_flags(ops, pcmap)
+    .Ok(XGraph { ops: move ops, pcmap: move pcmap, blocks: move blocks, flags: move flags })
+}

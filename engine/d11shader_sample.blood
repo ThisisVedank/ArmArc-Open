@@ -1,0 +1,67 @@
+namespace engine
+
+// Samplers have zero components and one immediate register index.
+// Declarations and executable sample operands use the same encoding.
+priv fn d11_sampler0(bytes: [u8], mut c: D11Cursor) fails { D11Reject } {
+    let token = d11_word(bytes, mut c)?
+    let index = d11_word(bytes, mut c)?
+    if token != 0x00106000 || index != 0 {
+        fail D11Reject { why: "Expected sampler s0 with an immediate index" }
+    }
+}
+
+priv fn d11_declare_sample(bytes: [u8], mut c: D11Cursor, mut state: D11Registers,
+        opcode: u64, control: u64, vertex: bool) fails { D11Reject } {
+    if vertex { fail D11Reject { why: "Only pixel shaders can declare sampled resources" } }
+    if opcode == 90 {
+        if state.sampler || control != 0 {
+            fail D11Reject { why: "Expected one ordinary sampler declaration" }
+        }
+        d11_sampler0(bytes, mut c)?
+        state.sampler = true
+        return
+    }
+    // DCL_RESOURCE Texture2D, immediate t0, FLOAT in all four channels.
+    // Compilers encode the resource declaration with zero or one component.
+    let token = d11_word(bytes, mut c)?
+    let index = d11_word(bytes, mut c)?
+    let format = d11_word(bytes, mut c)?
+    if state.texture || control != 0x1800 || (token != 0x00107000 && token != 0x00107001) ||
+            index != 0 || format != 0x5555 {
+        fail D11Reject { why: "Expected one float4 Texture2D declaration at t0" }
+    }
+    state.texture = true
+}
+
+// An SM5 sample can repeat the resource shape in two extended tokens.
+// The first continues the chain and names Texture2D. The second names
+// four FLOAT channels and ends it. Neither token supplies texel offsets.
+priv fn d11_sample_shape(bytes: [u8], mut c: D11Cursor) fails { D11Reject } {
+    let dimension = d11_word(bytes, mut c)?
+    let returns = d11_word(bytes, mut c)?
+    if dimension != (0x80000002 | (3 << 6)) || returns != (3 | (0x5555 << 6)) {
+        fail D11Reject { why: "Unsupported sample resource shape or extended controls" }
+    }
+}
+
+priv fn d11_sample(bytes: [u8], mut c: D11Cursor, state: D11Registers) -> str fails { D11Reject } {
+    if !state.texture || !state.sampler {
+        fail D11Reject { why: "Sample requires declared t0 and s0" }
+    }
+    // Texture2D reads both post-swizzle address lanes even when the
+    // destination requests only one color component.
+    let uv = d11_source(bytes, mut c, state, 3)?
+    let resource = d11_word(bytes, mut c)?
+    let index = d11_word(bytes, mut c)?
+    if (resource & 0xfffff00f) != 0x00107006 || index != 0 {
+        fail D11Reject { why: "Expected a swizzled texture t0 with an immediate index" }
+    }
+    d11_sampler0(bytes, mut c)?
+    let axes = "xyzw"
+    let result = "t0.sample(s0, ($uv).xy)."
+    for lane in 0..4 {
+        let component = (resource >> (4 + 2 * lane)) & 3
+        result.push(axes[component..component+1])
+    }
+    move result
+}

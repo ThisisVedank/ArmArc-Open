@@ -1,0 +1,140 @@
+namespace perf
+
+priv const ENGINE: str = "bin/armarc-engine"
+priv const PRISM: str = "games/skyline/prism.exe"
+priv const ASTER: str = "games/aster/aster.exe"
+priv const SKY_REF: str = "games/skyline/verify.txt"
+priv const ASTER_REF: str = "games/aster/verify.txt"
+
+priv fn digest(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+// Keep the executable and its inputs pinned even if a developer starts a
+// rebuild. Recheck both trees before publishing any measurements.
+priv fn hashes(base: str, copy_into: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = ""
+    for name in [ENGINE, PRISM, ASTER, SKY_REF, ASTER_REF] {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$base/$name", 134217728)?
+        if bytes.is_empty() { fail std.sys.io(.Invalid, "$base/$name") }
+        if !copy_into.is_empty() { std.sys.Fs.write_atomic("$copy_into/$name", bytes)? }
+        manifest.push("${digest(bytes.view_of())}  $name\n")
+    }
+    manifest
+}
+
+priv fn unchanged(repo: str, base: str, manifest: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    hashes(repo, "")? == manifest && hashes(base, "")? == manifest
+}
+
+priv fn probe(path: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(path)
+    cmd.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"])
+    cmd.timeout_ns = 10000000000
+    cmd.args = move args
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) || result.stdout.is_empty() { fail std.sys.io(.Invalid, path) }
+    std.mem.take(mut result.stdout)
+}
+
+priv fn host() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let text = probe("/usr/bin/sw_vers", [])?
+    text.push(probe("/usr/sbin/sysctl", ["machdep.cpu.brand_string", "hw.memsize", "hw.logicalcpu"])?)
+    text.push(probe("/usr/bin/xcrun", ["clang", "--no-default-config", "--version"])?)
+    text.push("SDK build ")
+    text.push(probe("/usr/bin/xcrun", ["--show-sdk-build-version"])?)
+    text
+}
+
+priv fn snapshot(repo: str, base: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for name in ["bin", "games", "games/skyline", "games/aster"] {
+        std.sys.Fs.create_dir_mode("$base/$name", 0o700)?
+    }
+    let manifest = hashes(repo, base)?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["0500", "$base/$ENGINE"]
+    if std.sys.Process.run_status(chmod)?.status != .Code(0) { fail std.sys.io(.Invalid, "$base/$ENGINE") }
+    if hashes(base, "")? != manifest { fail std.sys.io(.Invalid, base) }
+    manifest
+}
+
+priv fn workloads(base: str) -> Vec<Work> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sky = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow("$base/$SKY_REF", 4096)?)
+    let aster = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow("$base/$ASTER_REF", 4096)?)
+    if sky.len() != 36 || aster.len() != 15 { fail std.sys.io(.Invalid, "$base/games") }
+    [
+        Work { name: "prism-verify", guest: PRISM, flag: "--verify", expected: move sky, frames: 0, metal: false },
+        Work { name: "prism-demo", guest: PRISM, flag: "--demo", expected: "", frames: 240, metal: false },
+        Work { name: "aster-logic", guest: ASTER, flag: "--logic", expected: aster.clone(), frames: 0, metal: false },
+        Work { name: "aster-verify", guest: ASTER, flag: "--verify", expected: move aster, frames: 120, metal: true },
+        Work { name: "aster-demo", guest: ASTER, flag: "--demo", expected: "", frames: 180, metal: true }
+    ]
+}
+
+priv fn command(base: str, work: Work, mode: str) -> std.sys.Command needs { std.sys.Env } {
+    let opt = if mode == "opt1" { "1" } else { "0" }
+    let cmd = std.sys.command("$base/$ENGINE")
+    cmd.cwd = base.clone()
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "TZ=UTC",
+        "ARMARC_OPT=$opt", "ARMARC_STATS=1", "ARMARC_VSYNC=0",
+        "ARMARC_FRAME_LIMIT=0", "ARMARC_BUDGET=2000000000",
+        "ARMARC_NATIVE_CACHE=$base/cache-${work.name}-$mode"
+    ]
+    for key in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 180000000000
+    cmd
+}
+
+// A stale engine that silently ignores ARMARC_OPT would benchmark the same
+// generated program twice. Verify the emitted assembly before any timing.
+priv fn emissions(base: str, work: Work, mut metadata: str) -> Option<Vec<u64>>
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let sizes: Vec<u64> = []
+    let previous = ""
+    for mode in ["opt0", "opt1"] {
+        let cmd = command(base, work, mode)
+        cmd.args = ["emit", work.guest.clone()]
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status != .Code(0) || out.timed_out || out.stdout.is_empty() {
+            std.sys.Stdio.eprintln("Emission failed for ${work.guest} $mode (${out.status}) ${out.stderr}")
+            return .None
+        }
+        let hash = digest(out.stdout)
+        if previous == hash {
+            std.sys.Stdio.eprintln("Identical opt0 and opt1 assembly for ${work.guest}. Check the engine build.")
+            return .None
+        }
+        metadata.push("${work.guest}\t$mode\t${out.stdout.len()}\t$hash\n")
+        previous = move hash
+        sizes.push(out.stdout.len())
+    }
+    .Some(move sizes)
+}
+
+priv fn launch(base: str, work: Work, mode: str, phase: str, trial: u64, order: u64, asm_size: u64)
+    -> Option<Sample> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = command(base, work, mode)
+    let action = if mode == "interpret" { "interpret" } else { "run" }
+    cmd.args = [move action, work.guest.clone(), work.flag.clone()]
+    let start = std.perf.now_ns()
+    let out = std.sys.Process.run_status(cmd)?
+    let wall = std.perf.now_ns() - start
+    let label = "${work.name} $mode $phase trial $trial"
+    if out.timed_out || out.status != .Code(0) || out.stdout != work.expected {
+        std.sys.Stdio.eprintln("Rejected $label. Exit ${out.status}, stdout SHA-256 ${digest(out.stdout)}. ${out.stderr}")
+        return .None
+    }
+    let .Code(code) = out.status else { return .None }
+    let .Some(stats) = parse_stats(out.stderr, phase, work, wall, asm_size) else {
+        std.sys.Stdio.eprintln("Rejected $label. Unexpected engine counters or cache state. ${out.stderr}")
+        return .None
+    }
+    .Some(Sample {
+        name: work.name.clone(), mode: mode.clone(), phase: phase.clone(), trial, order,
+        exit_code: code, cache: expected_cache(phase), stdout_sha256: digest(out.stdout), stats: move stats
+    })
+}

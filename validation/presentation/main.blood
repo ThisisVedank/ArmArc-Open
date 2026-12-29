@@ -1,0 +1,145 @@
+namespace presentation
+
+priv fn manifest(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hashes = ""
+    for name in ["armarc-engine", "guest/aster.exe"] {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$base/$name", 134217728)?
+        if bytes.is_empty() { fail std.sys.io(.Invalid, name) }
+        hashes.push("${std.enc.hex_32(std.crypto.sha256(bytes.view_of()))}  $name\n")
+    }
+    hashes
+}
+
+// Fixed Fisher-Yates shuffle of equal numbers of AB and BA orders.
+priv fn schedule(pairs: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..pairs { order.push(i % 2) }
+    let seed: u64 = 945133
+    for i in 0..pairs {
+        seed = seed * 48271 % 2147483647
+        let j = i + (seed - 1) * (pairs - i) / 2147483646
+        let first = order[i]
+        order[i] = order[j]
+        order[j] = first
+    }
+    order
+}
+
+priv fn command(base: str, path: str, frames: u64, mode: u64) -> std.sys.Command needs { std.sys.Env } {
+    let flag = if frames == 120 { "--verify" } else if frames == 300 { "--pilot" } else { "--long" }
+    let cmd = std.sys.command("$base/armarc-engine")
+    cmd.cwd = base.clone()
+    cmd.args = ["play", "$base/guest/aster.exe", flag.clone()]
+    cmd.timeout_ns = 180000000000
+    cmd.stdout = .File { path: "$path.stdout" }
+    cmd.stderr = .File { path: "$path.stderr" }
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "TZ=UTC", "ARMARC_STATS=1",
+        "ARMARC_OPT=1", "ARMARC_BUDGET=10000000000", "ARMARC_CONTROLLER=0", "ARMARC_MUTE=1",
+        "ARMARC_SPATIAL=0", "ARMARC_VSYNC=0", "ARMARC_NATIVE_CACHE=$base/cache",
+        "ARMARC_PRESENT_QUEUE=$mode"
+    ]
+    for key in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd
+}
+
+priv fn measure(base: str, label: str, frames: u64, mode: u64) -> Sample
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "$base/logs/$label"
+    let cmd = command(base, path, frames, mode)
+    std.sys.Stdio.eprintln("$label  ARMARC_PRESENT_QUEUE=$mode  frames=$frames")
+    let begin = std.perf.now_ns()
+    let result = std.sys.Process.run_status(cmd)?
+    let wall = std.perf.now_ns() - begin
+    std.sys.Fs.write_atomic("$path.status", "exit=${result.status} wall_ns=$wall\n")?
+    if result.status != .Code(0) { fail std.sys.io(.Invalid, "$path.status") }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$path.stdout", 32808)?
+    let err = std.sys.Fs.read_regular_bounded_nofollow("$path.stderr", 65536)?
+    let stats = std.text.from_utf8_lossy(err.view_of())
+    let .Some(row) = checked(stats, raw.view_of(), frames, mode, wall) else {
+        std.sys.Stdio.eprintln("Invalid replay output or missing presentation counters. Inspect $path.stderr and $path.stdout")
+        fail std.sys.io(.Invalid, label)
+    }
+    row
+}
+
+priv fn collect(base: str, pairs: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let before = manifest(base)?
+    std.sys.Fs.write_atomic("$base/binaries.sha256", before)?
+    for mode in 0..2 {
+        let _ = measure(base, "verify-$mode", 120, mode)?
+    }
+    let order = schedule(pairs)
+    let standard: Vec<Sample> = []
+    let queued: Vec<Sample> = []
+    let raw = raw_header()
+    let frames: u64 = if pairs == 0 { 300 } else { 4100 }
+    let partly_hidden: u64 = 0
+    // Round zero warms up both paths and stays out of the paired summary.
+    for round in 0..=pairs {
+        let first: u64 = if round == 0 { 0 } else { order[round - 1] }
+        for pos in 0..2 {
+            let mode = (first + pos) % 2
+            let label = "round-$round-pos-$pos-queue-$mode"
+            let sample = measure(base, label, frames, mode)?
+            if !standard.is_empty() {
+                let ref = standard[0]
+                if sample.hz != ref.hz || sample.width != ref.width || sample.height != ref.height {
+                    fail std.sys.io(.Invalid, "Clock or drawable size changed at $label")
+                }
+            }
+            raw.push("$round\t$pos\t$mode\t$frames\t${sample.hz}\t${sample.width}\t${sample.height}\t${sample.visible}")
+            for n in sample.values { raw.push("\t$n") }
+            raw.push("\n")
+            std.sys.Fs.write_atomic("$base/raw.tsv", raw)?
+            if round > 0 && sample.visible != frames { partly_hidden += 1 }
+            if mode == 0 { standard.push(move sample) } else { queued.push(move sample) }
+        }
+    }
+    if manifest(base)? != before { fail std.sys.io(.Invalid, "Inputs changed during the run") }
+    if pairs == 0 {
+        std.sys.Stdio.eprintln("Both modes verified and completed the paced 300-call smoke test.")
+        return
+    }
+    std.sys.Stdio.eprintln("$partly_hidden of ${2 * pairs} timed runs reported a hidden window for one or more calls.")
+    let report = summary(standard[1..standard.len()], queued[1..queued.len()])
+    std.sys.Fs.write_atomic("$base/summary.tsv", report)?
+    std.sys.Stdio.write_out(report)?
+}
+
+priv fn cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 2 && args[0] == "--stratify" {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(args[1], 65536)?
+        let .Some(report) = grouped(std.text.from_utf8_lossy(bytes.view_of())) else {
+            std.sys.Stdio.eprintln("Expected an intact raw.tsv from a timed run, including warmups.")
+            return 2
+        }
+        std.sys.Stdio.write_out(report)?
+        return 0
+    }
+    let pairs: u64 = if args.is_empty() { 12 }
+        else if args.len() == 1 && args[0] == "--smoke" { 0 }
+        else if args.len() == 2 && args[0] == "--pairs" {
+            let n = std.num.parse_u64(args[1]) ?? 0
+            if n < 2 || n > 24 || n % 2 != 0 { return 2 }
+            n
+        } else { return 2 }
+    let exe = std.path.resolve(std.sys.Process.self_path()?)?
+    let .Ok(base) = try std.path.parent(exe) else { return 2 }
+    if std.sys.Fs.exists("$base/binaries.sha256")? { fail std.sys.io(.Invalid, "Start a new benchmark directory") }
+    collect(base, pairs)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    cli(std.os.args()) catch {
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("Presentation benchmark failed at $path ($kind).")
+            4
+        }
+    }
+}

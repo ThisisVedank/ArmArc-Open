@@ -1,0 +1,86 @@
+namespace engine
+
+// The only native entry loaded here comes from a freshly validated private
+// cache generation. Guest addresses can never be passed as function pointers.
+priv extern service Native {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(handle: u64) -> i32 = "dlclose"
+    fn sysctl(name: std.ffi.CStr, @ptr mut out: [u32], @ptr mut size: [u64], input: u64, len: u64) -> i32 = "sysctlbyname"
+    fn tty(descriptor: i32) -> i32 = "isatty"
+    fn random_word() -> u32 = "arc4random"
+    fn delay(us: u32) -> i32 = "usleep"
+    @indirect fn tick(addr: u64, @ptr mut regs: [u64], @ptr mut memory: [u8], @ptr perms: [u8]) -> u64
+}
+
+@derive(Copy)
+priv struct NativeCode {
+    handle: u64
+    entry: u64
+}
+
+priv fn link_native(artifact: NativeArtifact) -> Result<NativeCode, str> needs { Native } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(artifact.path) catch {
+            _ => return .Err("Invalid native module pathname")
+        }
+        // RTLD_NOW | RTLD_LOCAL | RTLD_FIRST.
+        let h = Native.open(path, 0x106)
+        if h == 0 { return .Err("macOS could not open the compiled ARM64 module at ${artifact.path}") }
+        let entry = Native.symbol(h, c"arc_tick")
+        if entry == 0 {
+            let _ = Native.close(h)
+            return .Err("Compiled module has no arc_tick entry")
+        }
+        .Ok(NativeCode { handle: h, entry })
+    }
+}
+
+priv fn next_event(code: NativeCode, mut g: Guest, options: RunOptions, start: u64, virtual_ms: u64) -> Result<u64, str> needs { Native, AudioKit } {
+    let trap = if code.entry == 0 {
+        xreference(g.graph.ops, g.graph.pcmap, mut g.regs, mut g.image.bytes, g.image.permissions)
+    } else {
+        Native.tick(code.entry, mut g.regs, mut g.image.bytes, g.image.permissions)
+    }
+    if trap == XDEFER {
+        trap = xreference(g.graph.ops, g.graph.pcmap, mut g.regs, mut g.image.bytes, g.image.permissions)
+    }
+    if trap == XRANDOM || trap == XCPUID {
+        let .Some(i) = g.graph.pcmap.lookup(g.regs[XRIP]) else { return .Err("Unknown CPU service address") }
+        let op = g.graph.ops[i]
+        if trap == XRANDOM {
+            let bits = if options.fixed_random is .Some(sample) { sample } else {
+                (Native.random_word().to_u64() << 32) | Native.random_word().to_u64()
+            }
+            if !xrandom_finish(mut g.regs, op, bits) { return .Err("Invalid RDRAND service") }
+        } else {
+            if op.kind != "cpuid" { return .Err("Unexpected CPUID service") }
+            xcpuid(mut g.regs)
+            g.regs[XRIP] += op.size
+        }
+        return .Ok(HOST_RESUME)
+    }
+    match trap {
+        XUNMAPPED => {
+            // Sample after translated code has reached the call. Reading
+            // before dispatch made QPC stale by one full guest interval.
+            let ns = if options.fixed_millis is .Some(ms) { ms * 1000000 } else { std.perf.now_ns() - start }
+            g.win.elapsed_ns = ns.wrapping_add(virtual_ms.wrapping_mul(1000000))
+            g.win.millis = ns / 1000000 + virtual_ms
+            if g.audio.pending != 0 {
+                let poll = audio_poll(mut g.audio, mut g.image.bytes, g.image.permissions, g.win.elapsed_ns)
+                if poll is .Err(reason) { return .Err(reason.clone()) }
+            }
+            guest_service(mut g)
+        },
+        XBUDGET => .Err("Instruction limit at ${guest_hex(g.regs[XRIP])}"),
+        XFAULT => .Err("Guest fault at ${guest_hex(g.regs[XFAULT_PC])}, address ${guest_hex(g.regs[XFAULT_ADDR])}"),
+        _ => .Err("Unknown operation at ${guest_hex(g.regs[XRIP])}")
+    }
+}
+
+priv fn cpu_supports_afp() -> bool needs { Native } {
+    let word = [0u32]
+    let len = [4u64]
+    Native.sysctl(c"hw.optional.arm.FEAT_AFP", mut word, mut len, 0, 0) == 0 && len[0] == 4 && word[0] == 1
+}

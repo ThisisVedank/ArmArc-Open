@@ -1,0 +1,97 @@
+namespace library
+
+priv fn windows_primary(pane: SteamPane, id: str) -> bool {
+    if pane.installed.contains(id) || pane.windows.contains(id) || !steam_link(pane, id).is_empty() { return false }
+    pane.cx.contains(id) || pane.mn.contains(id) || pane.windows_only.contains(id)
+        || (pane.client.is_empty() && (!pane.bottles.is_empty() || !pane.macnative.is_empty()))
+}
+
+priv fn windows_options(session: Session, mut pane: SteamPane) -> bool needs { Kit, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let game = pane.index < pane.games.len()
+    let id = if game { pane.games[pane.index].id.clone() } else { "" }
+    if game && !steam_id(id) { return true }
+    let title = if game { pane.games[pane.index].title.clone() } else { "Windows games" }
+    let box = Kit.new_obj(Kit.named(c"NSAlert"))
+    defer Kit.release(box)
+    Kit.header(box, ns(title))
+    let popup = Kit.new_choices(Kit.alloc(Kit.named(c"NSPopUpButton")),
+        Rect { x: 0.0, y: 0.0, width: 390.0, height: 32.0 }, false)
+    defer Kit.release(popup)
+    let choices: Vec<std.sys.Command> = []
+    if game {
+        for name in pane.bottles {
+            if crossover_command(name, id) is .Some(candidate) {
+                let verb = if candidate.args[candidate.args.len() - 1].starts_with("steam://run/") { "Play" } else { "Install" }
+                Kit.add_choice(popup, ns("$verb · CrossOver · $name"))
+                choices.push(move candidate)
+            }
+        }
+    }
+    let help = if !choices.is_empty() { "Choose a trusted CrossOver bottle to install or play through Windows Steam." }
+        else if !game { "Add a Steam game to choose a CrossOver bottle." }
+        else { "No CrossOver bottle with Windows Steam was found. Install Steam in a bottle and refresh ArmArc." }
+    Kit.body(box, ns("$help\n\nFor MacNative, open the app, find the game in your library and choose Install or Play."))
+    let installed = !pane.macnative.is_empty()
+    Kit.add_choice(popup, ns(if installed { "Open MacNative" } else { "Get MacNative on GitHub" }))
+    Kit.add_choice(popup, ns("CrossOver setup guide"))
+    Kit.select_choice(popup, 0)
+    Kit.accessory(box, popup)
+    let _ = Kit.alert_button(box, ns("Cancel"))
+    let _ = Kit.alert_button(box, ns("Continue"))
+    if session.hidden { return Kit.selected_choice(popup) == 0 && Kit.count(Kit.buttons(box)) == 2 }
+    if Kit.modal(box) != 1001 { return true }
+    let selected = Kit.selected_choice(popup)
+    if selected < 0 { return true }
+    let index = selected.to_u64()
+    let cmd = std.sys.command("/usr/bin/open")
+    if index < choices.len() {
+        let expected = choices[index]
+        let .Some(current) = crossover_command(expected.args[1], id) else {
+            notice("Bottle unavailable", "Refresh the library and choose a Windows Steam installation.")
+            return true
+        }
+        if expected.program != current.program || expected.args != current.args {
+            notice("Steam installation changed", "Refresh the library and choose again.")
+            return true
+        }
+        cmd = move current
+    } else if index == choices.len() && installed {
+        if macnative_app() != pane.macnative {
+            notice("MacNative changed", "Refresh the library and choose again.")
+            return true
+        }
+        cmd.args = [pane.macnative.clone()]
+    } else if index == choices.len() {
+        cmd.args = ["https://github.com/sivikee/macnative/releases"]
+    } else if index == choices.len() + 1 {
+        cmd.args = ["https://www.codeweavers.com/support/docs/crossover-mac/index"]
+    } else { return true }
+    cmd.env = .Some(child_env(.Native, false, false))
+    cmd.timeout_ns = 12000000000
+    let job = run_job(session, cmd, .Inspect)
+    if job.quit { return false }
+    if !job.check.ok { notice("Could not open Windows options", job.check.detail) }
+    else if index < choices.len() { pane.message = "Request sent to CrossOver. Refresh after installation." }
+    else if index == choices.len() && installed { pane.message = "Select the game in MacNative." }
+    true
+}
+
+priv fn open_heroic(session: Session, mut state: Library) -> bool needs { Kit, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if session.hidden || state.index < 2 || state.index >= state.games.len() { return true }
+    let .Some(expected) = state.heroic else { return true }
+    let path = state.games[state.index].path.clone()
+    if !alert(Dialog { header: "Open in Heroic?", first: "Cancel", second: "Open",
+        body: "${display_path(path)}\n\n${display_path(expected.app)} will use its own profile, launch arguments and saves. Continue only if you trust this profile." }) { return true }
+    if !state.inspected.is_empty() && state.inspected == current_digest(path) {
+        if heroic_command(expected, path) is .Some(cmd) {
+            cmd.env = .Some(child_env(.Native, false, false))
+            let job = run_job(session, cmd, .Inspect)
+            if !job.quit && !job.check.ok { notice("Could not open Heroic", job.check.detail) }
+            return !job.quit
+        }
+    }
+    notice("Heroic launch canceled", "The game or Heroic profile changed. ArmArc will check the game again.")
+    let index = state.index
+    select_game(mut state, index)
+    true
+}

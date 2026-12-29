@@ -1,0 +1,26 @@
+namespace runtime
+
+// Keep paths out of source and linker arguments. The new directory must
+// not already exist, even if the previous run left a partial build.
+pub fn compile_native(folder: str, assembly: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(folder) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Choose a new output directory under an existing writable folder.")
+            return 5
+        }
+    }
+    std.sys.Fs.write_atomic(std.path.join(folder, "program.s"), assembly)?
+    let cmd = std.sys.command("/usr/bin/xcrun")
+    cmd.cwd = folder.clone()
+    cmd.args = ["clang", "-arch", "arm64", "program.s", "-o", "program"]
+    cmd.timeout_ns = 60000000000
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln(output.stderr)
+            return 6
+        }
+        _ => ?
+    }
+    std.sys.Stdio.write_out("Built ${std.path.join(folder, "program")}\n")?
+    0
+}

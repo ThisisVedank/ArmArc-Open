@@ -1,0 +1,140 @@
+namespace engine
+
+@derive(Copy)
+priv struct DxmtPipeline {
+    vs: u64
+    ps: u64
+    layout: u64
+}
+
+priv fn dxmt_pipeline(mut objects: DxmtObjects, dev: u64, program: DxmtProgram, stride: u64) -> DxmtPipeline needs { Dxmt } fails { Gpu9Error } {
+    let out: Vec<u64> = [0]
+    let vhr = Dxmt.shader(dxmt_method(dev, 12), dev, program.vertex, program.vertex.len(), 0, mut out)
+    let vs = dxmt_keep(mut objects, vhr, out[0], "CreateVertexShader")?
+    out[0] = 0
+    let phr = Dxmt.shader(dxmt_method(dev, 15), dev, program.pixel, program.pixel.len(), 0, mut out)
+    let ps = dxmt_keep(mut objects, phr, out[0], "CreatePixelShader")?
+    let layout = dxmt_layout(mut objects, dev, program.vertex, stride)?
+    DxmtPipeline { vs, ps, layout }
+}
+
+priv fn dxmt_sampler(mut objects: DxmtObjects, dev: u64, mode: u64) -> u64 needs { Dxmt } fails { Gpu9Error } {
+    // Point sampling of a single mip. The guest validator only accepts
+    // clamp/clamp or wrap/wrap and a LOD interval containing level zero.
+    let addr: u32 = if mode == 1 { 3 } else { 1 }
+    let out: Vec<u64> = [0]
+    let hr = Dxmt.sampler(dxmt_method(dev, 23), dev, [0,addr,addr,addr,0,1,1,0,0,0,0,0,0x7f7fffff], mut out)
+    dxmt_keep(mut objects, hr, out[0], "CreateSamplerState")?
+}
+
+priv fn dxmt_batches(mut objects: DxmtObjects, dev: u64, ctx: u64, frame: D11State) needs { Dxmt } fails { Gpu9Error } {
+    if frame.batches.is_empty() { return }
+    let desc: Vec<u32> = [frame.vertices.len().to_u32(),1,1,0,0,0]
+    let vb = dxmt_upload(mut objects, dev, 3, desc, frame.vertices, 0)?
+    Dxmt.vertices(dxmt_method(ctx, 18), ctx, 0, 1, [vb], [frame.stride.to_u32()], [0])
+    Dxmt.topology(dxmt_method(ctx, 24), ctx, 4)
+    if !frame.texture.is_empty() {
+        let pixels: Vec<u32> = [frame.tex_width.to_u32(),frame.tex_height.to_u32(),1,1,28,1,0,1,8,0,0]
+        let tex = dxmt_upload(mut objects, dev, 5, pixels, frame.texture, frame.tex_width * 4)?
+        let srv: Vec<u64> = [0]
+        let hr = Dxmt.view(dxmt_method(dev, 7), dev, tex, 0, mut srv)
+        let _ = dxmt_keep(mut objects, hr, srv[0], "CreateShaderResourceView")?
+        Dxmt.set_slot(dxmt_method(ctx, 8), ctx, 0, 1, srv)
+    }
+    let pipelines: Vec<DxmtPipeline> = []
+    for p in frame.programs {
+        pipelines.push(dxmt_pipeline(mut objects, dev, p, frame.stride)?)
+    }
+    let samplers: Vec<u64> = [0,0,0]
+    for batch in frame.batches {
+        let pipe = pipelines[batch.program]
+        Dxmt.set_layout(dxmt_method(ctx, 17), ctx, pipe.layout)
+        Dxmt.set_shader(dxmt_method(ctx, 11), ctx, pipe.vs, 0, 0)
+        Dxmt.set_shader(dxmt_method(ctx, 9), ctx, pipe.ps, 0, 0)
+        if batch.sample != 0 {
+            let mode = batch.sample
+            if samplers[mode] == 0 { samplers[mode] = dxmt_sampler(mut objects, dev, mode)? }
+            Dxmt.set_slot(dxmt_method(ctx, 10), ctx, 0, 1, [samplers[mode]])
+        }
+        Dxmt.draw(dxmt_method(ctx, 13), ctx, batch.count.to_u32(), batch.first.to_u32())
+    }
+}
+
+priv fn dxmt_copy(ctx: u64, staging: u64, target: u64, frame: D11State, mut bgra: [u8]) needs { Dxmt } fails { Gpu9Error } {
+    Dxmt.copy_resource(dxmt_method(ctx, 47), ctx, staging, target)
+    let mapped: Vec<u64> = [0,0]
+    let hr = Dxmt.map(dxmt_method(ctx, 14), ctx, staging, 0, 1, 0, mut mapped)
+    if hr < 0 { fail Gpu9Error { step: "Map failed (HRESULT $hr)" } }
+    defer Dxmt.unmap(dxmt_method(ctx, 15), ctx, staging, 0)
+    let pitch = mapped[1] & D11_MASK
+    let row = 4 * frame.width
+    if mapped[0] == 0 || pitch < row || mapped[0] > std.u64.MAX - pitch * frame.height {
+        fail Gpu9Error { step: "Invalid native row pitch or mapping" }
+    }
+    for y in 0..frame.height {
+        let at = y * row
+        let _ = Dxmt.fetch(mut bgra[at..at + row], mapped[0] + y * pitch, row)
+    }
+    // The presenter's image format is always BGRA. d11_readback handles
+    // the guest's independently validated staging texture format.
+    if frame.format == 28 {
+        for i in 0..frame.width * frame.height {
+            let red = bgra[4 * i]
+            bgra[4 * i] = bgra[4 * i + 2]
+            bgra[4 * i + 2] = red
+        }
+    }
+}
+
+priv struct DxmtSurface {
+    dev: u64
+    ctx: u64
+    target: u64
+    staging: u64
+    rtv: u64
+    width: u64
+    height: u64
+    format: u32
+    flags: u64
+}
+
+priv fn dxmt_create(mut objects: DxmtObjects, pc: u64, frame: D11State) -> DxmtSurface needs { Dxmt } fails { Gpu9Error } {
+    let device: Vec<u64> = [0]
+    let context: Vec<u64> = [0]
+    let level: Vec<u32> = [0]
+    let hr = Dxmt.create(pc, 0, 1, 0, frame.flags.to_u32(), [0xb000], 1, 7, mut device, mut level, mut context)
+    let dev = dxmt_keep(mut objects, hr, device[0], "D3D11CreateDevice")?
+    let ctx = dxmt_keep(mut objects, hr, context[0], "Immediate context")?
+    objects.context = ctx
+    if level[0] != 0xb000 { fail Gpu9Error { step: "Device did not negotiate feature level 11_0" } }
+
+    let w = frame.width.to_u32()
+    let h = frame.height.to_u32()
+    let fmt = frame.format
+    let target: Vec<u64> = [0]
+    let staging: Vec<u64> = [0]
+    let rtv: Vec<u64> = [0]
+    let target_hr = Dxmt.texture(dxmt_method(dev, 5), dev, [w,h,1,1,fmt,1,0,0,32,0,0], 0, mut target)
+    let _ = dxmt_keep(mut objects, target_hr, target[0], "Render target")?
+    let stage_hr = Dxmt.texture(dxmt_method(dev, 5), dev, [w,h,1,1,fmt,1,0,3,0,0x20000,0], 0, mut staging)
+    let _ = dxmt_keep(mut objects, stage_hr, staging[0], "Staging texture")?
+    let view_hr = Dxmt.view(dxmt_method(dev, 9), dev, target[0], 0, mut rtv)
+    let _ = dxmt_keep(mut objects, view_hr, rtv[0], "CreateRenderTargetView")?
+    DxmtSurface {
+        dev, ctx, target: target[0], staging: staging[0], rtv: rtv[0],
+        width: frame.width, height: frame.height, format: fmt, flags: frame.flags
+    }
+}
+
+priv fn dxmt_execute(mut objects: DxmtObjects, surface: DxmtSurface, frame: D11State, mut bgra: [u8]) needs { Dxmt } fails { Gpu9Error } {
+    let ctx = surface.ctx
+    let w = frame.width
+    let h = frame.height
+    Dxmt.set_targets(dxmt_method(ctx, 33), ctx, 1, [surface.rtv], 0)
+    Dxmt.viewport(dxmt_method(ctx, 44), ctx, 1, [0,0,w.to_f32().to_bits(),h.to_f32().to_bits(),0,0x3f800000])
+    let color: Vec<u32> = []
+    for channel in frame.clear { color.push(channel.to_bits()) }
+    Dxmt.clear(dxmt_method(ctx, 50), ctx, surface.rtv, color)
+    dxmt_batches(mut objects, surface.dev, ctx, frame)?
+    dxmt_copy(ctx, surface.staging, surface.target, frame, mut bgra)?
+}

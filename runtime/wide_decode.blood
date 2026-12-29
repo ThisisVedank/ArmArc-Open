@@ -1,0 +1,135 @@
+namespace runtime
+
+// Decode immediates only after checking the complete field. Sign extension
+// also covers negative branch displacements without narrowing guest addresses.
+priv fn wide_literal(data: [u8], pos: u64, count: u64, signed: bool) -> Option<u64> {
+    if pos > data.len() || count > data.len() - pos { return .None }
+    if count == 8 { return .Some(std.bytes.load_u64_le(data, pos)) }
+    if count == 4 {
+        let value = std.bytes.load_u32_le(data, pos).to_u64()
+        if signed && value >= 0x80000000 { return .Some(0xffffffff00000000 + value) }
+        return .Some(value)
+    }
+    let byte = data[pos].to_u64()
+    if signed && byte >= 128 { return .Some(0xffffffffffffff00 + byte) }
+    .Some(byte)
+}
+
+priv fn wide_relative(data: [u8], at: u64, pos: u64, count: u64, kind: str) -> Option<WideOp> {
+    let .Some(imm) = wide_literal(data, pos, count, true) else { return .None }
+    .Some(WideOp { kind: kind.clone(), imm, size: pos + count - at })
+}
+
+// ModR/M with a single base register, optionally followed by a displacement.
+// SIB index field 4 means no index only when REX.X is clear. With mod 00,
+// SIB base 5 is absolute disp32, unlike non-SIB r/m 5 which uses RIP.
+priv fn wide_address(data: [u8], at: u64, pos: u64, rex: u8, opcode: u8, reg: u64, width: u64) -> Option<WideOp> {
+    if opcode != 0x89 && opcode != 0x8b && opcode != 0x8d { return .None }
+    let mode = data[pos] / 64
+    let low = data[pos] % 8
+    let base = low.to_u64() + (rex & 1).to_u64() * 8
+    let cursor = pos + 1
+    if low == 4 {
+        if cursor >= data.len() { return .None }
+        let sib = data[cursor]
+        cursor += 1
+        if (rex & 2) != 0 || sib / 8 % 8 != 4 { return .None }
+        if mode == 0 && sib % 8 == 5 { return .None }
+        base = (sib % 8).to_u64() + (rex & 1).to_u64() * 8
+    } else if mode == 0 && low == 5 {
+        base = 17
+    }
+    let imm: u64 = 0
+    if mode != 0 || base == 17 {
+        let count: u64 = if mode == 1 { 1 } else { 4 }
+        let .Some(disp) = wide_literal(data, cursor, count, true) else { return .None }
+        imm = disp
+        cursor += count
+    }
+    let size = cursor - at
+    if opcode == 0x89 { return .Some(WideOp { kind: "store", dst: base, src: reg, imm, width, size }) }
+    let kind = if opcode == 0x8d { "lea" } else { "load" }
+    .Some(WideOp { kind, dst: reg, src: base, imm, width, size })
+}
+
+/// Decode the integer and memory subset used by the Windows console backend.
+/// The caller resolves IAT addresses against the import table before execution.
+pub fn decode_wide(data: [u8], at: u64) -> Option<WideOp> {
+    if at >= data.len() { return .None }
+    let cursor = at
+    let rex: u8 = 0
+    if data[cursor] >= 0x40 && data[cursor] <= 0x4f {
+        rex = data[cursor]
+        cursor += 1
+        if cursor == data.len() { return .None }
+    }
+    let width: u64 = if (rex & 8) != 0 { 8 } else { 4 }
+    let b = (rex & 1).to_u64() * 8
+    let opcode = data[cursor]
+    cursor += 1
+    if opcode == 0xc3 { return .Some(WideOp { kind: "ret", size: cursor - at }) }
+    if opcode == 0x90 && b == 0 { return .Some(WideOp { kind: "nop", size: cursor - at }) }
+    if opcode >= 0xb8 && opcode <= 0xbf {
+        let .Some(imm) = wide_literal(data, cursor, width, false) else { return .None }
+        return .Some(WideOp { kind: "mov", dst: b + (opcode % 8).to_u64(), imm, width, size: cursor + width - at })
+    }
+    if cursor == data.len() { return .None }
+    let second = data[cursor]
+    if opcode == 0xff && second == 0x15 { return wide_relative(data, at, cursor + 1, 4, "iat") }
+    if opcode == 0xeb || opcode == 0xe9 {
+        return wide_relative(data, at, cursor, if opcode == 0xeb { 1 } else { 4 }, "jmp")
+    }
+    if opcode == 0x74 || opcode == 0x75 {
+        return wide_relative(data, at, cursor, 1, if opcode == 0x74 { "je" } else { "jne" })
+    }
+    if opcode == 0x0f && (second == 0x84 || second == 0x85) {
+        return wide_relative(data, at, cursor + 1, 4, if second == 0x84 { "je" } else { "jne" })
+    }
+    // Accumulator-immediate forms don't have a ModR/M field.
+    if opcode == 0x05 || opcode == 0x2d || opcode == 0x35 || opcode == 0x3d || opcode == 0xa9 {
+        let kind = match opcode {
+            0x05 => "add",
+            0x2d => "sub",
+            0x35 => "xor",
+            0x3d => "cmp",
+            _ => "test",
+        }
+        let .Some(imm) = wide_literal(data, cursor, 4, width == 8) else { return .None }
+        return .Some(WideOp { kind, dst: 0, imm, width, size: cursor + 4 - at })
+    }
+    let ext = second / 8 % 8
+    let reg = ext.to_u64() + (rex & 4).to_u64() * 2
+    if second < 0xc0 {
+        return wide_address(data, at, cursor, rex, opcode, reg, width)
+    }
+    let rm = (second % 8).to_u64() + b
+    cursor += 1
+    if opcode == 0x81 || opcode == 0x83 || opcode == 0xc7 || opcode == 0xf7 {
+        let kind = match ext {
+            0 if opcode == 0xc7 => "mov",
+            0 if opcode == 0xf7 => "test",
+            _ if opcode == 0xc7 || opcode == 0xf7 => return .None,
+            0 => "add",
+            5 => "sub",
+            6 => "xor",
+            7 => "cmp",
+            _ => return .None,
+        }
+        let count: u64 = if opcode == 0x83 { 1 } else { 4 }
+        let .Some(imm) = wide_literal(data, cursor, count, width == 8 || count == 1) else { return .None }
+        return .Some(WideOp { kind, dst: rm, imm, width, size: cursor + count - at })
+    }
+    let kind = match opcode {
+        0x89 | 0x8b => "mov",
+        0x01 | 0x03 => "add",
+        0x29 | 0x2b => "sub",
+        0x31 | 0x33 => "xor",
+        0x39 | 0x3b => "cmp",
+        0x85 => "test",
+        _ => return .None,
+    }
+    if (opcode & 2) != 0 {
+        return .Some(WideOp { kind, dst: reg, src: rm, width, size: cursor - at })
+    }
+    .Some(WideOp { kind, dst: rm, src: reg, width, size: cursor - at })
+}

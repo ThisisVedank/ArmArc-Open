@@ -1,0 +1,136 @@
+namespace compat
+
+// Map a PE relative virtual address into a contiguous, file-backed range.
+// The PE fields are 32-bit. Widen before adding offsets or lengths.
+@derive(Copy)
+priv struct PeWindow {
+    offset: u64
+    available: u64
+}
+
+priv fn pe_word(data: [u8], offset: u64) -> u64 {
+    std.bytes.load_u32_le(data, offset).to_u64()
+}
+
+priv fn pe_window(pe: PeHeader, layout: [u8], size: u64, rva: u64) -> Option<PeWindow> {
+    let headers = pe_word(layout, 60)
+    if rva == 0 || headers > size { return .None }
+    if rva < headers { return .Some(PeWindow { offset: rva, available: headers - rva }) }
+    for i in 0..pe.sections {
+        let entry = pe.optional + i * 40
+        let start = pe_word(layout, entry + 12)
+        let length = pe_word(layout, entry + 16)
+        let raw = pe_word(layout, entry + 20)
+        if rva < start || rva >= start + length { continue }
+        if raw < headers || raw + length > size { return .None }
+        let delta = rva - start
+        return .Some(PeWindow { offset: raw + delta, available: length - delta })
+    }
+    .None
+}
+
+// Import strings go into the report and file names, so accept plain module
+// names only. No path components, device names with a colon or control bytes.
+priv fn pe_module(data: [u8]) -> Option<str> {
+    for i in 0..data.len() {
+        let ch = data[i]
+        if ch == 0 {
+            if i == 0 || data[0] == 46 || data[0] == 32 || data[i - 1] == 32 || data[i - 1] == 46 { return .None }
+            return .Some(std.text.from_utf8_lossy(data[0..i]))
+        }
+        if ch < 32 || ch > 126 || ch == 47 || ch == 92 || ch == 58 { return .None }
+    }
+    .None
+}
+
+priv fn pe_modules(fd: std.os.Fd, size: u64, pe: PeHeader) -> Option<Vec<str>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let layout = std.bytes.Bytes.new()
+    let bytes = pe.optional + pe.sections * 40
+    if pe.optional > 4096 || std.sys.Fs.read_at(fd, pe.nt + 24, bytes, mut layout)? != bytes { return .None }
+    let dirs: u64 = if pe.cpu == "x64" { 112 } else { 96 }
+    let count = pe_word(layout.view_of(), dirs - 4)
+    if count > (pe.optional - dirs) / 8 { return .None }
+    if count < 2 { return .Some([]) }
+    let rva = pe_word(layout.view_of(), dirs + 8)
+    let length = pe_word(layout.view_of(), dirs + 12)
+    if rva == 0 && length == 0 { return .Some([]) }
+    let .Some(table) = pe_window(pe, layout.view_of(), size, rva) else { return .None }
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let buf = std.bytes.Bytes.new()
+    // 128 imports and a zero terminator. Neither allocations nor reads scale
+    // with the size of the rest of the executable.
+    for i in 0..129 {
+        if (i + 1) * 20 > length || (i + 1) * 20 > table.available { return .None }
+        buf.clear()
+        if std.sys.Fs.read_at(fd, table.offset + i * 20, 20, mut buf)? != 20 { return .None }
+        let address = pe_word(buf.view_of(), 12)
+        if address == 0 {
+            for b in buf.view_of() { if b != 0 { return .None } }
+            return .Some(move names)
+        }
+        if i == 128 { return .None }
+        let .Some(name) = pe_window(pe, layout.view_of(), size, address) else { return .None }
+        let n = if name.available > 256 { 256 } else { name.available }
+        buf.clear()
+        if std.sys.Fs.read_at(fd, name.offset, n, mut buf)? != n { return .None }
+        let .Some(value) = pe_module(buf.view_of()) else { return .None }
+        if seen.insert(std.text.ascii_lower_str(value)) { names.push(move value) }
+    }
+    .None
+}
+
+priv fn sibling_info(path: str, cpu: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ""
+        std.sys.IoError { .. } => return "could not check local file"
+    }
+    if stat.kind != .File { return "skipped link or non-file" }
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return "local file unreadable" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { return "local file unreadable" }
+    if stat != info { return "local file changed" }
+    let .Ok(.Some(pe)) = try pe_header(fd, info.len, true) else { return "local file, unrecognized DLL header" }
+    if pe.cpu != cpu { return "local ${pe.cpu}, architecture differs from $cpu game" }
+    "local $cpu"
+}
+
+priv fn dependency_report(file: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.text.ascii_lower_str(file).ends_with(".exe") { return .None }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File { return .None }
+    let .Some(pe) = pe_header(fd, stat.len, false)? else { return .None }
+    let .Some(names) = pe_modules(fd, stat.len, pe)? else { return .None }
+    if std.sys.Fs.stat_fd(fd)? != stat { return .None }
+    let dir = std.path.parent(file) ?? "."
+    let local = ""
+    let elsewhere: Vec<str> = []
+    let label = if names.len() == 1 { "direct import" } else { "direct imports" }
+    let intro = "Windows ${pe.cpu} · ${names.len()} $label\n"
+    for name in names {
+        let path = std.path.join(dir, name)
+        let result = sibling_info(path, pe.cpu)
+        if std.text.ascii_lower_str(name) == "unityplayer.dll" {
+            intro.push("Unity game. Keep the EXE, UnityPlayer.dll and the game data folder together.\n")
+            if result.is_empty() {
+                intro.push("Could not find UnityPlayer.dll beside the EXE. Select the EXE in the full game folder.\n")
+                continue
+            }
+        }
+        if result.is_empty() { elsewhere.push(name.clone()) }
+        else { local.push("$name · $result\n") }
+    }
+    intro.push(local)
+    if !elsewhere.is_empty() {
+        intro.push("No file beside the EXE for these imports. Wine or Windows may supply them.\n")
+        intro.push(std.text.join(elsewhere, ", "))
+        intro.push("\n")
+    }
+    if intro.len() > 15000 {
+        return .Some("${intro[0..intro.floor_char_boundary(15000)]}\nReport shortened.\n")
+    }
+    .Some(move intro)
+}

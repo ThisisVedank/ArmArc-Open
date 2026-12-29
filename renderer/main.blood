@@ -1,0 +1,149 @@
+namespace renderer
+
+priv const SAMPLES: u64 = 8
+
+@derive(Copy)
+priv struct Timing {
+    encode_ns: u64
+    submit_ns: u64
+    wait_ns: u64
+    gpu_ns: Option<u64>
+}
+
+@derive(Copy)
+priv struct Session {
+    queue: Object
+    state: Object
+    target: Object
+    pass: Object
+    color: Object
+}
+
+priv fn commands_to_metal(encoder: Object, commands: [Command]) needs { Metal } {
+    for command in commands {
+        match command {
+            // The initial clear becomes the attachment load action.
+            .ClearRenderTargetView(_) => {}
+            .UpdateSubresource(c) => {
+                // Metal snapshots these two halves of the constant buffer per draw.
+                let bounds = [c.left, c.top, c.right, c.bottom]
+                let color = [c.color.r.to_u32(), c.color.g.to_u32(), c.color.b.to_u32(), 255]
+                Metal.set_vs_bytes(encoder, bounds, 16, 0)
+                Metal.set_ps_bytes(encoder, color, 16, 0)
+            }
+            .Draw(call) => { Metal.draw(encoder, TRIANGLES, call.start, call.count) }
+        }
+    }
+}
+
+priv fn gpu_duration(start: f64, end: f64) -> Option<u64> {
+    if end > start && start > 0.0 { .Some(((end - start) * 1000000000.0).to_u64()) } else { .None }
+}
+
+// Only the render pass occurs in this command buffer. Readback and reference
+// rasterization are outside the measured encode, submit, wait and GPU intervals.
+priv fn replay(session: Session, commands: [Command]) -> Timing needs { Metal } fails { RenderError } {
+    let pool = Metal.push_pool()
+    defer Metal.pop_pool(pool)
+    let sky = validate(commands)?
+    let expected = reference(commands)?
+    let clear = Clear { r: sky.r.to_f64() / 255.0, g: sky.g.to_f64() / 255.0, b: sky.b.to_f64() / 255.0, a: 1.0 }
+    let area = Region { x: 0, y: 0, z: 0, width: WIDTH, height: HEIGHT, depth: 1 }
+    let actual: Vec<u8> = Vec.filled(STRIDE * HEIGHT, 0)
+    // Zero alpha guarantees stale pixels fail, even for repeated external traces.
+    Metal.reset(session.target, area, 0, actual, STRIDE)
+    let start = std.perf.now_ns()
+    Metal.clear(session.color, move clear)
+    let cmd = require(Metal.command_buffer(session.queue), "command buffer")?
+    let encoder = require(Metal.render(cmd, session.pass), "render encoder")?
+    Metal.set_pipeline(encoder, session.state)
+    commands_to_metal(encoder, commands)
+    Metal.end_encoding(encoder)
+    let encoded = std.perf.now_ns()
+    Metal.commit(cmd)
+    let submitted = std.perf.now_ns()
+    Metal.wait(cmd)
+    let complete = std.perf.now_ns()
+    let status = Metal.status(cmd)
+    if status != COMPLETED { fail RenderError { step: "command status $status" } }
+    let gpu_ns = gpu_duration(Metal.gpu_start(cmd), Metal.gpu_end(cmd))
+    Metal.read(session.target, mut actual, STRIDE, move area, 0)
+    verify(actual, expected)?
+    Timing { encode_ns: encoded - start, submit_ns: submitted - encoded, wait_ns: complete - submitted, gpu_ns }
+}
+
+priv fn measure(session: Session, first: [Command], second: [Command]) -> Timing needs { Metal } fails { RenderError } {
+    let _ = replay(session, first)?
+    let total = Timing { encode_ns: 0, submit_ns: 0, wait_ns: 0, gpu_ns: .Some(0) }
+    for i in 0..SAMPLES {
+        let t = if i % 2 == 0 { replay(session, second)? } else { replay(session, first)? }
+        total.encode_ns += t.encode_ns
+        total.submit_ns += t.submit_ns
+        total.wait_ns += t.wait_ns
+        if total.gpu_ns is .Some(sum) {
+            total.gpu_ns = t.gpu_ns.map { move dt => sum + dt }
+        }
+    }
+    total
+}
+
+priv struct Report {
+    name: str
+    timing: Timing
+}
+
+priv fn run(first: [Command], second: [Command]) -> Report needs { Metal } fails { RenderError } {
+    let pool = Metal.push_pool()
+    defer Metal.pop_pool(pool)
+    let device = require(Metal.default_device(), "default Metal device")?
+    defer Metal.release(device)
+    let name = text(require(Metal.name(device), "device name")?)
+    let queue = require(Metal.queue(device), "command queue")?
+    defer Metal.release(queue)
+    let state = make_pipeline(device)?
+    defer Metal.release(state)
+    let target = make_target(device)?
+    defer Metal.release(target)
+    let pass = create_named(c"MTLRenderPassDescriptor")?
+    defer Metal.release(pass)
+    let color = color0(pass)?
+    Metal.set_texture(color, target)
+    Metal.load(color, CLEAR)
+    Metal.store(color, STORE)
+    let session = Session { queue, state, target, pass, color }
+    let timing = measure(session, first, second)?
+    Report { name, timing }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { Metal } {
+        let args = std.os.args()
+        if args.len() > 1 {
+            std.sys.Stdio.eprintln("Usage: armarc-render [capture.trace]")
+            return 2
+        }
+        let first = if args.is_empty() { trace(false) } else {
+            read_capture(args[0]) catch { RenderError { step } => {
+                std.sys.Stdio.eprintln("Capture rejected: $step")
+                return 2
+            } }
+        }
+        let second = if args.is_empty() { trace(true) } else { first.clone() }
+        let report = run(first, second) catch { RenderError { step } => {
+            std.sys.Stdio.eprintln("Render trace failed at $step")
+            return 1
+        } }
+        let t = report.timing
+        let gpu = if t.gpu_ns is .Some(ns) { "$ns" } else { "unavailable" }
+        std.sys.Stdio.write_out("device=\"${report.name}\" trace=d3d11-rectangles width=$WIDTH height=$HEIGHT ${capture_summary(first)} readback=verified\n")?
+        std.sys.Stdio.write_out("samples=$SAMPLES encode_total_ns=${t.encode_ns} submit_total_ns=${t.submit_ns} wait_total_ns=${t.wait_ns} gpu_render_total_ns=$gpu\n")?
+        0
+    }
+}
+
+test "GPU replays alternating render traces with complete RGBA8 readback" {
+    provide { Metal } {
+        let result = run(trace(false), trace(true))?
+        assert result.timing.encode_ns > 0 && result.timing.submit_ns > 0
+    }
+}

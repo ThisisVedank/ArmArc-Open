@@ -1,0 +1,106 @@
+namespace hostcompare
+
+test "the default workload needs no Rosetta and malformed flags fail" {
+    let .Some(base) = parse([]) else { assert false; return }
+    assert base.trials == 12 && !base.rosetta
+    let .Some(opt) = parse(["--trials", "5", "--rosetta"]) else { assert false; return }
+    assert opt.trials == 5 && opt.rosetta
+    assert parse(["--trials", "0"]).is_none()
+    assert parse(["--trials", "101"]).is_none()
+    assert parse(["--trials", "1", "--trials", "2"]).is_none()
+    assert parse(["--rosetta", "--rosetta"]).is_none()
+    assert parse(["--game", "/tmp/other.exe"]).is_none()
+}
+
+test "each route gets each position four times in twelve trials with Rosetta" {
+    for route in ["arm64", "x86_64", "armarc"] {
+        for position in 0..3 {
+            let count: u64 = 0
+            for i in 0..12 {
+                if routes(i, true)[position] == route { count += 1 }
+            }
+            assert count == 4
+        }
+    }
+    assert routes(0, false) == ["arm64", "armarc"]
+    assert routes(1, false) == ["armarc", "arm64"]
+}
+
+test "guest success and positive intervals are mandatory" {
+    let text = "run_ns=500 guest_status=0\n"
+    assert counters(text, false, true, 600, 15).is_some()
+    assert counters(text, false, true, 499, 15).is_none()
+    assert counters("run_ns=1", false, true, 10, 15).is_none()
+    assert counters("run_ns=0 guest_status=0", false, true, 10, 15).is_none()
+    assert counters("run_ns=1 guest_status=256", false, true, 10, 15).is_none()
+    assert counters("${text}run_ns=3", false, true, 600, 15).is_none()
+    assert counters(text, true, true, 600, 15).is_none()
+}
+
+test "cached and initial ArmArc samples require distinct valid completion records" {
+    let text = "cache=hit setup_ns=250 stdout_bytes=36 frames=0 sleep_ns=0 draw_ns=0 present_ns=0\n"
+    text.push("run_ns=500 dispatch_ns=475 instructions=123456 guest_status=0\n")
+    assert counters(text, true, false, 800, 36).is_some()
+    assert counters(text, true, true, 800, 36).is_none()
+    assert counters(text.replace("hit", "miss"), true, true, 800, 36).is_some()
+    assert counters(text, true, false, 800, 15).is_none()
+    assert counters(text, true, false, 749, 36).is_none()
+    assert counters(text.replace("frames=0", "frames=1"), true, false, 800, 36).is_none()
+    assert counters(text.replace("475", "501"), true, false, 800, 36).is_none()
+    assert counters("${text}cache=hit", true, false, 800, 36).is_none()
+}
+
+test "summaries use midpoint median and nearest-rank p95" {
+    let ns: Vec<u64> = [9, 25, 10, 1]
+    let (median, p95) = quantiles(mut ns)
+    assert median == 9 && p95 == 25
+    assert ratio(1, 3) == "0.333"
+    assert ratio(8, 9) == "0.889"
+    assert ratio(2, 2) == "1.000"
+    assert ratio(12345, 1000) == "12.345"
+}
+
+test "all bytes including the final newline and the exit code must match" {
+    for game in workloads() {
+        assert matches(.Code(0), game.expected, game.expected)
+        assert !matches(.Code(1), game.expected, game.expected)
+        assert !matches(.Code(0), game.expected.trim(), game.expected)
+        assert !matches(.Code(0), game.expected.replace("\n", "\r\n"), game.expected)
+        assert !matches(.Signal(9), game.expected, game.expected)
+    }
+}
+
+test "reject a universal image or an unexpected CPU slice" {
+    let image = Vec.filled<u8>(32, 0)
+    assert !macho(image, false)
+    image[0] = 0xcf
+    image[1] = 0xfa
+    image[2] = 0xed
+    image[3] = 0xfe
+    image[4] = 12
+    image[7] = 1
+    assert macho(image, false) && !macho(image, true)
+    image[4] = 7
+    assert macho(image, true) && !macho(image, false)
+}
+
+test "first launch and warmup stay out of the ratios" {
+    let rows: Vec<Sample> = []
+    let games = workloads()
+    for game in games {
+        for route in routes(0, false) {
+            for round in 0..3 {
+                let scale: u64 = if round < 2 { 11 } else if route == "arm64" { 1 } else { 4 }
+                rows.push(Sample {
+                    name: game.name.clone(), route: route.clone(), round, position: 1, wall: 100 * scale,
+                    metrics: Counters { run: 80 * scale }, tag: "digest"
+                })
+            }
+        }
+    }
+    let table = summary(rows, games, Options { trials: 1 })
+    assert table.contains("prism\tarm64\t1\t1100\t100\t100\t80\t80\t1.000\t1.000\n")
+    assert table.contains("aster\tarmarc\t1\t1100\t400\t400\t320\t320\t4.000\t4.000\n")
+    let text = raw(rows)
+    for line in text.lines() { assert line.split("\t").len() == 12 }
+}

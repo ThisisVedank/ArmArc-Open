@@ -1,0 +1,297 @@
+namespace engine
+
+// Each timed pass consumes a 16 KiB array of 4-lane inputs. The assembly
+// clocks 4096 passes after 128 untimed passes through the same code.
+priv const SIMD_ROWS: u64 = 1024
+priv const SIMD_PASSES: u64 = 4096
+priv const SIMD_TRIALS: u64 = 12
+
+priv struct SimdKernel {
+    name: str
+    raw: Vec<u8>
+    ops: Vec<XIns>
+}
+
+priv fn simd_kernel(name: str, code: str) -> SimdKernel {
+    let .Ok(raw) = try std.enc.hex_decode_vec(code) else {
+        assert false
+        return SimdKernel { name: name.clone(), raw: [], ops: [] }
+    }
+    assert !raw.is_empty()
+    let ops: Vec<XIns> = []
+    let pc: u64 = 0
+    while pc < raw.len() {
+        let .Some(op) = xdecode(raw[pc..], pc) else {
+            assert false
+            break
+        }
+        assert xsimd_operation(op)
+        pc += op.size
+        ops.push(move op)
+    }
+    SimdKernel { name: name.clone(), raw: move raw, ops: move ops }
+}
+
+priv fn simd_kernels() -> Vec<SimdKernel> {
+    [
+        // Matrix times vector. Broadcast each component with PSHUFD.
+        simd_kernel("matrix4", "0f101a660f70c3000f59c4660f70cb550f59cd0f58c1660f70cbaa0f59ce0f58c1660f70cbff0f59cf0f58c10f1101"),
+        // PSHUFD, PADDD, PXOR, PSHUFD, PSUBD, PANDN and POR.
+        simd_kernel("integer", "f30f6f02660f70c84e660ffec1660fefc4660f70c8b1660ffac8660fdfcd660febc8f30f7f09"),
+        // Interleave and sign-extend bytes, compare and add, then
+        // saturate the dword results to words and bytes.
+        simd_kernel("pack", "f30f6f02660f60c0f20f70c060f30f70c084660f72e018660f70c84e660f66c8660fd4c1660f6bc1660f63c0f30f7f01"),
+        // Truncate sqrt(x*x + c4) * c5 + c6, using only low lanes.
+        simd_kernel("scalar", "f30f1002f30f59c0f30f58c4f30f51c0f30f59c5f30f58c6f30f2cc0660f6ec0660f7e01")
+    ]
+}
+
+priv fn simd_bench_inputs() -> Vec<u8> {
+    let data = std.bytes.Bytes.with_capacity(64 + SIMD_ROWS * 16)
+    for coefficient in [0x3fa00000u32, 0xbf000000, 0x40000000, 0,
+                        0x3f400000, 0x3f800000, 0xbe800000, 0,
+                        0x3f800000, 0x3e000000, 0x3fe00000, 0,
+                        0x40400000, 0x40000000, 0x3f800000, 0x3f800000] {
+        data.push_u32_le(coefficient)
+    }
+    let rand = std.rand.seeded(9081352)
+    for i in 0..SIMD_ROWS * 4 {
+        let value = (rand.next() & 65535).to_i64() - 32768
+        data.push_u32_le((value.to_f32() / 128.0).to_bits())
+    }
+    data.into_vec()
+}
+
+priv fn simd_bench_expected(kernel: SimdKernel, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SIMD_ROWS * 16)
+    let regs: Vec<u64> = Vec.filled(XSTATE, 0)
+    let memory: Vec<u8> = Vec.filled(32, 0)
+    regs[XBASE] = 0x140000000
+    regs[XLIMIT] = regs[XBASE] + 32
+    regs[2] = regs[XBASE]
+    regs[1] = regs[XBASE] + 16
+    for j in 0..8 { regs[32 + j] = std.bytes.load_u64_le(data, j * 8) }
+    for i in 0..SIMD_ROWS {
+        for j in 0..16 { memory[j] = data[64 + i * 16 + j] }
+        for op in kernel.ops {
+            let result = try xr_simd(op, op.pc + op.size, mut regs, mut memory, [3])
+            assert result is .Ok(_)
+        }
+        out.push_bytes(memory[16..])
+    }
+    out.into_vec()
+}
+
+priv fn simd_bench_arm(kernel: SimdKernel, live: bool, afp: bool) -> str {
+    let mask: u64 = 0
+    for op in kernel.ops { mask |= arm_simd_mask(op) }
+    let code = r#".text
+.globl _main
+_main:
+    stp x29, x30, [sp, #-96]!
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #80]
+"#
+    simd_test_fp(mut code, afp)
+    code.push(r#"    sub sp, sp, #512
+    mov x19, sp
+    mov x23, #0
+    mov x24, #128
+    b Lprepare
+Lstart:
+    mov w0, #4
+    bl _clock_gettime_nsec_np
+    mov x26, x0
+    mov x23, #1
+"#)
+    code.push("    mov x24, #$SIMD_PASSES\n")
+    code.push(r#"Lprepare:
+    adrp x9, Lcoeff@PAGE
+    add x9, x9, Lcoeff@PAGEOFF
+    ldp q0, q1, [x9]
+    ldp q2, q3, [x9, #32]
+    stp q0, q1, [x19, #256]
+    stp q2, q3, [x19, #288]
+"#)
+    if live { arm_simd_state(mut code, mask, false) }
+    code.push(r#"Lpass:
+    adrp x20, Lcoeff@PAGE
+    add x20, x20, Lcoeff@PAGEOFF
+    add x20, x20, #64
+    adrp x21, Loutput@PAGE
+    add x21, x21, Loutput@PAGEOFF
+"#)
+    code.push("    mov x22, #$SIMD_ROWS\nLrow:\n")
+    for op in kernel.ops {
+        // These fixed kernels have one source [rdx] and one target
+        // [rcx], with no other memory operands or alignment obligations.
+        if op.src.tag == 3 { code.push("    mov x8, x20\n") }
+        if op.dst.tag == 3 { code.push("    mov x8, x21\n") }
+        if live { assert arm_simd_target(mut code, op, 0x8c5, afp) }
+        else { assert arm_simd(mut code, op, 0x8c5) }
+    }
+    code.push(r#"    add x20, x20, #16
+    add x21, x21, #16
+    subs x22, x22, #1
+    b.ne Lrow
+    subs x24, x24, #1
+    b.ne Lpass
+"#)
+    if live { arm_simd_state(mut code, mask, true) }
+    code.push(r#"    cbz x23, Lstart
+    mov w0, #4
+    bl _clock_gettime_nsec_np
+    sub x0, x0, x26
+    adrp x1, Lresult@PAGE
+    add x1, x1, Lresult@PAGEOFF
+    str x0, [x1]
+    mov x0, #1
+"#)
+    code.push("    mov x2, #${16 + SIMD_ROWS * 16}\n    bl _write\n")
+    code.push(r#"    mov w0, #0
+    b Ldone
+Lbadmem:
+    mov w0, #1
+Ldone:
+    add sp, sp, #512
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x23, x24, [sp, #48]
+    ldp x25, x26, [sp, #80]
+    ldp x9, x10, [sp, #64]
+    msr fpcr, x9
+    msr fpsr, x10
+    ldp x29, x30, [sp], #96
+    ret
+"#)
+    code
+}
+
+priv fn simd_bench_x86(kernel: SimdKernel) -> str {
+    let code = r#".text
+.intel_syntax noprefix
+.globl _main
+_main:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    sub rsp, 16
+    stmxcsr [rsp]
+    mov dword ptr [rsp + 4], 0x1f80
+    ldmxcsr [rsp + 4]
+    xor r12d, r12d
+    mov r9d, 128
+    jmp Lprepare
+Lstart:
+    mov edi, 4
+    call _clock_gettime_nsec_np
+    mov r13, rax
+    mov r12d, 1
+"#
+    code.push("    mov r9d, $SIMD_PASSES\n")
+    code.push(r#"Lprepare:
+    lea rax, [rip + Lcoeff]
+    movups xmm4, [rax]
+    movups xmm5, [rax + 16]
+    movups xmm6, [rax + 32]
+    movups xmm7, [rax + 48]
+Lpass:
+    lea rdx, [rip + Lcoeff + 64]
+    lea rcx, [rip + Loutput]
+"#)
+    code.push("    mov r8d, $SIMD_ROWS\nLrow:\n    .byte ")
+    for i in 0..kernel.raw.len() {
+        if i != 0 { code.push(", ") }
+        code.push("${kernel.raw[i]}")
+    }
+    code.push(r#"
+    add rdx, 16
+    add rcx, 16
+    dec r8d
+    jnz Lrow
+    dec r9d
+    jnz Lpass
+    test r12d, r12d
+    jz Lstart
+    mov edi, 4
+    call _clock_gettime_nsec_np
+    sub rax, r13
+    lea rsi, [rip + Lresult]
+    mov [rsi], rax
+    ldmxcsr [rsp]
+    mov edi, 1
+"#)
+    code.push("    mov edx, ${16 + SIMD_ROWS * 16}\n")
+    code.push(r#"    call _write
+    xor eax, eax
+    add rsp, 16
+    pop r13
+    pop r12
+    pop rbp
+    ret
+"#)
+    code
+}
+
+priv fn simd_bench_rate(numerator: u64, denominator: u64) -> str {
+    let units = (numerator * 1000 + denominator / 2) / denominator
+    "${units / 1000}.${units / 100 % 10}${units / 10 % 10}${units % 10}"
+}
+
+@target(os: "macos")
+@timeout(ms: 180000)
+test "native ARM64 SIMD loop timing against Rosetta" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("ARMARC_SIMD_BENCH") ?? "") != "1" { return }
+        let tmp = std.r#test.TempDir.with_prefix("armarc-simd-time-")?
+        defer { tmp.close_quiet() }
+        let data = simd_bench_inputs()
+        std.sys.Fs.write_atomic(tmp.join("inputs.bin")?, data)?
+        let count = SIMD_ROWS * SIMD_PASSES
+        let columns: Vec<str> = if simd_test_afp() { ["spill", "live", "afp", "rosetta"] }
+            else { ["spill", "live", "rosetta"] }
+        std.sys.Stdio.write_out("SIMD body only, $count rows per trial, times in ns\n")?
+        std.sys.Stdio.write_out("kernel,trial,${std.text.join(columns, ",")}\n")?
+        for kernel in simd_kernels() {
+            let expected = simd_bench_expected(kernel, data)
+            let programs: Vec<str> = []
+            let times: Vec<Vec<u64>> = []
+            for mode in columns {
+                let arm = mode != "rosetta"
+                let code = if arm { simd_bench_arm(kernel, mode != "spill", mode == "afp") }
+                    else { simd_bench_x86(kernel) }
+                code.push(".data\n.p2align 4\nLcoeff:\n    .incbin \"inputs.bin\"\nLresult:\n    .space 16\nLoutput:\n    .space ${16 * SIMD_ROWS}\n")
+                programs.push(simd_build(tmp.path(), arm, code, mode)?)
+                times.push([])
+            }
+            for trial in 0..SIMD_TRIALS {
+                // Rotate the first implementation to balance warm-up and
+                // thermal drift. Compare every timed result with the interpreter.
+                for order in 0..columns.len() {
+                    let mode = (trial + order) % columns.len()
+                    let output = simd_capture(programs[mode], 16 + expected.len())?
+                    assert std.bytes.eq(output[16..], expected)
+                    let ns = std.bytes.load_u64_le(output, 0)
+                    assert ns > 0
+                    times[mode].push(ns)
+                }
+                let report = "${kernel.name},$trial"
+                for timing in times { report.push(",${timing[trial]}") }
+                std.sys.Stdio.write_out("$report\n")?
+            }
+            let mid = SIMD_TRIALS / 2
+            let median = "${kernel.name},median"
+            let row = "${kernel.name},ns/row"
+            for i in 0..columns.len() {
+                times[i].sort()
+                let ns = (times[i][mid - 1] + times[i][mid]) / 2
+                median.push(",$ns")
+                row.push(",${simd_bench_rate(ns, count)}")
+            }
+            std.sys.Stdio.write_out("$median\n$row\n")?
+        }
+    }
+}

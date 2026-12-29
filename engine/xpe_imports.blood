@@ -1,0 +1,161 @@
+namespace engine
+
+@derive(Copy)
+priv struct XPeSpan {
+    at: u64
+    end: u64
+    flags: u8
+}
+
+// Import data must exist on disk. It may not borrow file padding, the next
+// section's bytes, reserved address space or a virtual zero-fill tail.
+priv fn xpe_span(parts: [XPePart], rva: u64) -> Option<XPeSpan> {
+    for p in parts {
+        if p.rva > rva { break }
+        let backed = std.num.min(p.size, p.len)
+        if rva < p.rva + backed {
+            return .Some(XPeSpan { at: p.raw + rva - p.rva, end: p.raw + backed, flags: p.flags })
+        }
+    }
+    .None
+}
+
+priv fn xpe_name(data: [u8], parts: [XPePart], rva: u64, skip: u64, limit: u64) -> Option<str> {
+    let .Some(span) = xpe_span(parts, rva) else { return .None }
+    let first = span.at + skip
+    if first >= span.end { return .None }
+    let end = std.num.min(span.end, first + limit + 1)
+    let stop = data.find_byte(first, end, 0)
+    if stop == end || stop == first { return .None }
+    for c in data[first..stop] {
+        if c < 32 || c > 126 { return .None }
+    }
+    .Some(std.text.from_utf8_lossy(data[first..stop]))
+}
+
+@derive(Copy)
+priv struct XPeImportBounds {
+    first: u64
+    end: u64
+    width: u64
+    ordinal_bit: u64
+    descriptor_start: u64
+    descriptor_end: u64
+}
+
+priv fn xpe_descriptor_alias(bounds: XPeImportBounds, rva: u64) -> bool {
+    rva < bounds.descriptor_end && rva + bounds.width > bounds.descriptor_start
+}
+
+// Each unbound PE32+ slot stores the same thunk as its lookup table. A
+// missing OriginalFirstThunk means one shared table. Neither the directory
+// header nor these tables contain host symbols or callable host pointers.
+priv fn xpe_thunks(data: [u8], parts: [XPePart], at: u64, bounds: XPeImportBounds, dll: str,
+                   mut seen: Set<u64>, mut info: XInspection) -> str {
+    let original = xpe32(data, at)
+    let first = xpe32(data, at + 16)
+    let lookup = if original == 0 { first } else { original }
+    let width = bounds.width
+    if first == 0 || first % width != 0 || lookup % width != 0 {
+        return "Missing or unaligned import slots for $dll"
+    }
+    let .Some(ilt) = xpe_span(parts, lookup) else { return "Invalid import lookup table for $dll" }
+    let .Some(iat) = xpe_span(parts, first) else { return "Invalid import address table for $dll" }
+    if (iat.flags & 5) != 1 { xpe_block(mut info, "An import slot lies outside readable non-code data") }
+    if xpe32(data, at + 4) != 0 { xpe_block(mut info, "Bound import timestamps are unsupported") }
+    let offset: u64 = 0
+    loop {
+        if ilt.at + offset + width > ilt.end || iat.at + offset + width > iat.end {
+            return "Unterminated thunk table for $dll"
+        }
+        let slot = first + offset
+        if slot < bounds.first || slot + width > bounds.end {
+            return "Import slot outside the declared IAT for $dll"
+        }
+        if xpe_descriptor_alias(bounds, slot) || xpe_descriptor_alias(bounds, lookup + offset) {
+            return "Import table overlaps its descriptors for $dll"
+        }
+        if !seen.insert(slot) || (lookup != first && !seen.insert(lookup + offset)) {
+            return "Overlapping import tables for $dll"
+        }
+        let thunk = xpe_word(data, ilt.at + offset, width)
+        if xpe_word(data, iat.at + offset, width) != thunk {
+            xpe_block(mut info, "Lookup and import address tables disagree")
+        }
+        if thunk == 0 {
+            if offset == 0 { return "Empty import table for $dll" }
+            return ""
+        }
+        if info.imports.len() >= 16384 { return "More than 16,384 imported functions" }
+        let name = if (thunk & bounds.ordinal_bit) != 0 {
+            let ordinal = thunk - bounds.ordinal_bit
+            if ordinal > 65535 { return "Malformed ordinal import for $dll" }
+            xpe_block(mut info, "Ordinal imports are unsupported")
+            "#$ordinal"
+        } else {
+            if thunk > 0x7fffffff { return "Invalid import name RVA for $dll" }
+            let .Some(symbol) = xpe_name(data, parts, thunk, 2, 512) else {
+                return "Invalid or unterminated import name for $dll"
+            }
+            move symbol
+        }
+        info.imports.push(XImport { slot: info.base + slot, dll: dll.clone(), name: move name })
+        offset += width
+    }
+}
+
+// Keep the DLL list even when a later symbol table prevents translation.
+priv fn xpe_imports(data: [u8], dirs: XPeDirectories, parts: [XPePart], mut info: XInspection) -> str {
+    let has_iat = xpe_nonempty(data, dirs, 12)
+    if !xpe_nonempty(data, dirs, 1) {
+        if has_iat { return "Import address table without an import directory" }
+        return ""
+    }
+    let rva = xpe32(data, dirs.offset + 8)
+    let size = xpe32(data, dirs.offset + 12)
+    let .Some(table) = xpe_span(parts, rva) else { return "Invalid import directory RVA" }
+    let end = table.at + size
+    if end > table.end || size < 20 { return "Import directory exceeds its file-backed section or is too short" }
+    let at = table.at
+    loop {
+        if at + 20 > end { return "Unterminated import descriptor table" }
+        let dll_rva = xpe32(data, at + 12)
+        if dll_rva == 0 {
+            for b in data[at..at + 20] {
+                if b != 0 { return "Malformed import descriptor terminator" }
+            }
+            break
+        }
+        if info.dlls.len() >= 512 { return "More than 512 imported DLLs" }
+        let .Some(dll) = xpe_name(data, parts, dll_rva, 0, 260) else { return "Invalid or unterminated DLL name" }
+        if dll.contains("/") || dll.contains("\\") || dll.contains(":") {
+            xpe_block(mut info, "DLL imports must be simple library names")
+        }
+        info.dlls.push(std.text.ascii_lower_str(dll))
+        at += 20
+    }
+    if has_iat && info.dlls.is_empty() { return "Address table has no import descriptors" }
+    let width = dirs.width
+    let ordinal_bit: u64 = if width == 8 { 0x8000000000000000 } else { 0x80000000 }
+    let bounds = XPeImportBounds {
+        first: 0, end: info.image_size, width, ordinal_bit,
+        descriptor_start: rva, descriptor_end: rva + (info.dlls.len() + 1) * 20
+    }
+    if has_iat {
+        let start = xpe32(data, dirs.offset + 96)
+        let len = xpe32(data, dirs.offset + 100)
+        let .Some(iat) = xpe_span(parts, start) else { return "Invalid import address directory RVA" }
+        if start % width != 0 || len < width || len % width != 0 || iat.at + len > iat.end {
+            return "Misaligned or truncated import address directory"
+        }
+        bounds.first = start
+        bounds.end = start + len
+    }
+    let seen: Set<u64> = Set.new()
+    for i in 0..info.dlls.len() {
+        let dll = info.dlls[i].clone()
+        let err = xpe_thunks(data, parts, table.at + 20 * i, bounds, dll, mut seen, mut info)
+        if !err.is_empty() { return err }
+    }
+    ""
+}

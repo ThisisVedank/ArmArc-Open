@@ -1,0 +1,195 @@
+namespace runtime
+
+// Use the parser's minimal PE and add a separate lookup table and read-only
+// IAT. The address of a thunk is unrelated to its offset in the input file.
+priv fn layout_fixture() -> Vec<u8> {
+    let data = pe_fixture()
+    data.put_u32_le(468, 0x40000040)
+    data.put_u32_le(1024, 0x2080)
+    let at: u64 = 0
+    for name in ["GetStdHandle", "WriteFile", "ExitProcess"] {
+        let rva = 0x20a0 + at * 4
+        data.put_u64_le(1120 + at, rva)
+        data.put_u64_le(1152 + at, rva)
+        for i in 0..name.len() { data[1024 + rva - 0x2000 + 2 + i] = name.byte(i) }
+        at += 8
+    }
+    data
+}
+
+priv fn checked_layout(data: [u8]) -> Option<Layout> {
+    let .Some(image) = parse_pe(data) else { return .None }
+    load_layout(data, image)
+}
+
+test "layout resolves ordinary names and maps read-only IAT slots by VA" {
+    let data = layout_fixture()
+    let .Some(layout) = checked_layout(data) else {
+        assert false
+        return
+    }
+    assert layout.imports.len() == 3
+    assert (layout.imports.get(0x140002060) ?? "") == "GetStdHandle"
+    assert (layout.imports.get(0x140002068) ?? "") == "WriteFile"
+    assert (layout.imports.get(0x140002070) ?? "") == "ExitProcess"
+    assert layout.regions.len() == 1
+    assert layout.regions[0].start == 0x140002000 && !layout.regions[0].writable
+    assert layout.regions[0].bytes.len() == 512
+    assert layout.regions[0].bytes[64] == 75
+    data.put_u32_le(1024, 0)
+    assert checked_layout(data).is_some()
+}
+
+test "layout allows only explicitly supported kernel imports" {
+    for at in [1088u64, 1186, 1218, 1250] {
+        let data = layout_fixture()
+        data[at] = 88
+        assert parse_pe(data).is_some()
+        assert checked_layout(data).is_none()
+    }
+    let data = layout_fixture()
+    data.put_u32_le(468, 0xc0000040)
+    assert parse_pe(data).is_some()
+    assert checked_layout(data).is_none()
+}
+
+test "layout rejects truncated or bound thunks, ordinals and bad names" {
+    for rva in [0u64, 0x21fc, 0x2fff, 0x8000000000000001] {
+        let data = layout_fixture()
+        data.put_u64_le(1120, rva)
+        data.put_u64_le(1152, rva)
+        assert checked_layout(data).is_none()
+    }
+    for at in [1024u64, 1028, 1040, 1120, 1144, 1176] {
+        let data = layout_fixture()
+        data.put_u32_le(at, 0x21ff)
+        assert checked_layout(data).is_none()
+    }
+}
+
+test "layout checks the declared IAT window including its terminator" {
+    let data = layout_fixture()
+    data.put_u32_le(360, 0x2060)
+    data.put_u32_le(364, 32)
+    assert checked_layout(data).is_some()
+    data.put_u32_le(364, 24)
+    assert checked_layout(data).is_none()
+    data.put_u32_le(364, 32)
+    data.put_u32_le(360, 0x2068)
+    assert checked_layout(data).is_none()
+    data.put_u32_le(360, 0x2060)
+    data.put_u32_le(364, 0x200)
+    assert checked_layout(data).is_none()
+}
+
+test "layout maps only readable non-code and omits file padding" {
+    let data = pe_fixture()
+    data.put_u32_le(260, 0)
+    data.put_u32_le(440, 29)
+    let .Some(short) = checked_layout(data) else {
+        assert false
+        return
+    }
+    assert short.regions.len() == 1 && short.regions[0].bytes.len() == 29
+    data.put_u32_le(468, 0x80000040)
+    let .Some(hidden) = checked_layout(data) else {
+        assert false
+        return
+    }
+    assert hidden.regions.is_empty()
+}
+
+test "layout leaves TLS, bound and delay directories for inspection" {
+    for index in [9u64, 11, 13] {
+        let data = layout_fixture()
+        data.put_u32_le(264 + index * 8, 0x2010)
+        assert parse_pe(data).is_some()
+        assert checked_layout(data).is_none()
+    }
+}
+
+test "layout zero fills writable virtual tails and BSS without file padding" {
+    let data = pe_fixture()
+    data.put_u32_le(260, 0)
+    data.put_u32_le(440, 4096)
+    data[1535] = 123
+    let .Some(layout) = checked_layout(data) else {
+        assert false
+        return
+    }
+    assert layout.regions[0].writable
+    assert layout.regions[0].bytes.len() == 4096
+    assert layout.regions[0].bytes[511] == 123 && layout.regions[0].bytes[512] == 0
+    data.put_u32_le(448, 0)
+    data.put_u32_le(452, 0)
+    let .Some(bss) = checked_layout(data) else {
+        assert false
+        return
+    }
+    assert bss.regions[0].bytes.len() == 4096
+    assert bss.regions[0].bytes[511] == 0 && bss.regions[0].bytes[4095] == 0
+}
+
+test "inspection allows more sections than the layout loader" {
+    let head = pe_fixture()
+    let bytes = std.bytes.Bytes.zeroed(1536)
+    for i in 0..432 { bytes.set(i, head[i]) }
+    bytes.push_bytes(head[512..1024])
+    let data = bytes.into_vec()
+    data.put_u32_le(212, 1536)
+    data.put_u32_le(412, 1536)
+    data.put_u32_le(260, 0)
+    data.put_u16_le(134, 16)
+    assert checked_layout(data).is_some()
+    data.put_u16_le(134, 17)
+    assert parse_pe(data).is_some()
+    assert checked_layout(data).is_none()
+}
+
+test "layout caps the sum of mapped section sizes" {
+    let data = pe_fixture()
+    data.put_u32_le(260, 0)
+    data.put_u16_le(134, 3)
+    data.put_u32_le(208, 0x103000)
+    data.put_u32_le(440, 0x80000)
+    data.put_u32_le(480, 0x80000)
+    data.put_u32_le(484, 0x82000)
+    data.put_u32_le(508, 0xc0000080)
+    assert checked_layout(data).is_some()
+    data.put_u32_le(480, 0x80001)
+    assert parse_pe(data).is_some()
+    assert checked_layout(data).is_none()
+}
+
+test "layout rejects excessive data and stack collision" {
+    let data = layout_fixture()
+    data.put_u64_le(176, STACK_BASE - 0x2000)
+    assert checked_layout(data).is_none()
+    data.put_u64_le(176, 0x140000000)
+    data.put_u32_le(208, 0x103000)
+    data.put_u32_le(440, 1048577)
+    assert parse_pe(data).is_some()
+    assert checked_layout(data).is_none()
+}
+
+test "linked Windows fixtures have readable data and supported imports" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read("../winfixtures/cases.tsv")?
+        for row in std.text.lines(std.text.from_utf8_lossy(manifest)) {
+            if row.len() == 0 { continue }
+            let file = std.text.split(row, "\t")[0]
+            let data = std.sys.Fs.read("../winfixtures/$file")?
+            let .Some(layout) = checked_layout(data) else {
+                assert false
+                return
+            }
+            assert !layout.regions.is_empty()
+            assert !layout.regions[0].writable
+            if file == "hello.exe" { assert layout.imports.len() == 3 }
+            if file == "cross_page.exe" {
+                assert layout.regions.len() == 2
+                assert layout.regions[1].writable && layout.regions[1].bytes.len() == 4100
+            }
+        }
+    }
+}
